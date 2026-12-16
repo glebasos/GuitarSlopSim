@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.22)
+project(PhysicalGuitar VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Header-only / modular core physics engine library
+add_library(physguitar_core INTERFACE)
+target_include_directories(physguitar_core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+if(MSVC)
+    target_compile_options(physguitar_core INTERFACE
+        /W4
+        /O2
+        /arch:AVX2
+        /fp:precise
+        /DNOMINMAX
+        /D_USE_MATH_DEFINES
+    )
+else()
+    target_compile_options(physguitar_core INTERFACE
+        -Wall -Wextra -O3 -march=native
+    )
+endif()
+
+# Milestone 1 & 2: Automated physical verification & benchmark suite
+add_executable(physguitar_tests tests/test_physics.cpp)
+target_link_libraries(physguitar_tests PRIVATE physguitar_core)
+
+# Headless audio showcase renderer
+add_executable(physguitar_render tools/render_demos.cpp)
+target_link_libraries(physguitar_render PRIVATE physguitar_core)
+
+# Milestone 3A: Real-Time CLAP 1.2.2 DAW Instrument Plugin (PhysicalGuitar.clap)
+add_library(PhysicalGuitar_clap SHARED src/plugin/clap_plugin.cpp)
+target_link_libraries(PhysicalGuitar_clap PRIVATE physguitar_core)
+set_target_properties(PhysicalGuitar_clap PROPERTIES
+    OUTPUT_NAME "PhysicalGuitar"
+    PREFIX ""
+    SUFFIX ".clap"
+)
+
+# Milestone 3B: Real-Time Windows WASAPI + MIDI Standalone Desktop Simulator App
+if(WIN32)
+    add_executable(PhysicalGuitarApp WIN32 src/app/standalone_main.cpp)
+    target_link_libraries(PhysicalGuitarApp PRIVATE physguitar_core ole32 winmm gdi32 user32)
+
+    add_executable(test_clap_host tests/test_clap_host.cpp)
+    target_link_libraries(test_clap_host PRIVATE physguitar_core)
+endif()

@@ -1,0 +1,430 @@
+#pragma once
+
+#include "guitar_types.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <vector>
+
+namespace pg {
+
+// Path B: Clean Solid-Body Electric Guitar Output
+//
+// Components:
+//  1. Neck & Body Mechanical Point-Conductance Traps (Fleischer & Zwicker 1998/1999;
+//     Pate, Le Carrou & Fabre 2014) -> natural sustain curves & subtle neck dead spots.
+//  2. Electromagnetic Magnetic Pickups (Horton & Moore 2009; Paiva, Pakarinen & Valimaki 2012):
+//     - Spatial pole-piece aperture window + dual-coil humbucker comb spacing
+//     - Asymmetric vertical & symmetric horizontal nonlinear distance-dependent flux map
+//     - Faraday's law EMF v_emf = -N dPhi/dt
+//     - Optional magnetic pull ("Stratitis") force back on string
+//  3. Zero-Delay-Feedback (ZDF) Passive Guitar Electronics:
+//     - Pickup coil inductance L_p, resistance R_p, parasitic capacitance C_p
+//     - Volume pot (250k / 500k), Tone pot + Tone cap (22 nF / 47 nF), Cable cap (450 pF), 1 MOhm amp load
+class ElectricPath {
+public:
+    static constexpr int kNumBridgeCh = kNumStrings * 2;
+
+    enum class PickupSelector {
+        Bridge = 0,
+        BridgeMiddle = 1,
+        Middle = 2,
+        MiddleNeck = 3,
+        Neck = 4
+    };
+
+    struct PickupSpec {
+        double posNorm = 0.935;       // x_pu / L (Bridge ~0.935, Mid ~0.840, Neck ~0.748)
+        double apertureW = 8.0e-3;    // Pole-piece magnetic aperture FWHM (m)
+        double humbuckerSpacing = 0.0;// 0 for single-coil, ~19 mm for PAF humbucker
+        double poleHeightZ0 = 2.8e-3; // Resting string-to-pole distance z0 (m)
+        double poleRadiusA = 2.6e-3;  // Effective dipole radius a_p (m)
+        double sensitivity = 1.0;     // Magnetic flux gain (calibrated to ~150-400 mV peak EMF)
+        double magPullStrength = 0.0; // Optional downward magnetic attraction ("Stratitis")
+    };
+
+    struct CircuitSpec {
+        double Lp = 2.4;        // Coil inductance (H) (Strat ~2.4 H, PAF ~4.6 H)
+        double Rp = 6200.0;     // Coil DC winding resistance (Ohm)
+        double Cp = 110.0e-12;  // Coil parasitic capacitance (F)
+        double Rvol = 250.0e3;  // Volume pot (250k single-coil, 500k humbucker)
+        double Rtone = 250.0e3; // Tone pot
+        double Ct = 22.0e-9;    // Tone capacitor (22 nF)
+        double Ccab = 450.0e-12;// Guitar cable capacitance (~450 pF for 15 ft cable)
+        double Rin = 1.0e6;     // Clean amplifier input impedance (1 MOhm)
+    };
+
+    struct StructuralMode {
+        double freqHz = 200.0;
+        double zeta = 0.02;
+        double mass = 3.5;
+        double omega = 0.0, c = 0.0, k = 0.0, gamma = 0.0;
+        std::array<double, kNumBridgeCh> phi{};
+        double q = 0.0, v = 0.0, vFree = 0.0;
+    };
+
+    void init(InstrumentType type, double sampleRate) {
+        type_ = type;
+        fs_ = sampleRate;
+        dt_ = 1.0 / sampleRate;
+
+        // 1. Configure pickups & passive RLC circuit preset
+        if (type == InstrumentType::ElectricLesPaulPAF) {
+            // Dual PAF Humbuckers (500k pots, 4.6 H coils -> warm ~2.8 kHz resonant peak)
+            pickups_[0] = {0.930, 8.5e-3, 19.0e-3, 2.5e-3, 2.8e-3, 1.45, 0.0}; // Bridge PAF
+            pickups_[1] = {0.840, 8.5e-3, 19.0e-3, 2.7e-3, 2.8e-3, 1.35, 0.0}; // Mid (virtual)
+            pickups_[2] = {0.755, 8.5e-3, 19.0e-3, 3.0e-3, 2.8e-3, 1.30, 0.0}; // Neck PAF
+            ckt_ = {4.6, 8200.0, 155.0e-12, 500.0e3, 500.0e3, 22.0e-9, 450.0e-12, 1.0e6};
+            selector_ = PickupSelector::Neck;
+        } else {
+            // Classic Stratocaster 3x Alnico V Single-Coils (250k pots, 2.4 H -> glassy ~4.0 kHz peak)
+            pickups_[0] = {0.938, 7.5e-3, 0.0, 2.6e-3, 2.4e-3, 1.00, 0.0}; // Bridge SC
+            pickups_[1] = {0.842, 7.5e-3, 0.0, 2.8e-3, 2.4e-3, 0.96, 0.0}; // Middle SC
+            pickups_[2] = {0.748, 7.5e-3, 0.0, 3.1e-3, 2.4e-3, 0.94, 0.0}; // Neck SC
+            ckt_ = {2.4, 6200.0, 110.0e-12, 250.0e3, 250.0e3, 22.0e-9, 450.0e-12, 1.0e6};
+            selector_ = PickupSelector::Neck;
+        }
+
+        volume01_ = 1.0;
+        tone01_ = 0.85;
+        rebuildCircuitMatrices();
+
+        // 2. Solid-body & bolt-on/set-neck structural modal traps (Fleischer & Zwicker 1999)
+        // High effective modal masses (2..9 kg) -> long electric sustain, with realistic neck dead spots
+        struct NeckTrap { double f; double zeta; double mass; bool horiz; };
+        constexpr NeckTrap traps[] = {
+            { 95.0, 0.025, 6.5, false}, // Whole-body bending
+            {148.0, 0.022, 4.8, false}, // First neck flexural mode
+            {218.0, 0.018, 3.6, true }, // Neck torsional / lateral mode
+            {278.0, 0.015, 2.4, false}, // Classic neck dead-spot zone (~C#4/D4 on G/B strings!)
+            {342.0, 0.014, 2.8, false}, // Upper neck flexural trap (~F4)
+            {445.0, 0.020, 4.2, true },
+            {560.0, 0.022, 5.0, false},
+            {710.0, 0.025, 6.0, false},
+            {890.0, 0.028, 7.2, true },
+            {1150.0,0.030, 8.5, false},
+        };
+        modes_.clear();
+        for (const auto& t : traps) {
+            StructuralMode m;
+            m.freqHz = t.f;
+            m.zeta = t.zeta;
+            m.mass = t.mass;
+            m.omega = kTwoPi * m.freqHz;
+            m.c = 2.0 * m.mass * m.zeta * m.omega;
+            m.k = m.mass * m.omega * m.omega;
+            m.gamma = dt_ / (m.mass + 0.5 * dt_ * m.c + 0.25 * dt_ * dt_ * m.k);
+            for (int s = 0; s < kNumStrings; ++s) {
+                double u = (s - 2.5) / 2.5;
+                if (!t.horiz) {
+                    m.phi[s] = 0.75 + 0.15 * u;
+                    m.phi[kNumStrings + s] = 0.12 * u;
+                } else {
+                    m.phi[s] = 0.15 * u;
+                    m.phi[kNumStrings + s] = 0.65;
+                }
+            }
+            modes_.push_back(m);
+        }
+
+        computeBridgeMobilityMatrix();
+        reset();
+    }
+
+    void reset() {
+        for (auto& m : modes_) m.q = m.v = m.vFree = 0.0;
+        for (int i = 0; i < 4; ++i) z_[i] = 0.0;
+        vEmfPrev_ = 0.0;
+    }
+
+    void setSelector(PickupSelector sel) {
+        selector_ = sel;
+        rebuildCircuitMatrices();
+    }
+
+    void setKnobs(double volume01, double tone01) {
+        volume01_ = std::clamp(volume01, 0.0, 1.0);
+        tone01_ = std::clamp(tone01, 0.0, 1.0);
+        rebuildCircuitMatrices();
+    }
+
+    void setCableCapPf(double pf) {
+        ckt_.Ccab = std::clamp(pf, 50.0, 2000.0) * 1.0e-12;
+        rebuildCircuitMatrices();
+    }
+
+    const PickupSpec& pickup(int idx) const { return pickups_[std::clamp(idx, 0, 2)]; }
+    PickupSelector selector() const { return selector_; }
+
+    // 12x12 structural bridge mobility matrix (strictly passive, zero lag)
+    const std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh>& bridgeMobility() const {
+        return G_;
+    }
+
+    std::array<double, kNumBridgeCh> prepareFreeVelocities() {
+        std::array<double, kNumBridgeCh> vFree{};
+        for (auto& m : modes_) {
+            double denom = m.mass + 0.5 * dt_ * m.c + 0.25 * dt_ * dt_ * m.k;
+            double rhs = (m.mass - 0.5 * dt_ * m.c - 0.25 * dt_ * dt_ * m.k) * m.v
+                       - dt_ * m.k * m.q;
+            m.vFree = rhs / denom;
+            for (int ch = 0; ch < kNumBridgeCh; ++ch) {
+                vFree[ch] += m.phi[ch] * m.vFree;
+            }
+        }
+        return vFree;
+    }
+
+    void finishBridgeStep(const std::array<double, kNumBridgeCh>& fBridge) {
+        for (auto& m : modes_) {
+            double fm = 0.0;
+            for (int ch = 0; ch < kNumBridgeCh; ++ch) fm += m.phi[ch] * fBridge[ch];
+            double vNew = m.vFree + m.gamma * fm;
+            m.q += 0.5 * dt_ * (m.v + vNew);
+            m.v = vNew;
+        }
+    }
+
+    // Nonlinear Faraday EMF for a single string under a pickup (Horton & Moore 2009 / Paiva et al. 2012)
+    // yV, vV = aperture-averaged vertical displacement & velocity (m, m/s)
+    // yH, vH = aperture-averaged horizontal displacement & velocity (m, m/s)
+    // steelMassFactor = ferromagnetic cross-section scaling (plain/wound core)
+    static double computeStringEmf(const PickupSpec& pu,
+                                   double yV, double vV,
+                                   double yH, double vH,
+                                   double steelMassFactor = 1.0) {
+        // Clamp distance above pole piece so string never hits pole singularity
+        double zEff = std::max(0.4e-3, pu.poleHeightZ0 + yV);
+        double r2 = zEff * zEff + yH * yH + pu.poleRadiusA * pu.poleRadiusA;
+        double r2_0 = pu.poleHeightZ0 * pu.poleHeightZ0 + pu.poleRadiusA * pu.poleRadiusA;
+        // Normalized exact derivative of Phi(yV, yH) = Phi0 / r^3:
+        // -dPhi/dt = 3 * Phi0 * (zEff * vV + yH * vH) / r^5
+        // Normalize at rest (yV=yH=0) so unit velocity produces physical EMF scale (~0.25 V for 1 m/s)
+        double r5 = r2 * r2 * std::sqrt(r2);
+        double r5_0 = r2_0 * r2_0 * std::sqrt(r2_0);
+        double normGain = 0.28 * pu.sensitivity * steelMassFactor * (r5_0 / pu.poleHeightZ0);
+        return normGain * (zEff * vV + yH * vH) / r5;
+    }
+
+    // Process total induced pickup EMF through the ZDF trapezoidal RLC + Volume + Tone + Cable circuit
+    // Returns clean guitar jack output voltage v_out (normalized around ~[-1, +1])
+    double processCircuitSample(double vEmf) {
+        double vAvg = 0.5 * (vEmf + vEmfPrev_);
+        vEmfPrev_ = vEmf;
+
+        // z^{n+1} = T * z^n + g * vAvg
+        double zNext[4];
+        for (int i = 0; i < 4; ++i) {
+            double s = gVec_[i] * vAvg;
+            for (int j = 0; j < 4; ++j) s += trans_[i][j] * z_[j];
+            zNext[i] = s;
+        }
+        for (int i = 0; i < 4; ++i) z_[i] = zNext[i];
+        return z_[3]; // v_out at guitar output jack
+    }
+
+    // Analytical frequency response magnitude |H(f)| of the passive RLC circuit (for verification tests!)
+    double circuitMagnitudeAtHz(double freqHz) const {
+        // Evaluate ZDF discrete transfer function H(z) at z = exp(j * 2*pi*f*dt)
+        // z_next = T z + g * 0.5*(1 + z^{-1}) u  =>  (z I - T) Z = g * 0.5*(z + 1) U
+        // Even cleaner: evaluate continuous-time exact RLC + pots + cable transfer function
+        // and compare against ZDF! Here we evaluate the exact discrete ZDF transfer function.
+        // Using power/direct impulse or 4x4 complex solve — let's use simple 4x4 complex Gaussian elim.
+        double w = kTwoPi * freqHz * dt_;
+        double cr = std::cos(w), ci = std::sin(w);
+        // Solve (e^{jw} I - T) X = 0.5*(e^{jw} + 1) g
+        double Ar[4][4], Ai[4][4], br[4], bi[4];
+        for (int i = 0; i < 4; ++i) {
+            br[i] = 0.5 * (cr + 1.0) * gVec_[i];
+            bi[i] = 0.5 * ci * gVec_[i];
+            for (int j = 0; j < 4; ++j) {
+                Ar[i][j] = ((i == j) ? cr : 0.0) - trans_[i][j];
+                Ai[i][j] = ((i == j) ? ci : 0.0);
+            }
+        }
+        // Complex Gaussian elimination with partial pivoting
+        for (int col = 0; col < 4; ++col) {
+            int piv = col;
+            double maxA = 0.0;
+            for (int r = col; r < 4; ++r) {
+                double m = Ar[r][col] * Ar[r][col] + Ai[r][col] * Ai[r][col];
+                if (m > maxA) { maxA = m; piv = r; }
+            }
+            if (piv != col) {
+                for (int j = col; j < 4; ++j) {
+                    std::swap(Ar[col][j], Ar[piv][j]);
+                    std::swap(Ai[col][j], Ai[piv][j]);
+                }
+                std::swap(br[col], br[piv]);
+                std::swap(bi[col], bi[piv]);
+            }
+            double pr = Ar[col][col], pi = Ai[col][col];
+            double pNorm = pr * pr + pi * pi;
+            if (pNorm < 1e-30) return 0.0;
+            for (int r = col + 1; r < 4; ++r) {
+                double fr = (Ar[r][col] * pr + Ai[r][col] * pi) / pNorm;
+                double fi = (Ai[r][col] * pr - Ar[r][col] * pi) / pNorm;
+                for (int j = col; j < 4; ++j) {
+                    Ar[r][j] -= fr * Ar[col][j] - fi * Ai[col][j];
+                    Ai[r][j] -= fr * Ai[col][j] + fi * Ar[col][j];
+                }
+                br[r] -= fr * br[col] - fi * bi[col];
+                bi[r] -= fr * bi[col] + fi * br[col];
+            }
+        }
+        double xr[4]{}, xi[4]{};
+        for (int r = 3; r >= 0; --r) {
+            double sr = br[r], si = bi[r];
+            for (int j = r + 1; j < 4; ++j) {
+                sr -= Ar[r][j] * xr[j] - Ai[r][j] * xi[j];
+                si -= Ar[r][j] * xi[j] + Ai[r][j] * xr[j];
+            }
+            double pr = Ar[r][r], pi = Ai[r][r];
+            double pNorm = pr * pr + pi * pi;
+            xr[r] = (sr * pr + si * pi) / pNorm;
+            xi[r] = (si * pr - sr * pi) / pNorm;
+        }
+        return std::sqrt(xr[3] * xr[3] + xi[3] * xi[3]);
+    }
+
+    // Active pickup mix weights (bridge, middle, neck) for the 5-way selector
+    std::array<double, 3> pickupMixWeights() const {
+        switch (selector_) {
+        case PickupSelector::Bridge:       return {1.0, 0.0, 0.0};
+        case PickupSelector::BridgeMiddle: return {0.5, 0.5, 0.0};
+        case PickupSelector::Middle:       return {0.0, 1.0, 0.0};
+        case PickupSelector::MiddleNeck:   return {0.0, 0.5, 0.5};
+        case PickupSelector::Neck:         return {0.0, 0.0, 1.0};
+        }
+        return {0.0, 0.0, 1.0};
+    }
+
+private:
+    void computeBridgeMobilityMatrix() {
+        for (int i = 0; i < kNumBridgeCh; ++i)
+            for (int j = 0; j < kNumBridgeCh; ++j)
+                G_[i][j] = 0.0;
+        for (const auto& m : modes_) {
+            for (int i = 0; i < kNumBridgeCh; ++i)
+                for (int j = 0; j < kNumBridgeCh; ++j)
+                    G_[i][j] += m.gamma * m.phi[i] * m.phi[j];
+        }
+    }
+
+    void rebuildCircuitMatrices() {
+        // When two pickups are in parallel (pos 2 or 4), effective inductance & resistance halve
+        // and coil capacitance doubles -> shifts resonant peak higher ("quack" position!)
+        bool parallelTwo = (selector_ == PickupSelector::BridgeMiddle ||
+                            selector_ == PickupSelector::MiddleNeck);
+        const double Lp = parallelTwo ? (0.5 * ckt_.Lp) : ckt_.Lp;
+        const double Rp = parallelTwo ? (0.5 * ckt_.Rp) : ckt_.Rp;
+        const double Cp = parallelTwo ? (2.0 * ckt_.Cp) : ckt_.Cp;
+
+        // Audio-taper volume & tone pots (with tiny epsilon floors to avoid division by zero)
+        double aVol = std::clamp(volume01_, 0.0, 1.0);
+        double aTone = std::clamp(tone01_, 0.0, 1.0);
+        // Log-taper feel: 0.5 knob -> ~15% resistance
+        double volTaper = std::pow(aVol, 2.0);
+        double toneTaper = std::pow(aTone, 2.2);
+
+        const double Rtop = std::max(50.0, (1.0 - volTaper) * ckt_.Rvol);
+        const double Rbot = std::max(50.0, volTaper * ckt_.Rvol);
+        const double RtoneEff = std::max(300.0, toneTaper * ckt_.Rtone);
+
+        // State z = [i_L, v_p, v_Ct, v_out]^T, E * z' = A * z + b * v_emf
+        //  Eq 0: Lp * di_L/dt = -Rp * i_L - v_p + v_emf
+        //  Eq 1: Cp * dv_p/dt = i_L - (1/RtoneEff + 1/Rtop)*v_p + (1/RtoneEff)*v_Ct + (1/Rtop)*v_out
+        //  Eq 2: Ct * dv_Ct/dt = (1/RtoneEff)*v_p - (1/RtoneEff)*v_Ct
+        //  Eq 3: Ccab * dv_out/dt = (1/Rtop)*v_p - (1/Rtop + 1/Rbot + 1/Rin)*v_out
+        double E[4] = {Lp, Cp, ckt_.Ct, ckt_.Ccab};
+        double A[4][4]{};
+        A[0][0] = -Rp;
+        A[0][1] = -1.0;
+
+        A[1][0] = 1.0;
+        A[1][1] = -(1.0 / RtoneEff + 1.0 / Rtop);
+        A[1][2] = 1.0 / RtoneEff;
+        A[1][3] = 1.0 / Rtop;
+
+        A[2][1] = 1.0 / RtoneEff;
+        A[2][2] = -1.0 / RtoneEff;
+
+        A[3][1] = 1.0 / Rtop;
+        A[3][3] = -(1.0 / Rtop + 1.0 / Rbot + 1.0 / ckt_.Rin);
+
+        double b[4] = {1.0, 0.0, 0.0, 0.0};
+
+        // Trapezoidal ZDF: (E - (dt/2)A) z^{n+1} = (E + (dt/2)A) z^n + dt * b * v_avg
+        double Mplus[4][4]{}, Mminus[4][4]{};
+        const double halfDt = 0.5 * dt_;
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                double eij = (i == j) ? E[i] : 0.0;
+                Mplus[i][j]  = eij - halfDt * A[i][j];
+                Mminus[i][j] = eij + halfDt * A[i][j];
+            }
+        }
+        double invMplus[4][4]{};
+        invert4x4(Mplus, invMplus);
+
+        for (int i = 0; i < 4; ++i) {
+            gVec_[i] = 0.0;
+            for (int k = 0; k < 4; ++k) gVec_[i] += invMplus[i][k] * (dt_ * b[k]);
+            for (int j = 0; j < 4; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k) s += invMplus[i][k] * Mminus[k][j];
+                trans_[i][j] = s;
+            }
+        }
+    }
+
+    static void invert4x4(const double A[4][4], double inv[4][4]) {
+        double aug[4][8]{};
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                aug[i][j] = A[i][j];
+                aug[i][4 + j] = (i == j) ? 1.0 : 0.0;
+            }
+        }
+        for (int col = 0; col < 4; ++col) {
+            int piv = col;
+            double maxV = std::abs(aug[col][col]);
+            for (int r = col + 1; r < 4; ++r) {
+                if (std::abs(aug[r][col]) > maxV) { maxV = std::abs(aug[r][col]); piv = r; }
+            }
+            if (piv != col) {
+                for (int j = 0; j < 8; ++j) std::swap(aug[col][j], aug[piv][j]);
+            }
+            double d = aug[col][col];
+            for (int j = 0; j < 8; ++j) aug[col][j] /= d;
+            for (int r = 0; r < 4; ++r) {
+                if (r == col) continue;
+                double f = aug[r][col];
+                for (int j = 0; j < 8; ++j) aug[r][j] -= f * aug[col][j];
+            }
+        }
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                inv[i][j] = aug[i][4 + j];
+    }
+
+    InstrumentType type_ = InstrumentType::ElectricStrat;
+    double fs_ = 96000.0;
+    double dt_ = 1.0 / 96000.0;
+
+    std::array<PickupSpec, 3> pickups_{};
+    CircuitSpec ckt_{};
+    PickupSelector selector_ = PickupSelector::Neck;
+    double volume01_ = 1.0;
+    double tone01_ = 0.85;
+
+    std::vector<StructuralMode> modes_;
+    std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh> G_{};
+
+    double trans_[4][4]{};
+    double gVec_[4]{};
+    double z_[4]{};
+    double vEmfPrev_ = 0.0;
+};
+
+} // namespace pg
