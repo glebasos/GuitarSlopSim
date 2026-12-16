@@ -11,8 +11,9 @@ namespace pg {
 // Path B: Clean Solid-Body Electric Guitar Output
 //
 // Components:
-//  1. Neck & Body Mechanical Point-Conductance Traps (Fleischer & Zwicker 1998/1999;
-//     Pate, Le Carrou & Fabre 2014) -> natural sustain curves & subtle neck dead spots.
+//  1. Hand-set 10-mode solid-body structural bank coupled at the BRIDGE (not from the papers).
+//     Neck dead spots (Fleischer & Zwicker) need neck mobility at the stopping fret, which is
+//     not modelled (frets are rigid), so this bank does not reproduce them.
 //  2. Electromagnetic Magnetic Pickups (Horton & Moore 2009; Paiva, Pakarinen & Valimaki 2012):
 //     - Spatial pole-piece aperture window + dual-coil humbucker comb spacing
 //     - Asymmetric vertical & symmetric horizontal nonlinear distance-dependent flux map
@@ -59,6 +60,7 @@ public:
         double zeta = 0.02;
         double mass = 3.5;
         double omega = 0.0, c = 0.0, k = 0.0, gamma = 0.0;
+        double aV = 0.0, aQ = 0.0; // free-update coefficients
         std::array<double, kNumBridgeCh> phi{};
         double q = 0.0, v = 0.0, vFree = 0.0;
     };
@@ -89,14 +91,14 @@ public:
         tone01_ = 0.85;
         rebuildCircuitMatrices();
 
-        // 2. Solid-body & bolt-on/set-neck structural modal traps (Fleischer & Zwicker 1999)
-        // High effective modal masses (2..9 kg) -> long electric sustain, with realistic neck dead spots
+        // 2. Hand-set solid-body structural modes seen at the bridge (model choice, unsourced).
+        // High effective modal masses (2..9 kg) -> long electric sustain.
         struct NeckTrap { double f; double zeta; double mass; bool horiz; };
         constexpr NeckTrap traps[] = {
             { 95.0, 0.025, 6.5, false}, // Whole-body bending
             {148.0, 0.022, 4.8, false}, // First neck flexural mode
             {218.0, 0.018, 3.6, true }, // Neck torsional / lateral mode
-            {278.0, 0.015, 2.4, false}, // Classic neck dead-spot zone (~C#4/D4 on G/B strings!)
+            {278.0, 0.015, 2.4, false},
             {342.0, 0.014, 2.8, false}, // Upper neck flexural trap (~F4)
             {445.0, 0.020, 4.2, true },
             {560.0, 0.022, 5.0, false},
@@ -114,6 +116,8 @@ public:
             m.c = 2.0 * m.mass * m.zeta * m.omega;
             m.k = m.mass * m.omega * m.omega;
             m.gamma = dt_ / (m.mass + 0.5 * dt_ * m.c + 0.25 * dt_ * dt_ * m.k);
+            m.aV = (m.mass - 0.5 * dt_ * m.c - 0.25 * dt_ * dt_ * m.k) * m.gamma / dt_;
+            m.aQ = m.k * m.gamma;
             for (int s = 0; s < kNumStrings; ++s) {
                 double u = (s - 2.5) / 2.5;
                 if (!t.horiz) {
@@ -156,7 +160,7 @@ public:
     const PickupSpec& pickup(int idx) const { return pickups_[std::clamp(idx, 0, 2)]; }
     PickupSelector selector() const { return selector_; }
 
-    // 12x12 structural bridge mobility matrix (strictly passive, zero lag)
+    // 12x12 structural bridge step mobility G_B = sum_r gamma_r phi_r phi_r^T (symmetric PSD)
     const std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh>& bridgeMobility() const {
         return G_;
     }
@@ -164,10 +168,7 @@ public:
     std::array<double, kNumBridgeCh> prepareFreeVelocities() {
         std::array<double, kNumBridgeCh> vFree{};
         for (auto& m : modes_) {
-            double denom = m.mass + 0.5 * dt_ * m.c + 0.25 * dt_ * dt_ * m.k;
-            double rhs = (m.mass - 0.5 * dt_ * m.c - 0.25 * dt_ * dt_ * m.k) * m.v
-                       - dt_ * m.k * m.q;
-            m.vFree = rhs / denom;
+            m.vFree = m.aV * m.v - m.aQ * m.q;
             for (int ch = 0; ch < kNumBridgeCh; ++ch) {
                 vFree[ch] += m.phi[ch] * m.vFree;
             }
@@ -183,6 +184,13 @@ public:
             m.q += 0.5 * dt_ * (m.v + vNew);
             m.v = vNew;
         }
+    }
+
+    // Mechanical energy 1/2 m v^2 + 1/2 k q^2 of the structural modes (trapezoidal invariant)
+    double mechanicalEnergy() const {
+        double e = 0.0;
+        for (const auto& m : modes_) e += 0.5 * m.mass * m.v * m.v + 0.5 * m.k * m.q * m.q;
+        return e;
     }
 
     // Nonlinear Faraday EMF for a single string under a pickup (Horton & Moore 2009 / Paiva et al. 2012)

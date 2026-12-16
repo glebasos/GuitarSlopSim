@@ -2,43 +2,57 @@
 
 #include "guitar_types.h"
 #include "pluck_exciter.h"
+#include "simd_kernels.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
-
 namespace pg {
 
-#if defined(__AVX2__)
-inline double hsum256_pd(__m256d v) {
-    __m128d lo = _mm256_castpd256_pd128(v);
-    __m128d hi = _mm256_extractf128_pd(v, 1);
-    __m128d s = _mm_add_pd(lo, hi);
-    __m128d shuf = _mm_unpackhi_pd(s, s);
-    return _mm_cvtsd_f64(_mm_add_sd(s, shuf));
-}
-#endif
-
-// Dual-Polarization Modal String with Exact Woodhouse/Valette Per-Mode Damping,
-// Split-Potential SAV (Kirchhoff-Carrier + Fret Clamp + Unilateral Fret Buzz),
-// Strictly Passive Zero-Lag Port-Hamiltonian Bridge Coupling, and Explicit AVX2 FMA SIMD!
+// Dual-polarization modal stiff string with SAV nonlinearity and an exact bridge constraint.
+//
+// Displacement per polarization p:   y_p(x,t) = (x/L) u_p(t) + sum_m phi_m(x) q_{p,m}(t),
+//   phi_m(x) = sqrt(2/L) sin(m pi x / L)   (pinned-pinned, exact hinged stiff-string modes)
+//   u_p      = bridge (saddle) displacement, constrained to the body motion at the saddle.
+//
+// Why not the pinned-free basis of Debut & Antunes (2020) Eq. 19?  With a truncated basis the
+// bridge constraint is a Rayleigh-Ritz approximation: at the paper's 10 kHz basis size the
+// constrained stiff string is 3-12 cents sharp on open strings and up to ~20 cents when fretted
+// (bending makes the free-end basis violate the hinged moment condition).  The "ramp + pinned
+// modes" basis is exact in the rigid-bridge limit and still couples to the body through an exact
+// kinematic constraint Y_s(x_b) = Y_b(r_s) (D&A Eq. 21a), solved jointly at every step.
+//
+// The ramp makes the mass matrix bordered (Bilbao, Ducceschi & Zama 2022, Sec. 2.1 allows any
+// constant SPD M):  M = mu [[L/3, gamma^T], [gamma, I]],  gamma_m = int_0^L (x/L) phi_m dx.
+// Stiffness: K_uu = T/L (rigid tilt), K_qq = diag(T p^2 + EI p^4) (pre-warped), no cross term.
+//
+// Time stepping is the split-potential SAV scheme (Bilbao et al. 2022, Eq. 34) with centered
+// damping and centered (mu_t.) implicit point springs, so the discrete energy
+//   H = 1/2 v^T M v + 1/2 z^{n+1 T} K z^n + 1/2 psi^2  (+ centered spring energies)
+// obeys H^{n+1/2} - H^{n-1/2} = -k vbar^T C vbar + work of external forces.
 class ModalSavString {
 public:
     struct Config {
         bool enableNonlinearity = true; // Kirchhoff-Carrier (EA - T0) tension modulation
         bool enableBarriers = true;     // Unilateral Hunt-Crossley fret collisions
         bool enableDamping = true;      // Set false for lossless machine-precision energy tests
-        bool rigidBridge = true;        // Set false for joint 6-string bridge coupling
-        double maxFreqHz = 11500.0;     // Modal cutoff frequency
-        int maxModes = 72;              // Cap on modes per polarization (padded to multiple of 4)
-        double savGaugeEps = 1.0e-4;    // Regularization shift epsilon > 0
+        bool rigidBridge = true;        // true: u_p held at 0 by the string's own constraint solve
+        double maxFreqHz = 10000.0;     // Debut & Antunes (2020) Sec. IV.A basis size criterion
+        int maxModes = 160;             // Hard cap per polarization
+        double savGaugeEps = 1.0e-4;    // Regularization shift epsilon > 0 (Bilbao Eq. 17)
         double barrierK = 8.0e7;        // Pointwise fret contact stiffness (N / m^alpha)
         double barrierAlpha = 1.5;      // Hertzian power-law exponent
-        double barrierGamma = 2.0;      // Impact dissipation factor
+        double barrierGamma = 2.0;      // Hunt-Crossley impact dissipation (s/m)
+        // Stopping finger (Debut & Antunes 2020, Fig. 12): stiff fret constraint + soft pad
+        double fretK = 1.0e6;           // k_F1 (N/m)
+        double fretC = 1.0;             // c_F1 (Ns/m)
+        double padK = 1.0e4;            // k_Fj (N/m)
+        double padC = 10.0;             // c_Fj (Ns/m)
+        bool staticCorrection = true;   // residual flexibility of truncated modes in series with springs
     };
+
+    static constexpr int kMaxOps = 8;
 
     void init(const StringParams& params, double sampleRate, const Config& cfg = {}) {
         p_ = params;
@@ -46,80 +60,77 @@ public:
         fs_ = sampleRate;
         k_ = 1.0 / sampleRate;
         cfg_ = cfg;
+        L_ = p_.length;
+        mu_ = p_.linearDensity;
 
         const double maxSafeOmega = 1.80 / k_;
-        const double maxOmegaTarget = std::min(kTwoPi * cfg_.maxFreqHz, maxSafeOmega);
         const double tMax = p_.maxTension();
 
-        pWave_.clear();
-        pWaveSq_.clear();
-        gammaBridge_.clear();
-        bridgeForceSign_.clear();
-
-        const double norm = std::sqrt(2.0 / p_.length);
+        std::vector<double> pw;
         for (int m = 1; m <= cfg_.maxModes; ++m) {
-            double pm = m * kPi / p_.length;
-            double omMax = pm * std::sqrt((tMax + p_.bendingStiffness * pm * pm) / p_.linearDensity);
-            if (omMax > maxOmegaTarget) break;
-
-            pWave_.push_back(pm);
-            pWaveSq_.push_back(pm * pm);
-            double sign = (m % 2 == 1) ? 1.0 : -1.0;
-            gammaBridge_.push_back(sign * norm / pm);
-            bridgeForceSign_.push_back(sign * norm * pm);
+            double pm = m * kPi / L_;
+            double omNominal = pm * std::sqrt((p_.tension + p_.bendingStiffness * pm * pm) / mu_);
+            double omMax = pm * std::sqrt((tMax + p_.bendingStiffness * pm * pm) / mu_);
+            if (omNominal > kTwoPi * cfg_.maxFreqHz || omMax > maxSafeOmega) break;
+            pw.push_back(pm);
         }
-        Nm_ = static_cast<int>(pWave_.size());
-        NmPad_ = (Nm_ + 3) & ~3;
-        pWave_.resize(NmPad_, 0.0);
-        pWaveSq_.resize(NmPad_, 0.0);
-        gammaBridge_.resize(NmPad_, 0.0);
-        bridgeForceSign_.resize(NmPad_, 0.0);
+        Nm_ = static_cast<int>(pw.size());
+        Np_ = (Nm_ + 3) & ~3;
+        const double norm = std::sqrt(2.0 / L_);
+        pWave_.assign(Np_, 0.0);
+        pWaveSq_.assign(Np_, 0.0);
+        gamma_.assign(Np_, 0.0);
+        muGamma_.assign(Np_, 0.0);
+        for (int m = 0; m < Nm_; ++m) {
+            pWave_[m] = pw[m];
+            pWaveSq_[m] = pw[m] * pw[m];
+            gamma_[m] = (((m + 1) % 2 == 1) ? 1.0 : -1.0) * norm / pw[m];
+            muGamma_[m] = mu_ * gamma_[m];
+        }
 
         for (int pol = 0; pol < 2; ++pol) {
-            q_[pol].assign(NmPad_, 0.0);
-            qPrev_[pol].assign(NmPad_, 0.0);
-            v_[pol].assign(NmPad_, 0.0);
-            g_[pol].assign(NmPad_, 0.0);
-            v0_[pol].assign(NmPad_, 0.0);
-            w_[pol].assign(NmPad_, 0.0);
-            fExt_[pol].assign(NmPad_, 0.0);
+            for (auto* vec : {&q_[pol], &qPrev_[pol], &v_[pol], &g_[pol], &r0_[pol]})
+                vec->assign(Np_, 0.0);
+            u_[pol] = uPrev_[pol] = vu_[pol] = gu_[pol] = 0.0;
+            lastBridgeForce_[pol] = 0.0;
         }
-        kMode_.assign(NmPad_, 0.0);
-        cMode_.assign(NmPad_, 0.0);
-        invMd_.assign(NmPad_, 0.0);
-        mMinusHalfKC_.assign(NmPad_, 0.0);
-        kTimesKMode_.assign(NmPad_, 0.0);
-        kTimesGamma_.assign(NmPad_, 0.0);
+        gC_.assign(Np_, 0.0);
+        zeros_.assign(Np_, 0.0);
+        extra_.assign(Np_, 0.0);
+        for (auto& c : cache_) { c.t.assign(Np_, 0.0); c.phi = nullptr; c.ver = -1; c.stamp = 0; }
+        kMode_.assign(Np_, 0.0);
+        kKMode_.assign(Np_, 0.0);
+        cMode_.assign(Np_, 0.0);
+        invD_.assign(Np_, 0.0);
+        mMinusHalfKC_.assign(Np_, 0.0);
+        w0_.assign(Np_, 0.0);
 
-        fretPhi_.resize(kNumFrets);
-        fretPhiNormSq_.resize(kNumFrets);
-        fretB_.resize(kNumFrets);
+        fretPhi_.assign(kNumFrets, std::vector<double>(Np_, 0.0));
+        fretB_.assign(kNumFrets, 0.0);
+        fretX_.assign(kNumFrets + 1, 0.0);
         for (int f = 1; f <= kNumFrets; ++f) {
             double xf = p_.fretPosition(f);
+            fretX_[f] = xf;
             fretB_[f - 1] = p_.barrierHeight(xf);
-            fretPhi_[f - 1].assign(NmPad_, 0.0);
-            double n2 = 0.0;
-            for (int m = 0; m < Nm_; ++m) {
-                double val = norm * std::sin(pWave_[m] * xf);
-                fretPhi_[f - 1][m] = val;
-                n2 += val * val;
-            }
-            fretPhiNormSq_[f - 1] = n2;
+            fillPhi(xf, fretPhi_[f - 1]);
         }
-        fingerPhi_.assign(NmPad_, 0.0);
-        pluckPhi_.assign(NmPad_, 0.0);
+        fingerPhi_.assign(Np_, 0.0);
+        pluckPhi_.assign(Np_, 0.0);
+        palmPhi_.assign(Np_, 0.0);
+        palmX_ = L_ - 0.018;
+        fillPhi(palmX_, palmPhi_);
 
         bendSemitones_ = 0.0;
         effectiveTension_ = p_.tension;
         palmMute_ = 0.0;
-        updateLinearModalParams();
-
-        psi_ = std::sqrt(2.0 * cfg_.savGaugeEps);
-        deltaTension_ = 0.0;
         fretTarget_ = 0;
         fingerPress_ = 0.0;
         fingerPressTarget_ = 0.0;
-        hasExtForce_ = false;
+        updateLinearModalParams();
+        buildResidualTables();
+
+        psi_ = std::sqrt(2.0 * cfg_.savGaugeEps);
+        deltaTension_ = 0.0;
         pluck_.reset();
     }
 
@@ -128,22 +139,23 @@ public:
             std::fill(q_[pol].begin(), q_[pol].end(), 0.0);
             std::fill(qPrev_[pol].begin(), qPrev_[pol].end(), 0.0);
             std::fill(v_[pol].begin(), v_[pol].end(), 0.0);
-            std::fill(fExt_[pol].begin(), fExt_[pol].end(), 0.0);
+            u_[pol] = uPrev_[pol] = vu_[pol] = 0.0;
+            lastBridgeForce_[pol] = 0.0;
         }
         psi_ = std::sqrt(2.0 * cfg_.savGaugeEps);
         deltaTension_ = 0.0;
-        hasExtForce_ = false;
         pluck_.reset();
     }
 
+    // Initial displacement of one mode at rest; psi^{1/2} set from Bilbao Eq. 28 (zero velocity).
     void setInitialModeDisplacement(int pol, int modeIdx0, double amp) {
         if (modeIdx0 >= 0 && modeIdx0 < Nm_) {
             q_[pol][modeIdx0] = amp;
             qPrev_[pol][modeIdx0] = amp;
             v_[pol][modeIdx0] = 0.0;
         }
-        double invNorm = evaluateNonlinearPotentialAndGrad();
-        psi_ = 1.0 / invNorm;
+        double Vp = evaluateNonlinearPotential();
+        psi_ = std::sqrt(2.0 * (Vp + cfg_.savGaugeEps));
     }
 
     void setBendSemitones(double semitones) {
@@ -166,480 +178,349 @@ public:
             double xf = p_.fretPosition(fretTarget_);
             double xfPrev = (fretTarget_ > 1) ? p_.fretPosition(fretTarget_ - 1) : 0.0;
             fingerPosX_ = xf - std::min(6.0e-3, 0.30 * (xf - xfPrev));
-            double norm = std::sqrt(2.0 / p_.length);
-            double n2 = 0.0;
-            for (int m = 0; m < Nm_; ++m) {
-                double val = norm * std::sin(pWave_[m] * fingerPosX_);
-                fingerPhi_[m] = val;
-                n2 += val * val;
-            }
-            fingerPhiNormSq_ = n2;
+            fillPhi(fingerPosX_, fingerPhi_);
+            updateFretResiduals();
+            invalidateCache(fingerPhi_.data());
         }
         fingerPressTarget_ = std::clamp(press01, 0.0, 1.0);
     }
 
-    void setPalmMute(double mute01) {
-        double clamped = std::clamp(mute01, 0.0, 1.0);
-        if (std::abs(clamped - palmMute_) < 1e-6) return;
-        palmMute_ = clamped;
-        updateDampingPrecomp();
-    }
+    void setPalmMute(double mute01) { palmMute_ = std::clamp(mute01, 0.0, 1.0); }
 
     void triggerPluck(const PluckEvent& ev) {
         pluck_.trigger(ev);
-        double xp = ev.posNorm * p_.length;
+        pluckX_ = ev.posNorm * L_;
         double wp = std::max(1.0e-3, ev.widthM);
-        double norm = std::sqrt(2.0 / p_.length);
-        double n2 = 0.0;
+        const double norm = std::sqrt(2.0 / L_);
         for (int m = 0; m < Nm_; ++m) {
+            // Modal projection of a raised-cosine force window of half-width wp
             double arg = pWave_[m] * wp;
             double lp = 1.0;
             if (arg > 1e-6) {
                 double denom = 1.0 - (arg / kPi) * (arg / kPi);
                 lp = (std::abs(denom) > 1e-4) ? (std::sin(arg) / (arg * denom)) : 0.5;
             }
-            double val = norm * std::sin(pWave_[m] * xp) * lp;
-            pluckPhi_[m] = val;
-            n2 += val * val;
+            pluckPhi_[m] = norm * std::sin(pWave_[m] * pluckX_) * lp;
         }
-        pluckPhiNormSq_ = n2;
+        invalidateCache(pluckPhi_.data());
     }
 
+    // Bridge interface for the joint 6-string solve. Velocities and mobilities refer to the
+    // saddle displacement u_p; F is the force the string exerts ON the body (string feels -F).
+    //   u_p^{n+1/2} = vFree[p] - sum_p' A[p][p'] F_p'
     struct BridgePrep {
         double vFree[2] = {0.0, 0.0};
-        double alpha[2] = {0.0, 0.0};
+        double A[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
         double deltaTension = 0.0;
     };
 
+    // One SAV step (Bilbao et al. 2022, Eq. 34) with bordered mass matrix and centered point
+    // operators:  P v+ = r,  P = M_d + sum_i W_i a_i a_i^T + beta beta^T,  M_d = M + k/2 C.
+    // P^{-1} is applied in closed form: bordered Schur complement for M_d, Woodbury for the
+    // point operators (cached M_d^{-1} a_i), Sherman-Morrison for beta (Bilbao Eq. 29).
+    // Every solution vector is kept as a scalar combination of invD r0, invD g, w0 and t_i,
+    // so the state is touched in three fused passes per step.
     BridgePrep prepareStep() {
         if (std::abs(fingerPressTarget_ - fingerPress_) > 1e-7) {
             const double fingerAlpha = 1.0 - std::exp(-k_ / 0.0025);
             fingerPress_ += fingerAlpha * (fingerPressTarget_ - fingerPress_);
         }
-
-        // 1. Pluck external modal force
-        activePluckDamp_ = 0.0;
-        hasExtForce_ = false;
-        if (pluck_.isActive()) {
-            auto ps = pluck_.step(k_);
-            const double* __restrict pPhi = pluckPhi_.data();
-            double* __restrict fV = fExt_[0].data();
-            double* __restrict fH = fExt_[1].data();
-            const double kFV = k_ * ps.forceV;
-            const double kFH = k_ * ps.forceH;
-            for (int m = 0; m < NmPad_; ++m) {
-                fV[m] = kFV * pPhi[m];
-                fH[m] = kFH * pPhi[m];
-            }
-            hasExtForce_ = true;
-            if (cfg_.enableDamping) activePluckDamp_ = ps.dampTouch;
-        }
-
-        // 2. Evaluate SAV nonlinear potential & raw gradient g_raw
-        const double invNorm = evaluateNonlinearPotentialAndGrad();
-        const double halfK = 0.5 * k_;
         const double k = k_;
-        const double psi = psi_;
-        const int N = NmPad_;
+        const double halfK = 0.5 * k;
+        const double a = mu_ * L_ / 3.0;
 
-        const double gScale = invNorm;
-        const double bScale = halfK * invNorm;
-
-        // 2b. Dot product gDotVPrev = g0.v0 + g1.v1 (AVX2 FMA)
-        double gDotVPrev = 0.0;
-        {
-            const double* __restrict g0 = g_[0].data();
-            const double* __restrict g1 = g_[1].data();
-            const double* __restrict v0P = v_[0].data();
-            const double* __restrict v1P = v_[1].data();
-#if defined(__AVX2__)
-            __m256d acc = _mm256_setzero_pd();
-            for (int m = 0; m < N; m += 4) {
-                acc = _mm256_fmadd_pd(_mm256_loadu_pd(g0 + m), _mm256_loadu_pd(v0P + m), acc);
-                acc = _mm256_fmadd_pd(_mm256_loadu_pd(g1 + m), _mm256_loadu_pd(v1P + m), acc);
-            }
-            gDotVPrev = hsum256_pd(acc);
-#else
-            for (int m = 0; m < N; ++m) {
-                gDotVPrev += g0[m] * v0P[m] + g1[m] * v1P[m];
-            }
-#endif
+        // 1. External pluck force and finger-contact damping
+        double pluckDamp = 0.0;
+        double Fp[2] = {0.0, 0.0};
+        if (pluck_.isActive()) {
+            auto ps = pluck_.step(k);
+            Fp[0] = ps.forceV;
+            Fp[1] = ps.forceH;
+            if (cfg_.enableDamping) pluckDamp = ps.dampTouch;
         }
-        const double betaDotVPrev = bScale * gDotVPrev;
-        const double gRhsCoeff = -(k * gScale * psi + bScale * betaDotVPrev);
 
-        // 3. Zero-division AVX2 FMA pass: compute M_d^{-1} * r_lin and M_d^{-1} * g_raw
-        //    Then apply P^{-1} (exact SPD implicit fret + finger-pad + point dampers) to BOTH v0 and w
-        //    BEFORE the SAV Sherman-Morrison rank-1 solve!
-        //    This solves (P + beta*beta^T) v = r EXACTLY, guaranteeing strict discrete passivity
-        //    even under simultaneous fretting + violent fret buzz + Kirchhoff-Carrier nonlinearity!
-        const double* __restrict invMd = invMd_.data();
-        const double* __restrict mMinC = mMinusHalfKC_.data();
-        const double* __restrict kKm = kTimesKMode_.data();
+        // 2. Pass A: nonlinear potential V'(z^n), Kirchhoff-Carrier tension, contact gradients
+        const double Vp = evaluateNonlinearPotential();
+        const double gScale = 1.0 / std::sqrt(2.0 * (Vp + cfg_.savGaugeEps)); // g = gScale grad
+        const double bS = halfK * gScale;                                       // beta = bS grad
 
-        // Add known implicit-fret spring force k * k_s * (yTarget - phi^T q^n) * phi into fExt_
+        // 3. Point operators (centered springs / dampers)
+        nOps_[0] = nOps_[1] = 0;
         const bool isFretted = (fretTarget_ > 0 && fingerPress_ > 1e-4);
-        const double kFret = isFretted ? (1.8e5 * fingerPress_) : 0.0;
-        const double cFret = (isFretted && cfg_.enableDamping) ? (5.0 * fingerPress_) : 0.0;
-        const double kPad  = isFretted ? (1.5e4 * fingerPress_) : 0.0;
-        const double cPad  = (isFretted && cfg_.enableDamping) ? (22.0 * fingerPress_) : 0.0;
-
         if (isFretted) {
-            if (!hasExtForce_) {
-                std::fill(fExt_[0].begin(), fExt_[0].end(), 0.0);
-                std::fill(fExt_[1].begin(), fExt_[1].end(), 0.0);
-                hasExtForce_ = true;
+            const int fi = fretTarget_ - 1;
+            const double xf = fretX_[fretTarget_];
+            const double kF = springWithStaticCorrection(cfg_.fretK * fingerPress_, residFret_);
+            const double kP = springWithStaticCorrection(cfg_.padK * fingerPress_, residPad_);
+            const double cF = cfg_.enableDamping ? cfg_.fretC * fingerPress_ : 0.0;
+            const double cP = cfg_.enableDamping ? cfg_.padC * fingerPress_ : 0.0;
+            const double bf = fretB_[fi];
+            addOp(0, xf / L_, fretPhi_[fi].data(), kF, cF, bf);
+            addOp(1, xf / L_, fretPhi_[fi].data(), kF, cF, 0.0);
+            addOp(0, fingerPosX_ / L_, fingerPhi_.data(), kP, cP, bf);
+            addOp(1, fingerPosX_ / L_, fingerPhi_.data(), kP, cP, 0.0);
+        }
+        if (pluckDamp > 1e-9) {
+            addOp(0, pluckX_ / L_, pluckPhi_.data(), 0.0, pluckDamp, 0.0);
+            addOp(1, pluckX_ / L_, pluckPhi_.data(), 0.0, pluckDamp, 0.0);
+        }
+        if (palmMute_ > 1e-4 && cfg_.enableDamping) {
+            // Palm ~18 mm from the saddle: damper of a few string wave impedances sqrt(T mu) (model choice)
+            const double cPalm = 3.0 * palmMute_ * palmMute_ * std::sqrt(effectiveTension_ * mu_);
+            addOp(0, palmX_ / L_, palmPhi_.data(), 0.0, cPalm, 0.0);
+            addOp(1, palmX_ / L_, palmPhi_.data(), 0.0, cPalm, 0.0);
+        }
+        for (int b = 0; b < numContacts_; ++b) {
+            addOp(0, contactAu_[b], fretPhi_[contactFret_[b]].data(), 0.0, contactC_[b], 0.0);
+        }
+        prepareWoodbury(0);
+        if (nOps_[1] > 0 && sameOpsAsV()) {
+            for (int i = 0; i < nOps_[1]; ++i) ops_[1][i].ci = ops_[0][i].ci;
+            if (!factorMatches(1)) {
+                std::copy(&chol_[0][0][0], &chol_[0][0][0] + kMaxOps * kMaxOps, &chol_[1][0][0]);
+                std::copy(cholInvDiag_[0], cholInvDiag_[0] + kMaxOps, cholInvDiag_[1]);
+                storeFactorSignature(1);
             }
-            const double bf = fretB_[fretTarget_ - 1];
-            addPointSpringRhs(0, fretPhi_[fretTarget_ - 1], kFret, bf);
-            addPointSpringRhs(1, fretPhi_[fretTarget_ - 1], kFret, 0.0);
-            addPointSpringRhs(0, fingerPhi_, kPad, bf);
-            addPointSpringRhs(1, fingerPhi_, kPad, 0.0);
+        } else {
+            prepareWoodbury(1);
         }
 
-        const bool hasPointOps = isFretted ||
-            (cfg_.enableDamping && (activePluckDamp_ > 1e-6 || numActiveBarrierDamps_ > 0));
-
-        double gDotV0 = 0.0;
-        double gDotW = 0.0;
-
-#if defined(__AVX2__)
-        __m256d vGRhs = _mm256_set1_pd(gRhsCoeff);
-        __m256d accV0 = _mm256_setzero_pd();
-        __m256d accW = _mm256_setzero_pd();
+        // 4. Pass B per polarization: r0 (RHS without SAV and point-op terms), g, and the dot
+        //    products the closed-form solve needs.
+        double gDotVPrev = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
-            const double* __restrict qP = q_[pol].data();
-            const double* __restrict vP = v_[pol].data();
-            const double* __restrict gP = g_[pol].data();
-            double* __restrict v0P = v0_[pol].data();
-            double* __restrict wP = w_[pol].data();
-            if (hasExtForce_) {
-                const double* __restrict fP = fExt_[pol].data();
-                for (int m = 0; m < N; m += 4) {
-                    __m256d gm = _mm256_loadu_pd(gP + m);
-                    __m256d im = _mm256_loadu_pd(invMd + m);
-                    __m256d rhs = _mm256_mul_pd(_mm256_loadu_pd(mMinC + m), _mm256_loadu_pd(vP + m));
-                    rhs = _mm256_fnmadd_pd(_mm256_loadu_pd(kKm + m), _mm256_loadu_pd(qP + m), rhs);
-                    rhs = _mm256_fmadd_pd(vGRhs, gm, rhs);
-                    rhs = _mm256_add_pd(rhs, _mm256_loadu_pd(fP + m));
-                    __m256d v0m = _mm256_mul_pd(rhs, im);
-                    __m256d wm = _mm256_mul_pd(gm, im);
-                    _mm256_storeu_pd(v0P + m, v0m);
-                    _mm256_storeu_pd(wP + m, wm);
-                    if (!hasPointOps) {
-                        accV0 = _mm256_fmadd_pd(gm, v0m, accV0);
-                        accW = _mm256_fmadd_pd(gm, wm, accW);
-                    }
-                }
-            } else {
-                for (int m = 0; m < N; m += 4) {
-                    __m256d gm = _mm256_loadu_pd(gP + m);
-                    __m256d im = _mm256_loadu_pd(invMd + m);
-                    __m256d rhs = _mm256_mul_pd(_mm256_loadu_pd(mMinC + m), _mm256_loadu_pd(vP + m));
-                    rhs = _mm256_fnmadd_pd(_mm256_loadu_pd(kKm + m), _mm256_loadu_pd(qP + m), rhs);
-                    rhs = _mm256_fmadd_pd(vGRhs, gm, rhs);
-                    __m256d v0m = _mm256_mul_pd(rhs, im);
-                    __m256d wm = _mm256_mul_pd(gm, im);
-                    _mm256_storeu_pd(v0P + m, v0m);
-                    _mm256_storeu_pd(wP + m, wm);
-                    if (!hasPointOps) {
-                        accV0 = _mm256_fmadd_pd(gm, v0m, accV0);
-                        accW = _mm256_fmadd_pd(gm, wm, accW);
-                    }
-                }
+            PolSolve& s = sol_[pol];
+            passB(pol, k * Fp[pol]);
+            s.r0u = a * vu_[pol] + mu_ * s.gamV - k * kuu_ * u_[pol] + k * Fp[pol] * pluckX_ / L_;
+            gDotVPrev += s.gv + gu_[pol] * vu_[pol];
+            for (int i = 0; i < nOps_[pol]; ++i) {
+                const Op& op = ops_[pol][i];
+                const CacheEntry& c = cache_[op.ci];
+                msimd::dot4(op.phi, c.t.data(), q_[pol].data(), v_[pol].data(),
+                            r0_[pol].data(), g_[pol].data(), Np_, s.pq[i], s.pv[i], s.tr[i], s.tg[i]);
             }
         }
-        if (!hasPointOps) {
-            gDotV0 = hsum256_pd(accV0);
-            gDotW = hsum256_pd(accW);
-        }
-#else
+        // SAV coefficient on grad in the RHS: k g psi^- + beta (beta^T v^-)
+        const double cg = k * gScale * psi_ + bS * bS * gDotVPrev;
+
+        // 5. Closed-form solve per polarization
+        double sumGx = 0.0, sumGw = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
-            const double* __restrict qP = q_[pol].data();
-            const double* __restrict vP = v_[pol].data();
-            const double* __restrict gP = g_[pol].data();
-            double* __restrict v0P = v0_[pol].data();
-            double* __restrict wP = w_[pol].data();
-            const double* __restrict fP = fExt_[pol].data();
-            for (int m = 0; m < N; ++m) {
-                double gm = gP[m];
-                double im = invMd[m];
-                double rhs = mMinC[m] * vP[m] - kKm[m] * qP[m] + gRhsCoeff * gm + (hasExtForce_ ? fP[m] : 0.0);
-                double v0m = rhs * im;
-                double wm = gm * im;
-                v0P[m] = v0m;
-                wP[m] = wm;
-                if (!hasPointOps) {
-                    gDotV0 += gm * v0m;
-                    gDotW += gm * wm;
-                }
+            PolSolve& s = sol_[pol];
+            const int K = nOps_[pol];
+            const double gu = gu_[pol];
+            s.xuR0 = (s.r0u - s.wr) * invSchur_;
+            s.xuG = (gu - s.wg) * invSchur_;
+            const double gR0 = gu * s.xuR0 + s.dr - s.xuR0 * s.wg;   // grad^T M_d^{-1} r0
+            const double gG = gu * s.xuG + s.dg - s.xuG * s.wg;      // grad^T M_d^{-1} grad
+            double gt[kMaxOps], tu[kMaxOps], h[kMaxOps], aG[kMaxOps], lam[kMaxOps];
+            for (int i = 0; i < K; ++i) {
+                const Op& op = ops_[pol][i];
+                const CacheEntry& c = cache_[op.ci];
+                tu[i] = c.tu;
+                gt[i] = s.tg[i] + gu * c.tu;                         // grad^T t_i
+                aG[i] = gt[i];                                       // a_i^T M_d^{-1} grad
+                const double yN = s.pq[i] + op.au * u_[pol];
+                const double vN = s.pv[i] + op.au * vu_[pol];
+                s.c[i] = -k * op.kS * (yN - op.yT) + (0.5 * k * k * op.kS - halfK * op.c) * vN;
             }
+            // Woodbury right-hand sides: A^T M_d^{-1} r
+            for (int j = 0; j < K; ++j) {
+                double hj = s.tr[j] + cache_[ops_[pol][j].ci].tu * s.r0u - cg * aG[j];
+                for (int i = 0; i < K; ++i) hj += s.c[i] * gram_[ops_[pol][j].ci][ops_[pol][i].ci];
+                h[j] = hj;
+            }
+            cholSolve(pol, h, lam);
+            cholSolve(pol, aG, s.muW);
+            cholSolve(pol, tu, s.nu);
+            double gx = gR0 - cg * gG, gw = gG, gte = s.xuG;
+            double xU = s.xuR0 - cg * s.xuG, wvU = s.xuG, teU = invSchur_;
+            for (int i = 0; i < K; ++i) {
+                s.cx[i] = s.c[i] - lam[i];
+                gx += s.cx[i] * gt[i];
+                gw -= s.muW[i] * gt[i];
+                gte -= s.nu[i] * gt[i];
+                xU += s.cx[i] * tu[i];
+                wvU -= s.muW[i] * tu[i];
+                teU -= s.nu[i] * tu[i];
+            }
+            s.gte = gte;
+            s.xU = xU;
+            s.wvU = wvU;
+            s.teU = teU;
+            sumGx += gx;
+            sumGw += gw;
         }
-#endif
-
-        // Apply exact SPD point-constraint inverse P^{-1} to BOTH v0 and w BEFORE SAV Sherman-Morrison!
-        // Uses implicit y^{n+1} = y^n + k*v^{n+1/2} (cEff = c + k*k_s, deadbeat-stable |z|=1/sqrt(1+Omega^2) <= 1
-        // for arbitrarily stiff frets on the lightest high E4 string!) AND solves ALL simultaneous point
-        // constraints jointly via exact Woodbury Cholesky (at most 5x5) so P^{-1} is ALWAYS strictly SPD!
-        if (hasPointOps) {
-            const double* ptrsV[6]{}; double weightsV[6]{}; int nV = 0;
-            const double* ptrsH[4]{}; double weightsH[4]{}; int nH = 0;
-
-            if (isFretted) {
-                const double cEffFret = cFret + k_ * kFret;
-                const double cEffPad  = cPad  + k_ * kPad;
-                ptrsV[nV] = fretPhi_[fretTarget_ - 1].data(); weightsV[nV++] = cEffFret;
-                ptrsV[nV] = fingerPhi_.data();                weightsV[nV++] = cEffPad;
-                ptrsH[nH] = fretPhi_[fretTarget_ - 1].data(); weightsH[nH++] = cEffFret;
-                ptrsH[nH] = fingerPhi_.data();                weightsH[nH++] = cEffPad;
-            }
-            if (cfg_.enableDamping) {
-                if (activePluckDamp_ > 1e-6) {
-                    ptrsV[nV] = pluckPhi_.data(); weightsV[nV++] = activePluckDamp_;
-                    ptrsH[nH] = pluckPhi_.data(); weightsH[nH++] = activePluckDamp_;
-                }
-                for (int b = 0; b < numActiveBarrierDamps_ && nV < 6; ++b) {
-                    int fi = activeBarrierFretIdx_[b];
-                    ptrsV[nV] = fretPhi_[fi].data(); weightsV[nV++] = activeBarrierDampC_[b];
-                }
-            }
-
-            applyWoodburyExact(v0_[0], w_[0], ptrsV, weightsV, nV);
-            applyWoodburyExact(v0_[1], w_[1], ptrsH, weightsH, nH);
-
-            // Recompute exact dot products g^T (P^{-1} r) and g^T (P^{-1} g)
-#if defined(__AVX2__)
-            __m256d aV0 = _mm256_setzero_pd(), aW = _mm256_setzero_pd();
-            for (int pol = 0; pol < 2; ++pol) {
-                const double* __restrict gP = g_[pol].data();
-                const double* __restrict v0P = v0_[pol].data();
-                const double* __restrict wP = w_[pol].data();
-                for (int m = 0; m < N; m += 4) {
-                    __m256d gm = _mm256_loadu_pd(gP + m);
-                    aV0 = _mm256_fmadd_pd(gm, _mm256_loadu_pd(v0P + m), aV0);
-                    aW  = _mm256_fmadd_pd(gm, _mm256_loadu_pd(wP + m), aW);
-                }
-            }
-            gDotV0 = hsum256_pd(aV0);
-            gDotW  = hsum256_pd(aW);
-#else
-            for (int pol = 0; pol < 2; ++pol) {
-                for (int m = 0; m < N; ++m) {
-                    gDotV0 += g_[pol][m] * v0_[pol][m];
-                    gDotW  += g_[pol][m] * w_[pol][m];
-                }
-            }
-#endif
-        }
-
-        const double bScale2 = bScale * bScale;
-        const double smCoeff = (bScale2 * gDotV0) / (1.0 + std::max(0.0, bScale2 * gDotW));
-        lastBScale_ = bScale;
-
-        // 4. Fused Sherman-Morrison subtraction + exact midpoint bridge force F_free!
+        // 6. Sherman-Morrison for the SAV rank-1 term (Bilbao Eq. 29), across both polarizations
+        const double bS2 = bS * bS;
+        const double denom = 1.0 + std::max(0.0, bS2 * sumGw);
+        sm_ = bS2 * sumGx / denom;
+        cg_ = cg;
+        bScale_ = bS;
         BridgePrep prep{};
         prep.deltaTension = deltaTension_;
-
-        if (!cfg_.rigidBridge) {
-            const double* __restrict kgP = kTimesGamma_.data();
-#if defined(__AVX2__)
-            __m256d vSm = _mm256_set1_pd(smCoeff);
-            __m256d vHalfK = _mm256_set1_pd(halfK);
-            for (int pol = 0; pol < 2; ++pol) {
-                double* __restrict v0P = v0_[pol].data();
-                const double* __restrict wP = w_[pol].data();
-                const double* __restrict qP = q_[pol].data();
-                __m256d accF = _mm256_setzero_pd();
-                for (int m = 0; m < N; m += 4) {
-                    __m256d vn = _mm256_fnmadd_pd(vSm, _mm256_loadu_pd(wP + m), _mm256_loadu_pd(v0P + m));
-                    _mm256_storeu_pd(v0P + m, vn);
-                    __m256d qMid = _mm256_fmadd_pd(vHalfK, vn, _mm256_loadu_pd(qP + m));
-                    accF = _mm256_fmadd_pd(_mm256_loadu_pd(kgP + m), qMid, accF);
-                }
-                double fFree = hsum256_pd(accF);
-                lastFFree_[pol] = fFree;
-                prep.vFree[pol] = fFree * invZBridge_;
-                prep.alpha[pol] = invZBridge_;
-            }
-#else
-            for (int pol = 0; pol < 2; ++pol) {
-                double* __restrict v0P = v0_[pol].data();
-                const double* __restrict wP = w_[pol].data();
-                const double* __restrict qP = q_[pol].data();
-                double fFree = 0.0;
-                for (int m = 0; m < N; ++m) {
-                    double vn = v0P[m] - smCoeff * wP[m];
-                    v0P[m] = vn;
-                    fFree += kgP[m] * (qP[m] + halfK * vn);
-                }
-                lastFFree_[pol] = fFree;
-                prep.vFree[pol] = fFree * invZBridge_;
-                prep.alpha[pol] = invZBridge_;
-            }
-#endif
-        } else {
-#if defined(__AVX2__)
-            __m256d vSm = _mm256_set1_pd(smCoeff);
-            for (int pol = 0; pol < 2; ++pol) {
-                double* __restrict v0P = v0_[pol].data();
-                const double* __restrict wP = w_[pol].data();
-                for (int m = 0; m < N; m += 4) {
-                    _mm256_storeu_pd(v0P + m, _mm256_fnmadd_pd(vSm, _mm256_loadu_pd(wP + m), _mm256_loadu_pd(v0P + m)));
-                }
-            }
-#else
-            for (int pol = 0; pol < 2; ++pol) {
-                for (int m = 0; m < N; ++m) v0_[pol][m] -= smCoeff * w_[pol][m];
-            }
-#endif
+        for (int pol = 0; pol < 2; ++pol) {
+            PolSolve& s = sol_[pol];
+            s.xU -= sm_ * s.wvU;
+            cTe_[pol] = bS2 * s.gte / denom;
+            prep.vFree[pol] = s.xU;
         }
+        for (int p = 0; p < 2; ++p)
+            for (int pp = 0; pp < 2; ++pp)
+                prep.A[p][pp] = k * (((p == pp) ? sol_[p].teU : 0.0) - sol_[p].wvU * cTe_[pp]);
+        const double off = 0.5 * (prep.A[0][1] + prep.A[1][0]); // symmetric in exact arithmetic
+        prep.A[0][1] = prep.A[1][0] = off;
         return prep;
     }
 
+    // v+ = x - k F_p t_e,p + k (sum_p' F_p' cTe_p') w_p   (string feels -F at the saddle)
     void finishStep(double fBridgeOnBodyV = 0.0, double fBridgeOnBodyH = 0.0) {
-        const double fB[2] = {fBridgeOnBodyV, fBridgeOnBodyH};
-        const int N = NmPad_;
+        const double F[2] = {fBridgeOnBodyV, fBridgeOnBodyH};
+        const int N = Np_;
         const double k = k_;
-        double gDotVSum = 0.0;
-
-#if defined(__AVX2__)
-        __m256d vK = _mm256_set1_pd(k);
-        __m256d accG = _mm256_setzero_pd();
-        const double* __restrict gamP = gammaBridge_.data();
-
+        const double mix = k * (F[0] * cTe_[0] + F[1] * cTe_[1]);
+        double gDotSum = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
-            double* __restrict qP = q_[pol].data();
-            double* __restrict qPrevP = qPrev_[pol].data();
-            double* __restrict vP = v_[pol].data();
-            const double* __restrict v0P = v0_[pol].data();
-            const double* __restrict gP = g_[pol].data();
-
-            if (cfg_.rigidBridge) {
-                for (int m = 0; m < N; m += 4) {
-                    __m256d vOld = _mm256_loadu_pd(vP + m);
-                    __m256d vNew = _mm256_loadu_pd(v0P + m);
-                    __m256d qOld = _mm256_loadu_pd(qP + m);
-                    accG = _mm256_fmadd_pd(_mm256_loadu_pd(gP + m), _mm256_add_pd(vNew, vOld), accG);
-                    _mm256_storeu_pd(vP + m, vNew);
-                    _mm256_storeu_pd(qPrevP + m, qOld);
-                    _mm256_storeu_pd(qP + m, _mm256_fmadd_pd(vK, vNew, qOld));
-                }
-            } else {
-                __m256d vKVB = _mm256_set1_pd(k * (lastFFree_[pol] - fB[pol]) * invZBridge_);
-                for (int m = 0; m < N; m += 4) {
-                    __m256d vOld = _mm256_loadu_pd(vP + m);
-                    __m256d vNew = _mm256_loadu_pd(v0P + m);
-                    __m256d qOld = _mm256_loadu_pd(qP + m);
-                    accG = _mm256_fmadd_pd(_mm256_loadu_pd(gP + m), _mm256_add_pd(vNew, vOld), accG);
-                    _mm256_storeu_pd(vP + m, vNew);
-                    _mm256_storeu_pd(qPrevP + m, qOld);
-                    __m256d qNew = _mm256_fmadd_pd(vK, vNew, qOld);
-                    qNew = _mm256_fnmadd_pd(vKVB, _mm256_loadu_pd(gamP + m), qNew);
-                    _mm256_storeu_pd(qP + m, qNew);
-                }
+            const PolSolve& s = sol_[pol];
+            const double kF = k * F[pol];
+            const double alpha = -cg_ - sm_ + mix;
+            const double beta = -s.xuR0 - alpha * s.xuG + kF * invSchur_;
+            const int K = nOps_[pol];
+            // Operator responses: the first two inline in the fused pass, the rest pre-summed
+            const double* t0 = zeros_.data();
+            const double* t1 = zeros_.data();
+            const double* ex = zeros_.data();
+            double C0 = 0.0, C1 = 0.0;
+            for (int i = 0; i < K; ++i) {
+                const double Ci = s.cx[i] + (sm_ - mix) * s.muW[i] + kF * s.nu[i];
+                const double* t = cache_[ops_[pol][i].ci].t.data();
+                if (i == 0) { t0 = t; C0 = Ci; }
+                else if (i == 1) { t1 = t; C1 = Ci; }
+                else if (i == 2) { msimd::scale(extra_.data(), Ci, t, N); ex = extra_.data(); }
+                else msimd::axpy(extra_.data(), Ci, t, N);
             }
-        }
-        gDotVSum = hsum256_pd(accG);
+            const double vuNew = s.xU - kF * s.teU + mix * s.wvU;
+            gDotSum += gu_[pol] * (vuNew + vu_[pol]) + s.gv;
+            vu_[pol] = vuNew;
+            uPrev_[pol] = u_[pol];
+            u_[pol] += k * vuNew;
+#if defined(__AVX2__)
+            {
+                double gv = 0.0;
+                if (K == 0) gv = passC<0, false>(pol, alpha, beta, C0, C1, t0, t1, ex);
+                else if (K == 1) gv = passC<1, false>(pol, alpha, beta, C0, C1, t0, t1, ex);
+                else if (K == 2) gv = passC<2, false>(pol, alpha, beta, C0, C1, t0, t1, ex);
+                else gv = passC<2, true>(pol, alpha, beta, C0, C1, t0, t1, ex);
+                gDotSum += gv;
+            }
 #else
-        for (int pol = 0; pol < 2; ++pol) {
-            double* __restrict qP = q_[pol].data();
-            double* __restrict qPrevP = qPrev_[pol].data();
-            double* __restrict vP = v_[pol].data();
-            const double* __restrict v0P = v0_[pol].data();
-            const double* __restrict gP = g_[pol].data();
-            const double kVB = cfg_.rigidBridge ? 0.0 : (k * (lastFFree_[pol] - fB[pol]) * invZBridge_);
-            const double* __restrict gamP = gammaBridge_.data();
+            double* qP = q_[pol].data();
+            double* qPrevP = qPrev_[pol].data();
+            double* vP = v_[pol].data();
+            const double* gP = g_[pol].data();
+            const double* rP = r0_[pol].data();
+            const double* iD = invD_.data();
+            const double* w0 = w0_.data();
             for (int m = 0; m < N; ++m) {
-                double vOld = vP[m];
-                double vNew = v0P[m];
-                gDotVSum += gP[m] * (vNew + vOld);
+                double vNew = iD[m] * (rP[m] + alpha * gP[m]) + beta * w0[m] + C0 * t0[m] + C1 * t1[m] + ex[m];
+                gDotSum += gP[m] * vNew;
                 vP[m] = vNew;
                 qPrevP[m] = qP[m];
-                qP[m] += k * vNew - kVB * gamP[m];
+                qP[m] += k * vNew;
             }
+#endif
+            lastBridgeForce_[pol] = F[pol];
         }
+        psi_ += bScale_ * gDotSum; // Bilbao Eq. 23c / 34c: psi+ = psi- + beta^T (v+ + v-)
+    }
+
+#if defined(__AVX2__)
+    // Pass C: v+ = invD (r0 + alpha g) + beta w0 + C0 t0 + C1 t1 (+ ex); q-history update;
+    // returns g . v+. Unused operator streams are compiled out.
+    template <int kNT, bool kEx>
+    double passC(int pol, double alpha, double beta, double C0, double C1,
+                 const double* t0, const double* t1, const double* ex) {
+        const int N = Np_;
+        double* qP = q_[pol].data();
+        double* qPrevP = qPrev_[pol].data();
+        double* vP = v_[pol].data();
+        const double* gP = g_[pol].data();
+        const double* rP = r0_[pol].data();
+        const double* iD = invD_.data();
+        const double* w0 = w0_.data();
+        const __m256d vA = _mm256_set1_pd(alpha), vB = _mm256_set1_pd(beta), vK = _mm256_set1_pd(k_);
+        const __m256d vC0 = _mm256_set1_pd(C0), vC1 = _mm256_set1_pd(C1);
+        __m256d acc = _mm256_setzero_pd();
+        for (int m = 0; m < N; m += 4) {
+            const __m256d gm = _mm256_loadu_pd(gP + m);
+            __m256d vNew = _mm256_mul_pd(_mm256_loadu_pd(iD + m), _mm256_fmadd_pd(vA, gm, _mm256_loadu_pd(rP + m)));
+            vNew = _mm256_fmadd_pd(vB, _mm256_loadu_pd(w0 + m), vNew);
+            if constexpr (kNT >= 1) vNew = _mm256_fmadd_pd(vC0, _mm256_loadu_pd(t0 + m), vNew);
+            if constexpr (kNT >= 2) vNew = _mm256_fmadd_pd(vC1, _mm256_loadu_pd(t1 + m), vNew);
+            if constexpr (kEx) vNew = _mm256_add_pd(vNew, _mm256_loadu_pd(ex + m));
+            acc = _mm256_fmadd_pd(gm, vNew, acc);
+            _mm256_storeu_pd(vP + m, vNew);
+            const __m256d qOld = _mm256_loadu_pd(qP + m);
+            _mm256_storeu_pd(qPrevP + m, qOld);
+            _mm256_storeu_pd(qP + m, _mm256_fmadd_pd(vK, vNew, qOld));
+        }
+        return msimd::hsum(acc);
+    }
 #endif
 
-        psi_ += lastBScale_ * gDotVSum;
-    }
-
+    // Standalone step: rigid bridge (u_p held at 0 by the string's own 2x2 constraint solve)
+    // or free bridge end (no coupling force).
     void step() {
-        prepareStep();
-        finishStep(0.0, 0.0);
+        BridgePrep pr = prepareStep();
+        double F[2] = {0.0, 0.0};
+        if (cfg_.rigidBridge) {
+            const double det = pr.A[0][0] * pr.A[1][1] - pr.A[0][1] * pr.A[1][0];
+            F[0] = (pr.A[1][1] * pr.vFree[0] - pr.A[0][1] * pr.vFree[1]) / det;
+            F[1] = (pr.A[0][0] * pr.vFree[1] - pr.A[1][0] * pr.vFree[0]) / det;
+        }
+        finishStep(F[0], F[1]);
     }
 
-    double rigidBridgeForce(int pol) const {
-        const double Ttot = effectiveTension_ + (cfg_.enableNonlinearity ? deltaTension_ : 0.0);
-        const double EI = p_.bendingStiffness;
-        const double* __restrict qP = q_[pol].data();
-        const double* __restrict sP = bridgeForceSign_.data();
-        const double* __restrict p2P = pWaveSq_.data();
-        double f = 0.0;
-        for (int m = 0; m < NmPad_; ++m) {
-            f += sP[m] * (Ttot + EI * p2P[m]) * qP[m];
-        }
-        return f;
-    }
+    // Force exerted by the string on the bridge = the constraint force of the last step
+    // (Debut & Antunes Eq. 6 F_c, at the string/bridge contact).
+    double rigidBridgeForce(int pol) const { return lastBridgeForce_[pol]; }
+    double bridgeForce(int pol) const { return lastBridgeForce_[pol]; }
 
     double displacementAt(int pol, double x) const {
-        double norm = std::sqrt(2.0 / p_.length);
-        double y = 0.0;
-        for (int m = 0; m < Nm_; ++m) {
-            y += norm * std::sin(pWave_[m] * x) * q_[pol][m];
-        }
+        const double norm = std::sqrt(2.0 / L_);
+        double y = (x / L_) * u_[pol];
+        for (int m = 0; m < Nm_; ++m) y += norm * std::sin(pWave_[m] * x) * q_[pol][m];
         return y;
     }
 
     double velocityAt(int pol, double x) const {
-        double norm = std::sqrt(2.0 / p_.length);
-        double vy = 0.0;
-        for (int m = 0; m < Nm_; ++m) {
-            vy += norm * std::sin(pWave_[m] * x) * v_[pol][m];
-        }
+        const double norm = std::sqrt(2.0 / L_);
+        double vy = (x / L_) * vu_[pol];
+        for (int m = 0; m < Nm_; ++m) vy += norm * std::sin(pWave_[m] * x) * v_[pol][m];
         return vy;
     }
 
-    // Fused AVX2 pickup readout returning both displacement and velocity in ONE memory pass!
+    // Weighted readout; weights has Np modal entries followed by one ramp (u) entry.
     void weightedDispAndVel(int pol, const std::vector<double>& weights,
                             double& outDisp, double& outVel) const {
-        const double* __restrict qP = q_[pol].data();
-        const double* __restrict vP = v_[pol].data();
-        const double* __restrict wP = weights.data();
-        const int N = NmPad_;
-#if defined(__AVX2__)
-        __m256d accQ = _mm256_setzero_pd();
-        __m256d accV = _mm256_setzero_pd();
-        for (int m = 0; m < N; m += 4) {
-            __m256d wm = _mm256_loadu_pd(wP + m);
-            accQ = _mm256_fmadd_pd(wm, _mm256_loadu_pd(qP + m), accQ);
-            accV = _mm256_fmadd_pd(wm, _mm256_loadu_pd(vP + m), accV);
-        }
-        outDisp = hsum256_pd(accQ);
-        outVel = hsum256_pd(accV);
-#else
-        double y = 0.0, vy = 0.0;
-        for (int m = 0; m < N; ++m) { y += wP[m] * qP[m]; vy += wP[m] * vP[m]; }
-        outDisp = y;
-        outVel = vy;
-#endif
+        double y, vy;
+        msimd::dot2(weights.data(), q_[pol].data(), v_[pol].data(), Np_, y, vy);
+        outDisp = y + weights[Np_] * u_[pol];
+        outVel = vy + weights[Np_] * vu_[pol];
     }
 
     double weightedDisplacement(int pol, const std::vector<double>& weights) const {
-        double d = 0.0, v = 0.0;
-        weightedDispAndVel(pol, weights, d, v);
-        return d;
+        double d = 0.0, v = 0.0; weightedDispAndVel(pol, weights, d, v); return d;
     }
-
     double weightedVelocity(int pol, const std::vector<double>& weights) const {
-        double d = 0.0, v = 0.0;
-        weightedDispAndVel(pol, weights, d, v);
-        return v;
+        double d = 0.0, v = 0.0; weightedDispAndVel(pol, weights, d, v); return v;
     }
 
+    // Gaussian pole-piece aperture (Fourier transform applied per mode), optional humbucker pair.
     std::vector<double> buildPickupWeights(double xPu, double apertureW, double humbuckerSpacing = 0.0) const {
-        std::vector<double> w(NmPad_, 0.0);
-        double sigma = apertureW / 2.355;
-        double norm = std::sqrt(2.0 / p_.length);
+        std::vector<double> w(Np_ + 1, 0.0);
+        const double sigma = apertureW / 2.355;
+        const double norm = std::sqrt(2.0 / L_);
         for (int m = 0; m < Nm_; ++m) {
             double pm = pWave_[m];
             double lp = std::exp(-0.5 * pm * pm * sigma * sigma);
@@ -650,327 +531,509 @@ public:
             }
             w[m] = norm * comb * lp;
         }
+        w[Np_] = xPu / L_; // the ramp is linear: its aperture average at x_pu is x_pu/L
         return w;
     }
 
+    // Discrete Hamiltonian H^{n+1/2} (Bilbao Eq. 37 with bordered M; excludes point-spring energy)
     double computeDiscreteEnergy() const {
-        double kin = 0.0;
-        double potLin = 0.0;
-        const double mu = p_.linearDensity;
+        const double a = mu_ * L_ / 3.0;
+        double e = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
+            double bDotV = 0.0, vv = 0.0, pot = 0.0;
             for (int m = 0; m < Nm_; ++m) {
-                kin += 0.5 * mu * v_[pol][m] * v_[pol][m];
-                potLin += 0.5 * kMode_[m] * q_[pol][m] * qPrev_[pol][m];
+                bDotV += gamma_[m] * v_[pol][m];
+                vv += v_[pol][m] * v_[pol][m];
+                pot += kMode_[m] * q_[pol][m] * qPrev_[pol][m];
             }
+            const double vu = vu_[pol];
+            e += 0.5 * (a * vu * vu + 2.0 * mu_ * vu * bDotV + mu_ * vv);
+            e += 0.5 * (pot + kuu_ * u_[pol] * uPrev_[pol]);
         }
-        return kin + potLin + 0.5 * psi_ * psi_;
+        return e + 0.5 * psi_ * psi_;
     }
 
     int numModes() const { return Nm_; }
-    double bridgeMobilityAlpha() const { return invZBridge_; }
     double deltaTension() const { return deltaTension_; }
+    double bridgeDisplacement(int pol) const { return u_[pol]; }
     const StringParams& params() const { return p_; }
 
 private:
-    // Add known implicit-fret spring force k * k_s * (yTarget - phi^T q^n) * phi into fExt_[pol]
-    void addPointSpringRhs(int pol, const std::vector<double>& phi, double kSpring, double yTarget) {
-        if (kSpring <= 0.0) return;
-        const double* __restrict qP = q_[pol].data();
-        const double* __restrict pP = phi.data();
-        double* __restrict fP = fExt_[pol].data();
-        const int N = NmPad_;
-        double yCur = 0.0;
-#if defined(__AVX2__)
-        __m256d acc = _mm256_setzero_pd();
-        for (int m = 0; m < N; m += 4) acc = _mm256_fmadd_pd(_mm256_loadu_pd(pP + m), _mm256_loadu_pd(qP + m), acc);
-        yCur = hsum256_pd(acc);
-        __m256d vKF = _mm256_set1_pd(k_ * kSpring * (yTarget - yCur));
-        for (int m = 0; m < N; m += 4) {
-            _mm256_storeu_pd(fP + m, _mm256_fmadd_pd(vKF, _mm256_loadu_pd(pP + m), _mm256_loadu_pd(fP + m)));
+    struct Op {
+        double au = 0.0;           // ramp coefficient x_c / L
+        const double* phi = nullptr;
+        double kS = 0.0;           // spring stiffness (N/m)
+        double c = 0.0;            // damping (Ns/m)
+        double yT = 0.0;           // spring rest position (m)
+        double W = 0.0;            // coefficient in P: k c/2 + k^2 kS/2
+        int ci = -1;               // response cache slot
+    };
+    // Cached t = M_d^{-1} a for an operator vector a = (au, phi). Shared by both polarizations
+    // (M_d is identical for V and H); invalidated when M_d changes or phi is rewritten.
+    struct CacheEntry {
+        const double* phi = nullptr;
+        double au = 0.0;
+        int ver = -1;
+        std::vector<double> t;
+        double tu = 0.0;
+        unsigned stamp = 0;
+    };
+    // Per-polarization scalars of the closed-form solve
+    struct PolSolve {
+        double gamV = 0.0, gv = 0.0, dr = 0.0, dg = 0.0, wr = 0.0, wg = 0.0;
+        double r0u = 0.0, xuR0 = 0.0, xuG = 0.0;
+        double xU = 0.0, wvU = 0.0, teU = 0.0, gte = 0.0;
+        double pq[kMaxOps]{}, pv[kMaxOps]{}, tr[kMaxOps]{}, tg[kMaxOps]{};
+        double c[kMaxOps]{}, cx[kMaxOps]{}, muW[kMaxOps]{}, nu[kMaxOps]{};
+    };
+
+    void fillPhi(double x, std::vector<double>& phi) const {
+        const double norm = std::sqrt(2.0 / L_);
+        for (int m = 0; m < Nm_; ++m) phi[m] = norm * std::sin(pWave_[m] * x);
+    }
+
+    void invalidateCache(const double* phi) {
+        for (int i = 0; i < kMaxOps; ++i) {
+            if (cache_[i].phi == phi) {
+                cache_[i].ver = -1;
+                ++cacheEpoch_;
+                for (int j = 0; j < kMaxOps; ++j) gramOk_[i][j] = gramOk_[j][i] = false;
+            }
         }
+    }
+
+    bool sameOpsAsV() const {
+        if (nOps_[0] != nOps_[1]) return false;
+        for (int i = 0; i < nOps_[0]; ++i) {
+            const Op& a = ops_[0][i];
+            const Op& b = ops_[1][i];
+            if (a.phi != b.phi || a.au != b.au || a.W != b.W) return false;
+        }
+        return true;
+    }
+
+    bool inUseThisStep(int slot) const {
+        for (int pol = 0; pol < 2; ++pol)
+            for (int i = 0; i < nOps_[pol]; ++i)
+                if (ops_[pol][i].ci == slot) return true;
+        return false;
+    }
+
+    int cacheSlot(const double* phi, double au) {
+        for (int i = 0; i < kMaxOps; ++i) {
+            CacheEntry& c = cache_[i];
+            if (c.phi == phi && c.au == au && c.ver == dVersion_) { c.stamp = ++stampCounter_; return i; }
+        }
+        // Evict the least recently used slot not already used by the current operator set
+        int victim = -1;
+        for (int i = 0; i < kMaxOps; ++i) {
+            if (inUseThisStep(i)) continue;
+            if (victim < 0 || cache_[i].stamp < cache_[victim].stamp) victim = i;
+        }
+        if (victim < 0) victim = 0;
+        CacheEntry& c = cache_[victim];
+        c.phi = phi; c.au = au; c.ver = dVersion_; c.stamp = ++stampCounter_;
+        c.tu = applyMdInv(au, phi, c.t.data());
+        ++cacheEpoch_;
+        for (int j = 0; j < kMaxOps; ++j) gramOk_[victim][j] = gramOk_[j][victim] = false;
+        return victim;
+    }
+
+    void addOp(int pol, double au, const double* phi, double kS, double c, double yT) {
+        if (nOps_[pol] >= kMaxOps) return;
+        const double W = 0.5 * k_ * c + 0.5 * k_ * k_ * kS;
+        if (W <= 0.0) return;
+        ops_[pol][nOps_[pol]++] = Op{au, phi, kS, c, yT, W, -1};
+    }
+
+    // Static correction (residual flexibility): a point spring k at x acting on a truncated basis
+    // is over-stiff by the static compliance of the discarded modes,
+    //   R(x) = sum_{m>N} phi_m(x)^2 / (T p_m^2 + EI p_m^4),
+    // so the spring is replaced by k_eff = 1 / (1/k + R(x)) (springs in series). R(x) is summed
+    // exactly over 4000 tail modes (sine recurrence) plus the integral of the averaged remainder;
+    // under a bend it is rescaled by the ratio of the position-averaged residuals.
+    double springWithStaticCorrection(double kS, double Rx) const {
+        if (kS <= 0.0) return 0.0;
+        if (!cfg_.staticCorrection) return kS;
+        return 1.0 / (1.0 / kS + Rx * (staticR_ / staticRRef_));
+    }
+
+    // Position-averaged residual from mode a = Nfrom + 1/2 to infinity, at the current tension
+    double averagedResidual(double aFrom) const {
+        const double T = effectiveTension_;
+        const double B = kPi * kPi * p_.bendingStiffness / (T * L_ * L_);
+        const double sB = std::sqrt(std::max(0.0, B));
+        const double tail = 1.0 / aFrom - sB * (0.5 * kPi - std::atan(sB * aFrom));
+        return L_ / (kPi * kPi * T) * tail;
+    }
+
+    void updateStaticCorrection() { staticR_ = averagedResidual(Nm_ + 0.5); }
+
+    double exactResidual(double x) const {
+        constexpr int kTail = 4000;
+        const double T = effectiveTension_, EI = p_.bendingStiffness;
+        const double th = kPi * x / L_;
+        const double c2 = 2.0 * std::cos(th);
+        double sPrev = std::sin(Nm_ * th), sCur = std::sin((Nm_ + 1) * th);
+        double R = 0.0;
+        for (int m = Nm_ + 1; m <= Nm_ + kTail; ++m) {
+            const double pm = m * kPi / L_;
+            R += (2.0 / L_) * sCur * sCur / (T * pm * pm + EI * pm * pm * pm * pm);
+            const double sNext = c2 * sCur - sPrev;
+            sPrev = sCur;
+            sCur = sNext;
+        }
+        return R + averagedResidual(Nm_ + kTail + 0.5);
+    }
+
+    // Exact residuals at every fret and finger position, at the nominal tension (built at init so
+    // that setFret does no heavy work on the audio thread)
+    void buildResidualTables() {
+        residFretTab_.assign(kNumFrets + 1, 0.0);
+        residPadTab_.assign(kNumFrets + 1, 0.0);
+        for (int f = 1; f <= kNumFrets; ++f) {
+            const double xf = fretX_[f];
+            const double xfPrev = (f > 1) ? fretX_[f - 1] : 0.0;
+            residFretTab_[f] = exactResidual(xf);
+            residPadTab_[f] = exactResidual(xf - std::min(6.0e-3, 0.30 * (xf - xfPrev)));
+        }
+        staticRRef_ = staticR_;
+    }
+
+    void updateFretResiduals() {
+        if (fretTarget_ <= 0) return;
+        residFret_ = residFretTab_[fretTarget_];
+        residPad_ = residPadTab_[fretTarget_];
+    }
+
+    // Pass B: g = dT p^2 q (+ contact gradient), r0 = (M - k/2 C)_qq v + M_qu vu - k K q + k F phi_pluck,
+    // and the dot products gamma.v, g.v, (invD g).r0, (invD g).g, w0.r0, w0.g
+    void passB(int pol, double kFpluck) {
+#if defined(__AVX2__)
+        const bool gc = (pol == 0 && hasContactGrad_);
+        const bool pl = (kFpluck != 0.0);
+        if (gc) { if (pl) passBImpl<true, true>(pol, kFpluck); else passBImpl<true, false>(pol, kFpluck); }
+        else    { if (pl) passBImpl<false, true>(pol, kFpluck); else passBImpl<false, false>(pol, kFpluck); }
 #else
-        for (int m = 0; m < N; ++m) yCur += pP[m] * qP[m];
-        double kF = k_ * kSpring * (yTarget - yCur);
-        for (int m = 0; m < N; ++m) fP[m] += kF * pP[m];
+        passBScalar(pol, kFpluck);
 #endif
     }
 
-    // Exact SPD KxK Woodbury inverse applied simultaneously to BOTH vecA (v0) and vecB (w)!
-    // Solves (M_d + sum_i k*w_i * phi_i * phi_i^T)^{-1} for K <= 6 overlapping point constraints.
-    // Factors S = diag(1/(k*w)) + U^T M_d^{-1} U ONCE via Cholesky and back-solves for both vectors!
-    void applyWoodburyExact(std::vector<double>& vecA, std::vector<double>& vecB,
-                            const double* const* phis, const double* cWeights, int K) {
-        if (K <= 0) return;
-        double* __restrict aP = vecA.data();
-        double* __restrict bP = vecB.data();
-        const double* __restrict imP = invMd_.data();
-        const int N = NmPad_;
-
-        double S[6][6]{};
-        double rA[6]{}, rB[6]{};
-
-        for (int i = 0; i < K; ++i) {
-            const double* __restrict pi = phis[i];
-            double ra = 0.0, rb = 0.0;
 #if defined(__AVX2__)
-            __m256d vra = _mm256_setzero_pd(), vrb = _mm256_setzero_pd();
-            for (int m = 0; m < N; m += 4) {
-                __m256d vpi = _mm256_loadu_pd(pi + m);
-                vra = _mm256_fmadd_pd(vpi, _mm256_loadu_pd(aP + m), vra);
-                vrb = _mm256_fmadd_pd(vpi, _mm256_loadu_pd(bP + m), vrb);
-            }
-            ra = hsum256_pd(vra);
-            rb = hsum256_pd(vrb);
-#else
-            for (int m = 0; m < N; ++m) { ra += pi[m] * aP[m]; rb += pi[m] * bP[m]; }
-#endif
-            rA[i] = ra;
-            rB[i] = rb;
-
-            for (int j = 0; j <= i; ++j) {
-                const double* __restrict pj = phis[j];
-                double dot = 0.0;
-#if defined(__AVX2__)
-                __m256d vd = _mm256_setzero_pd();
-                for (int m = 0; m < N; m += 4) {
-                    __m256d prod = _mm256_mul_pd(_mm256_loadu_pd(pi + m), _mm256_loadu_pd(pj + m));
-                    vd = _mm256_fmadd_pd(prod, _mm256_loadu_pd(imP + m), vd);
-                }
-                dot = hsum256_pd(vd);
-#else
-                for (int m = 0; m < N; ++m) dot += pi[m] * pj[m] * imP[m];
-#endif
-                S[i][j] = dot + ((i == j) ? (1.0 / std::max(1e-30, k_ * cWeights[i])) : 0.0);
-                S[j][i] = S[i][j];
-            }
-        }
-
-        // Small KxK Cholesky factorization L * L^T = S (strictly SPD!)
-        double L[6][6]{};
-        for (int i = 0; i < K; ++i) {
-            for (int j = 0; j <= i; ++j) {
-                double sum = S[i][j];
-                for (int p = 0; p < j; ++p) sum -= L[i][p] * L[j][p];
-                L[i][j] = (i == j) ? std::sqrt(std::max(1e-30, sum)) : (sum / L[j][j]);
-            }
-        }
-
-        auto solveChol = [&](const double r[6], double lam[6]) {
-            double y[6]{};
-            for (int i = 0; i < K; ++i) {
-                double sum = r[i];
-                for (int p = 0; p < i; ++p) sum -= L[i][p] * y[p];
-                y[i] = sum / L[i][i];
-            }
-            for (int i = K - 1; i >= 0; --i) {
-                double sum = y[i];
-                for (int p = i + 1; p < K; ++p) sum -= L[p][i] * lam[p];
-                lam[i] = sum / L[i][i];
-            }
-        };
-
-        double lamA[6]{}, lamB[6]{};
-        solveChol(rA, lamA);
-        solveChol(rB, lamB);
-
-        // Subtract M_d^{-1} * sum_i lam_i * phi_i from both vecA and vecB in one fused AVX2 pass!
-#if defined(__AVX2__)
+    // Load-port bound: zero streams are compiled out, and mu*gamma and w0 = invD*mu*gamma are
+    // recomputed from gamma (bitwise identical to the stored muGamma_ / w0_).
+    template <bool kGc, bool kPl>
+    void passBImpl(int pol, double kFpluck) {
+        PolSolve& s = sol_[pol];
+        const int N = Np_;
+        const double* qP = q_[pol].data();
+        const double* vP = v_[pol].data();
+        const double* gc = gC_.data();
+        const double* pl = pluckPhi_.data();
+        double* gP = g_[pol].data();
+        double* rP = r0_[pol].data();
+        const double* pSq = pWaveSq_.data();
+        const double* gam = gamma_.data();
+        const double* mmk = mMinusHalfKC_.data();
+        const double* kk = kKMode_.data();
+        const double* iD = invD_.data();
+        const __m256d vVu = _mm256_set1_pd(vu_[pol]), vDT = _mm256_set1_pd(dTGrad_), vKF = _mm256_set1_pd(kFpluck);
+        const __m256d vMu = _mm256_set1_pd(mu_);
+        __m256d aGam = _mm256_setzero_pd(), aGv = _mm256_setzero_pd(), aDr = _mm256_setzero_pd();
+        __m256d aDg = _mm256_setzero_pd(), aWr = _mm256_setzero_pd(), aWg = _mm256_setzero_pd();
         for (int m = 0; m < N; m += 4) {
-            __m256d cA = _mm256_setzero_pd();
-            __m256d cB = _mm256_setzero_pd();
-            for (int i = 0; i < K; ++i) {
-                __m256d vpi = _mm256_loadu_pd(phis[i] + m);
-                cA = _mm256_fmadd_pd(_mm256_set1_pd(lamA[i]), vpi, cA);
-                cB = _mm256_fmadd_pd(_mm256_set1_pd(lamB[i]), vpi, cB);
-            }
-            __m256d vim = _mm256_loadu_pd(imP + m);
-            _mm256_storeu_pd(aP + m, _mm256_fnmadd_pd(cA, vim, _mm256_loadu_pd(aP + m)));
-            _mm256_storeu_pd(bP + m, _mm256_fnmadd_pd(cB, vim, _mm256_loadu_pd(bP + m)));
+            const __m256d vm = _mm256_loadu_pd(vP + m);
+            const __m256d qm = _mm256_loadu_pd(qP + m);
+            const __m256d gmm = _mm256_loadu_pd(gam + m);
+            const __m256d id = _mm256_loadu_pd(iD + m);
+            __m256d gm = _mm256_mul_pd(_mm256_mul_pd(vDT, _mm256_loadu_pd(pSq + m)), qm);
+            if constexpr (kGc) gm = _mm256_add_pd(gm, _mm256_loadu_pd(gc + m));
+            _mm256_storeu_pd(gP + m, gm);
+            const __m256d muG = _mm256_mul_pd(vMu, gmm);
+            __m256d r = _mm256_mul_pd(muG, vVu);
+            r = _mm256_fmadd_pd(_mm256_loadu_pd(mmk + m), vm, r);
+            r = _mm256_fnmadd_pd(_mm256_loadu_pd(kk + m), qm, r);
+            if constexpr (kPl) r = _mm256_fmadd_pd(vKF, _mm256_loadu_pd(pl + m), r);
+            _mm256_storeu_pd(rP + m, r);
+            const __m256d dgm = _mm256_mul_pd(id, gm);
+            const __m256d wm = _mm256_mul_pd(id, muG);
+            aGam = _mm256_fmadd_pd(gmm, vm, aGam);
+            aGv = _mm256_fmadd_pd(gm, vm, aGv);
+            aDr = _mm256_fmadd_pd(dgm, r, aDr);
+            aDg = _mm256_fmadd_pd(dgm, gm, aDg);
+            aWr = _mm256_fmadd_pd(wm, r, aWr);
+            aWg = _mm256_fmadd_pd(wm, gm, aWg);
         }
-#else
-        for (int m = 0; m < N; ++m) {
-            double cA = 0.0, cB = 0.0;
-            for (int i = 0; i < K; ++i) {
-                cA += lamA[i] * phis[i][m];
-                cB += lamB[i] * phis[i][m];
-            }
-            aP[m] -= cA * imP[m];
-            bP[m] -= cB * imP[m];
-        }
+        s.gamV = msimd::hsum(aGam); s.gv = msimd::hsum(aGv); s.dr = msimd::hsum(aDr);
+        s.dg = msimd::hsum(aDg); s.wr = msimd::hsum(aWr); s.wg = msimd::hsum(aWg);
+    }
 #endif
+
+    void passBScalar(int pol, double kFpluck) {
+        PolSolve& s = sol_[pol];
+        const int N = Np_;
+        const double vu = vu_[pol];
+        const double dT = dTGrad_;
+        const double* qP = q_[pol].data();
+        const double* vP = v_[pol].data();
+        const double* gc = (pol == 0 && hasContactGrad_) ? gC_.data() : zeros_.data();
+        const double* pl = pluckPhi_.data();
+        double* gP = g_[pol].data();
+        double* rP = r0_[pol].data();
+        double gamV = 0, gv = 0, dr = 0, dg = 0, wr = 0, wg = 0;
+        for (int m = 0; m < N; ++m) {
+            const double gm = dT * pWaveSq_[m] * qP[m] + gc[m];
+            gP[m] = gm;
+            const double r = muGamma_[m] * vu + mMinusHalfKC_[m] * vP[m] - kKMode_[m] * qP[m] + kFpluck * pl[m];
+            rP[m] = r;
+            const double dgm = invD_[m] * gm;
+            gamV += gamma_[m] * vP[m]; gv += gm * vP[m]; dr += dgm * r; dg += dgm * gm;
+            wr += w0_[m] * r; wg += w0_[m] * gm;
+        }
+        s.gamV = gamV; s.gv = gv; s.dr = dr; s.dg = dg; s.wr = wr; s.wg = wg;
+    }
+
+    // Bordered M_d^{-1}: [[a, b^T],[b, D]] x = r with a = mu L/3, b = mu gamma, D = diag(1/invD)
+    double applyMdInv(double ru, const double* rq, double* xq) const {
+        const int N = Np_;
+        double bDotY = 0.0;
+        for (int m = 0; m < N; ++m) { double y = invD_[m] * rq[m]; xq[m] = y; bDotY += muGamma_[m] * y; }
+        const double xu = (ru - bDotY) * invSchur_;
+        msimd::axpy(xq, -xu, w0_.data(), N);
+        return xu;
+    }
+
+    // Factor the K x K Woodbury capacitance S = diag(1/W) + A^T M_d^{-1} A for one polarization
+    void prepareWoodbury(int pol) {
+        const int K = nOps_[pol];
+        if (K == 0) return;
+        for (int i = 0; i < K; ++i) ops_[pol][i].ci = cacheSlot(ops_[pol][i].phi, ops_[pol][i].au);
+        if (factorMatches(pol)) return;
+        for (int i = 0; i < K; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                const int ci = ops_[pol][i].ci, cj = ops_[pol][j].ci;
+                if (!gramOk_[ci][cj]) {
+                    const CacheEntry& ej = cache_[cj];
+                    gram_[ci][cj] = gram_[cj][ci] = cache_[ci].au * ej.tu + msimd::dot(cache_[ci].phi, ej.t.data(), Np_);
+                    gramOk_[ci][cj] = gramOk_[cj][ci] = true;
+                }
+            }
+        }
+        for (int i = 0; i < K; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                double sum = gram_[ops_[pol][i].ci][ops_[pol][j].ci] + ((i == j) ? 1.0 / ops_[pol][i].W : 0.0);
+                for (int p = 0; p < j; ++p) sum -= chol_[pol][i][p] * chol_[pol][j][p];
+                if (i == j) {
+                    chol_[pol][i][i] = std::sqrt(std::max(1e-300, sum));
+                    cholInvDiag_[pol][i] = 1.0 / chol_[pol][i][i];
+                } else {
+                    chol_[pol][i][j] = sum * cholInvDiag_[pol][j];
+                }
+            }
+        }
+        storeFactorSignature(pol);
+    }
+
+    // The factor depends only on the operator set (slots, W) and the cached responses
+    bool factorMatches(int pol) const {
+        const FactorSig& f = sig_[pol];
+        if (f.epoch != cacheEpoch_ || f.n != nOps_[pol]) return false;
+        for (int i = 0; i < f.n; ++i)
+            if (f.ci[i] != ops_[pol][i].ci || f.W[i] != ops_[pol][i].W) return false;
+        return true;
+    }
+    void storeFactorSignature(int pol) {
+        FactorSig& f = sig_[pol];
+        f.epoch = cacheEpoch_;
+        f.n = nOps_[pol];
+        for (int i = 0; i < f.n; ++i) { f.ci[i] = ops_[pol][i].ci; f.W[i] = ops_[pol][i].W; }
+    }
+
+    void cholSolve(int pol, const double* rhs, double* out) const {
+        const int K = nOps_[pol];
+        double y[kMaxOps];
+        for (int i = 0; i < K; ++i) {
+            double s = rhs[i];
+            for (int p = 0; p < i; ++p) s -= chol_[pol][i][p] * y[p];
+            y[i] = s * cholInvDiag_[pol][i];
+        }
+        for (int i = K - 1; i >= 0; --i) {
+            double s = y[i];
+            for (int p = i + 1; p < K; ++p) s -= chol_[pol][p][i] * out[p];
+            out[i] = s * cholInvDiag_[pol][i];
+        }
     }
 
     void updateLinearModalParams() {
-        const double mu = p_.linearDensity;
-        const double twoOverK = 2.0 / k_;
-        double sumKGammaSq = 0.0;
+        const double T = effectiveTension_;
         for (int m = 0; m < Nm_; ++m) {
             double pm = pWave_[m];
-            double omExact = pm * std::sqrt((effectiveTension_ + p_.bendingStiffness * pm * pm) / mu);
+            double omExact = pm * std::sqrt((T + p_.bendingStiffness * pm * pm) / mu_);
+            // Pre-warp so the leapfrog oscillation frequency equals omExact
             double arg = std::min(0.95 * (kPi * 0.5), 0.5 * k_ * omExact);
-            double omDiscrete = twoOverK * std::sin(arg);
-
-            double zeta = 0.5 * (effectiveTension_ * (p_.etaF + p_.etaA / omExact) +
-                                 p_.etaB * p_.bendingStiffness * pm * pm)
-                        / (effectiveTension_ + p_.bendingStiffness * pm * pm);
-            kMode_[m] = mu * omDiscrete * omDiscrete;
-            kTimesKMode_[m] = k_ * kMode_[m];
-            cMode_[m] = 2.0 * mu * zeta * omExact;
-            kTimesGamma_[m] = kMode_[m] * gammaBridge_[m];
-            sumKGammaSq += kMode_[m] * gammaBridge_[m] * gammaBridge_[m];
+            double omDiscrete = (2.0 / k_) * std::sin(arg);
+            // Woodhouse (2004) / Debut & Antunes (2020) Eq. 49
+            double zeta = 0.5 * (T * (p_.etaF + p_.etaA / omExact) + p_.etaB * p_.bendingStiffness * pm * pm)
+                        / (T + p_.bendingStiffness * pm * pm);
+            kMode_[m] = mu_ * omDiscrete * omDiscrete;
+            kKMode_[m] = k_ * kMode_[m];
+            cMode_[m] = 2.0 * mu_ * zeta * omExact;
         }
-        zBridge_ = 0.5 * k_ * sumKGammaSq;
-        invZBridge_ = 1.0 / std::max(1e-12, zBridge_);
+        kuu_ = T / L_;
+        updateStaticCorrection();
         updateDampingPrecomp();
     }
 
     void updateDampingPrecomp() {
-        const double mu = p_.linearDensity;
         const double halfK = 0.5 * k_;
-        const double palmExtra = cfg_.enableDamping ? (32.0 * palmMute_ * palmMute_) : 0.0;
+        double bw = 0.0;
         for (int m = 0; m < Nm_; ++m) {
-            double cEff = cfg_.enableDamping
-                ? (cMode_[m] + palmExtra * mu * (1.0 + 0.06 * m))
-                : 0.0;
-            invMd_[m] = 1.0 / (mu + halfK * cEff);
-            mMinusHalfKC_[m] = mu - halfK * cEff;
+            double c = cfg_.enableDamping ? cMode_[m] : 0.0;
+            invD_[m] = 1.0 / (mu_ + halfK * c);
+            mMinusHalfKC_[m] = mu_ - halfK * c;
+            w0_[m] = invD_[m] * muGamma_[m];
+            bw += muGamma_[m] * w0_[m];
         }
-        for (int m = Nm_; m < NmPad_; ++m) {
-            invMd_[m] = 0.0;
-            mMinusHalfKC_[m] = 0.0;
-            kTimesKMode_[m] = 0.0;
-            kTimesGamma_[m] = 0.0;
-        }
+        schur_ = mu_ * L_ / 3.0 - bw; // > 0 for any finite basis
+        invSchur_ = 1.0 / schur_;
+        ++dVersion_;
+        ++cacheEpoch_;
+        for (auto& row : gramOk_) for (auto& b : row) b = false;
     }
 
-    double evaluateNonlinearPotentialAndGrad() {
+    // Pass A: V'(z^n) >= 0. Sets the Kirchhoff-Carrier tension increment (grad_q = dT p^2 q),
+    // the ramp gradient gu_, the contact gradient gC_ and the contact dampers.
+    double evaluateNonlinearPotential() {
         double Vp = 0.0;
-        double* __restrict g0 = g_[0].data();
-        double* __restrict g1 = g_[1].data();
-        const double* __restrict q0 = q_[0].data();
-        const double* __restrict q1 = q_[1].data();
-        const double* __restrict p2 = pWaveSq_.data();
-        const int N = NmPad_;
+        const int N = Np_;
+        gu_[0] = gu_[1] = 0.0;
+        dTGrad_ = 0.0;
+        deltaTension_ = 0.0;
 
-        // A. Exact Kirchhoff-Carrier quartic potential with (EA - T0) (AVX2 FMA)
-        double eaMinusT = std::max(0.0, p_.axialStiffness - effectiveTension_);
-        if (cfg_.enableNonlinearity && eaMinusT > 0.0) {
-            double S = 0.0;
+        // Candidate contact frets: just beyond the stopping fret (and the 12th fret for low frets /
+        // open strings). No amplitude gating, so V' is a genuine function of the state.
+        int frets[3]; int nf = 0;
+        if (cfg_.enableBarriers) {
+            auto addFret = [&](int f) {
+                if (f < 1 || f > kNumFrets) return;
+                for (int i = 0; i < nf; ++i) if (frets[i] == f) return;
+                frets[nf++] = f;
+            };
+            addFret(fretTarget_ + 1);
+            addFret(fretTarget_ + 2);
+            if (fretTarget_ + 2 < 12) addFret(12);
+        }
+        const double* ph[3] = {zeros_.data(), zeros_.data(), zeros_.data()};
+        for (int c = 0; c < nf; ++c) ph[c] = fretPhi_[frets[c] - 1].data();
+
+        // A. Kirchhoff-Carrier: S = 1/2 int (y_V'^2 + y_H'^2) dx = 1/2 (sum_p u_p^2/L + sum p^2 q^2)
+        //    fused with the fret-crown displacements y_V(x_f)
+        const double eaMinusT = std::max(0.0, p_.axialStiffness - effectiveTension_);
+        const bool kc = cfg_.enableNonlinearity && eaMinusT > 0.0;
+        const double* q0 = q_[0].data();
+        const double* q1 = q_[1].data();
+        double S = 0.0, yq[3] = {0.0, 0.0, 0.0};
+        if (kc || nf > 0) {
 #if defined(__AVX2__)
-            __m256d accS = _mm256_setzero_pd();
+            __m256d acc = _mm256_setzero_pd(), d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd(), d2 = _mm256_setzero_pd();
             for (int m = 0; m < N; m += 4) {
-                __m256d vq0 = _mm256_loadu_pd(q0 + m);
-                __m256d vq1 = _mm256_loadu_pd(q1 + m);
-                __m256d sq = _mm256_fmadd_pd(vq0, vq0, _mm256_mul_pd(vq1, vq1));
-                accS = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + m), sq, accS);
+                __m256d a0 = _mm256_loadu_pd(q0 + m), a1 = _mm256_loadu_pd(q1 + m);
+                acc = _mm256_fmadd_pd(_mm256_loadu_pd(pWaveSq_.data() + m),
+                                      _mm256_fmadd_pd(a0, a0, _mm256_mul_pd(a1, a1)), acc);
+                d0 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[0] + m), a0, d0);
+                d1 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[1] + m), a0, d1);
+                d2 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[2] + m), a0, d2);
             }
-            S = 0.5 * hsum256_pd(accS);
-            Vp += (0.5 * eaMinusT / p_.length) * S * S;
-            deltaTension_ = (eaMinusT / p_.length) * S;
-            __m256d vdT = _mm256_set1_pd(deltaTension_);
-            for (int m = 0; m < N; m += 4) {
-                __m256d c = _mm256_mul_pd(vdT, _mm256_loadu_pd(p2 + m));
-                _mm256_storeu_pd(g0 + m, _mm256_mul_pd(c, _mm256_loadu_pd(q0 + m)));
-                _mm256_storeu_pd(g1 + m, _mm256_mul_pd(c, _mm256_loadu_pd(q1 + m)));
-            }
+            S = 0.5 * msimd::hsum(acc);
+            yq[0] = msimd::hsum(d0); yq[1] = msimd::hsum(d1); yq[2] = msimd::hsum(d2);
 #else
-            for (int m = 0; m < N; ++m) S += 0.5 * p2[m] * (q0[m] * q0[m] + q1[m] * q1[m]);
-            Vp += (0.5 * eaMinusT / p_.length) * S * S;
-            deltaTension_ = (eaMinusT / p_.length) * S;
-            const double dT = deltaTension_;
             for (int m = 0; m < N; ++m) {
-                double coeff = dT * p2[m];
-                g0[m] = coeff * q0[m];
-                g1[m] = coeff * q1[m];
+                S += 0.5 * pWaveSq_[m] * (q0[m] * q0[m] + q1[m] * q1[m]);
+                yq[0] += ph[0][m] * q0[m]; yq[1] += ph[1][m] * q0[m]; yq[2] += ph[2][m] * q0[m];
             }
 #endif
-        } else {
-            deltaTension_ = 0.0;
-            for (int m = 0; m < N; ++m) { g0[m] = 0.0; g1[m] = 0.0; }
+        }
+        if (kc) {
+            S += 0.5 * (u_[0] * u_[0] + u_[1] * u_[1]) / L_;
+            Vp += (0.5 * eaMinusT / L_) * S * S;
+            deltaTension_ = (eaMinusT / L_) * S;
+            dTGrad_ = deltaTension_;
+            for (int pol = 0; pol < 2; ++pol) gu_[pol] = deltaTension_ * u_[pol] / L_;
         }
 
-        // (Fret-clamp and finger-pad constraints are solved via exact A-stable implicit trapezoidal
-        //  rank-1 Sherman-Morrison in prepareStep, so time-varying fretting never causes SAV drift!)
-
-        // B. Unilateral Hunt-Crossley fret-buzz collisions (AVX2 FMA)
-        numActiveBarrierDamps_ = 0;
-        if (cfg_.enableBarriers) {
-            double lowModeSq = q0[0] * q0[0] + q0[1] * q0[1] + q0[2] * q0[2];
-            if (lowModeSq > 4.0e-7 || (fretTarget_ > 0 && lowModeSq > 5.0e-8)) {
-                int checkFrets[2];
-                int nCheck = 0;
-                if (fretTarget_ + 1 <= kNumFrets) checkFrets[nCheck++] = fretTarget_ + 1;
-                if (fretTarget_ < 12) checkFrets[nCheck++] = 12;
-
-                for (int c = 0; c < nCheck; ++c) {
-                    int fi = checkFrets[c] - 1;
-                    const double* __restrict phi = fretPhi_[fi].data();
-#if defined(__AVX2__)
-                    __m256d accY = _mm256_setzero_pd();
-                    for (int m = 0; m < N; m += 4) {
-                        accY = _mm256_fmadd_pd(_mm256_loadu_pd(phi + m), _mm256_loadu_pd(q0 + m), accY);
-                    }
-                    double yF = hsum256_pd(accY);
-#else
-                    double yF = 0.0;
-                    for (int m = 0; m < N; ++m) yF += phi[m] * q0[m];
-#endif
-                    double pen = fretB_[fi] - yF;
-                    if (pen > 0.0) {
-                        double penA = (cfg_.barrierAlpha == 1.5)
-                            ? (pen * std::sqrt(pen))
-                            : std::pow(pen, cfg_.barrierAlpha);
-                        Vp += cfg_.barrierK * (penA * pen) / (cfg_.barrierAlpha + 1.0);
-                        double fGrad = -cfg_.barrierK * penA;
-#if defined(__AVX2__)
-                        __m256d vFG = _mm256_set1_pd(fGrad);
-                        for (int m = 0; m < N; m += 4) {
-                            _mm256_storeu_pd(g0 + m, _mm256_fmadd_pd(vFG, _mm256_loadu_pd(phi + m), _mm256_loadu_pd(g0 + m)));
-                        }
-#else
-                        for (int m = 0; m < N; ++m) g0[m] += fGrad * phi[m];
-#endif
-                        if (cfg_.enableDamping && cfg_.barrierGamma > 0.0) {
-                            activeBarrierFretIdx_[numActiveBarrierDamps_] = fi;
-                            activeBarrierDampC_[numActiveBarrierDamps_] = cfg_.barrierK * cfg_.barrierGamma * penA;
-                            ++numActiveBarrierDamps_;
-                        }
-                    }
+        // B. Unilateral Hunt-Crossley fret contacts (vertical polarization)
+        numContacts_ = 0;
+        hasContactGrad_ = false;
+        for (int c = 0; c < nf; ++c) {
+            const int fi = frets[c] - 1;
+            const double au = fretX_[frets[c]] / L_;
+            const double yF = au * u_[0] + yq[c];
+            const double pen = fretB_[fi] - yF;
+            if (pen > 0.0) {
+                const double* phi = ph[c];
+                const double penA = (cfg_.barrierAlpha == 1.5) ? pen * std::sqrt(pen)
+                                                               : std::pow(pen, cfg_.barrierAlpha);
+                Vp += cfg_.barrierK * penA * pen / (cfg_.barrierAlpha + 1.0);
+                const double fGrad = -cfg_.barrierK * penA;
+                gu_[0] += fGrad * au;
+                if (!hasContactGrad_) {
+                    msimd::scale(gC_.data(), fGrad, phi, N);
+                    hasContactGrad_ = true;
+                } else {
+                    msimd::axpy(gC_.data(), fGrad, phi, N);
+                }
+                if (cfg_.enableDamping && cfg_.barrierGamma > 0.0) {
+                    contactFret_[numContacts_] = fi;
+                    contactAu_[numContacts_] = au;
+                    contactC_[numContacts_] = cfg_.barrierK * cfg_.barrierGamma * penA;
+                    ++numContacts_;
                 }
             }
         }
-
-        return 1.0 / std::sqrt(2.0 * (Vp + cfg_.savGaugeEps));
+        return Vp;
     }
 
     StringParams p_{};
     Config cfg_{};
-    double fs_ = 96000.0;
-    double k_ = 1.0 / 96000.0;
-    int Nm_ = 0;
-    int NmPad_ = 0;
+    double fs_ = 96000.0, k_ = 1.0 / 96000.0, L_ = 0.65, mu_ = 1e-3;
+    int Nm_ = 0, Np_ = 0;
 
-    std::vector<double> pWave_, pWaveSq_, gammaBridge_, bridgeForceSign_;
-    double zBridge_ = 1.0, invZBridge_ = 1.0;
+    std::vector<double> pWave_, pWaveSq_, gamma_, muGamma_;
+    std::vector<double> kMode_, kKMode_, cMode_, invD_, mMinusHalfKC_, w0_;
+    std::vector<double> gC_, zeros_, extra_;
+    double kuu_ = 0.0, schur_ = 1.0, invSchur_ = 1.0, staticR_ = 0.0, staticRRef_ = 1.0;
+    double residFret_ = 0.0, residPad_ = 0.0;
+    std::vector<double> residFretTab_, residPadTab_;
+    int dVersion_ = 0;
 
-    std::array<std::vector<double>, 2> q_, qPrev_, v_, g_, v0_, w_, fExt_;
-    std::vector<double> kMode_, cMode_, invMd_, mMinusHalfKC_, kTimesKMode_, kTimesGamma_;
-    double lastFFree_[2] = {0.0, 0.0};
-    double lastBScale_ = 0.0;
-    bool hasExtForce_ = false;
+    std::array<std::vector<double>, 2> q_, qPrev_, v_, g_, r0_;
+    double u_[2]{}, uPrev_[2]{}, vu_[2]{}, gu_[2]{};
+    double dTGrad_ = 0.0;
+    bool hasContactGrad_ = false;
+    PolSolve sol_[2]{};
+    double cTe_[2]{};
+    double cg_ = 0.0, sm_ = 0.0, bScale_ = 0.0;
+    double lastBridgeForce_[2]{};
+
+    Op ops_[2][kMaxOps]{};
+    int nOps_[2]{};
+    double chol_[2][kMaxOps][kMaxOps]{};
+    double cholInvDiag_[2][kMaxOps]{};
+    struct FactorSig { unsigned epoch = ~0u; int n = -1; int ci[kMaxOps]{}; double W[kMaxOps]{}; };
+    FactorSig sig_[2]{};
+    unsigned cacheEpoch_ = 0;
+    std::array<CacheEntry, kMaxOps> cache_{};
+    unsigned stampCounter_ = 0;
+    double gram_[kMaxOps][kMaxOps]{};
+    bool gramOk_[kMaxOps][kMaxOps]{};
 
     std::vector<std::vector<double>> fretPhi_;
-    std::vector<double> fretPhiNormSq_;
-    std::vector<double> fretB_;
-    std::vector<double> fingerPhi_;
-    double fingerPhiNormSq_ = 0.0;
-    std::vector<double> pluckPhi_;
-    double pluckPhiNormSq_ = 0.0;
+    std::vector<double> fretB_, fretX_, fingerPhi_, pluckPhi_, palmPhi_;
+    double pluckX_ = 0.0, palmX_ = 0.0;
 
-    double activePluckDamp_ = 0.0;
-    int numActiveBarrierDamps_ = 0;
-    int activeBarrierFretIdx_[4]{};
-    double activeBarrierDampC_[4]{};
+    int numContacts_ = 0;
+    int contactFret_[3]{};
+    double contactAu_[3]{}, contactC_[3]{};
 
     double psi_ = 0.0;
     double bendSemitones_ = 0.0;

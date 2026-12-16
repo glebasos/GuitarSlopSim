@@ -1,5 +1,12 @@
 # PhysicalGuitar — Session Handoff
 
+> **Status note (review against the papers, 2026-12-16):** this file records the original plan. Where it
+> disagrees with the code, `README.md` and `docs/discrete_math_spec.md` are authoritative. In particular:
+> the bridge coupling is not "strictly passive" once break-angle forcing is on (that forcing is an open-loop
+> body load); there is no rocking component in the break-angle forcing; the classical body is D&A Table I + Fig. 3
+> (not a 60–120-mode bank calibrated from Brémaud), with 47 statistical upper modes; and the electric
+> structural bank sits at the bridge, so neck dead spots are not modelled.
+
 **Date:** 2026-12-16  
 **Workspace:** `E:\Projects\Antigravity\PhysicalGuitar`  
 **Rule:** Keep **all** project records, docs, downloaded papers, prototypes, and source code inside `E:\Projects\Antigravity\PhysicalGuitar`.

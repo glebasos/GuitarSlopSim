@@ -123,9 +123,9 @@ With simply-supported (pinned) boundary conditions $y_0 = y_M = 0$ and $D_2 y_0 
      $$c_{\text{bar},l} = h K_b \gamma_b \delta_l^{\alpha} \ge 0$$
    - Because $c_{\text{bar},l} \ge 0$ enters $\mathbf{M}_d$ diagonally, it is **unconditionally passive** and adds zero instability even during violent slap/fret buzz!
 
-3. **Moving Stopping Finger:**
-   - Placed slightly nut-side of target fret $x_{f_m}$ (at $x_{\text{finger}} = x_{f_m} - 5\,\text{mm}$).
-   - Applies downward pressing force $F_{\text{press}}(t)$ (ramped smoothly over $2\text{–}6\,\text{ms}$ for hammer-on/fretting) driving the string down against the fret crown $b(x_{f_m})$ AND adds localized finger-pad stiffness $k_f$ + heavy damping $r_f$ over the finger width ($12\,\text{mm}$) behind the fret (damping the nut-side segment so it never rings artificially).
+3. **Stopping Finger (D&A 2020 Fig. 12, as in §4.5):**
+   - A fret spring/damper ($10^6$ N/m, 1 Ns/m) at the fret and a pad spring/damper ($10^4$ N/m, 10 Ns/m) at $x_f - \min(6\,\text{mm}, 0.3\,\Delta x_\text{fret})$, ramped in with a 2.5 ms press time constant. The vertical polarization is pulled to the fret-crown height, the horizontal one to 0.
+   - On the grid, each total is spread over a normalized window (so the physical totals do not depend on $h$) and applied as a centered implicit spring (added to the tridiagonal $\mathbf{M}_d$), so it is passive and its energy is counted.
 
 ---
 
@@ -140,7 +140,7 @@ with **exact** modal angular frequencies:
 
 $$\omega_m = p_m \sqrt{\frac{T_0}{\mu} + \frac{EI}{\mu} p_m^2} = 2\pi m f_0 \sqrt{1 + B m^2}, \qquad B = \frac{\pi^2 EI}{T_0 L^2}$$
 
-Modes are truncated at $f_{\max} = \min(0.45 f_s, 18000\,\text{Hz})$ (typically $N_m \in [50, 180]$ per polarization; e.g., $E_2$ at $82.4\,\text{Hz}$ has $\sim 160$ modes up to $15\,\text{kHz}$, high $E_4$ at $329.6\,\text{Hz}$ has $\sim 52$ modes!).
+Modes are kept up to $f_{\max} = 10\,\text{kHz}$ (Debut & Antunes 2020, Sec. IV.A), also requiring $k\,\omega_m(T_{\max}) \le 1.8$ so bends stay stable (cap 160 per polarization). At 96 kHz this gives ~95–106 modes on $E_2$ and ~30 on $E_4$ per polarization.
 
 ### 4.2 Exact 3-Parameter Physical Woodhouse/Valette Loss Model
 Following Woodhouse (2004) and Debut & Antunes (2020, Eq. 49), each mode $m$ gets its **exact measured damping ratio**:
@@ -148,7 +148,7 @@ Following Woodhouse (2004) and Debut & Antunes (2020, Eq. 49), each mode $m$ get
 $$\zeta_m = \frac{1}{2}\frac{T_0 \left(\eta_F + \eta_A / \omega_m\right) + \eta_B EI p_m^2}{T_0 + EI p_m^2}$$
 
 with modal mass $M_m = \mu$, modal stiffness $K_m = \mu \omega_m^2$, and modal damping $C_m = 2\mu \zeta_m \omega_m$.
-Note: under string bends ($T_{\text{eff}} = \beta_{\text{bend}} T_0$), $\omega_m(t)$ scales smoothly while maintaining CFL bound $k \omega_{\max} \le 2$ (easily satisfied at $f_s = 96\,\text{kHz}$ since $k \omega_{\max} \approx 2\pi \cdot 18000 / 96000 = 1.18 < 2$!).
+Note: under string bends ($T_{\text{eff}} = \beta_{\text{bend}} T_0$), $\omega_m(t)$ is updated with the tension. Modes are only admitted if $k\,\omega_m(T_{\max}) \le 1.8$, so the leapfrog pre-warp stays well inside its stability bound $k\omega < 2$ at maximum bend.
 
 ### 4.3 Modal Nonlinearity & Pointwise Unilateral Fret Collisions via SAV
 1. **Exact Kirchhoff–Carrier Nonlinear Potential:**
@@ -159,7 +159,21 @@ Note: under string bends ($T_{\text{eff}} = \beta_{\text{bend}} T_0$), $\omega_m
 2. **Unilateral Fret/Fretboard Contacts:**
    Evaluate $y_\perp(x_c) = \sum_m \phi_m(x_c) q_{\perp,m}$ at active contact locations $x_c$ (e.g. target fret crown, adjacent fret crowns for buzz, and finger-stopping point):
    $$V'_{\text{bar}}(\mathbf{q}_\perp) = \sum_{c} \frac{K_{b,c}}{\alpha + 1}\left[b_c - y_\perp(x_c)\right]_+^{\alpha + 1} \ge 0$$
-   with gradient projected onto modes via $\phi_m(x_c)$ and passive Hunt–Crossley damping $\gamma_b$.
+   with gradient projected onto modes via $\phi_m(x_c)$ and passive Hunt–Crossley damping $\gamma_b$. The contact set is the frets just beyond the stopping fret plus the 12th fret (for low frets / open strings); there is no amplitude gating, so $V'$ is a function of the state only.
+
+### 4.4 Bridge Coordinate, Bordered Mass Matrix and the Joint Constraint
+Each polarization is $y_p(x,t) = \frac{x}{L}u_p(t) + \sum_m \phi_m(x) q_{p,m}(t)$, where $u_p$ is the saddle displacement. Then
+$$\mathbf{M} = \mu\begin{bmatrix} L/3 & \boldsymbol{\gamma}^T \\ \boldsymbol{\gamma} & \mathbf{I}\end{bmatrix},\quad \gamma_m = \int_0^L \tfrac{x}{L}\phi_m\,dx = \sqrt{\tfrac{2}{L}}\frac{(-1)^{m+1}}{p_m},\qquad K_{uu} = T/L,\ K_{qq} = \operatorname{diag}(T p_m^2 + EI p_m^4).$$
+Bilbao et al. (2022, Sec. 2.1) allow any constant SPD $\mathbf{M}$, so the SAV scheme and its energy identity carry over unchanged. $\mathbf{M} + \tfrac{k}{2}\mathbf{C}$ is inverted in $O(N)$ through its Schur complement.
+
+**Deviation from Debut & Antunes Eq. 19 (documented on purpose):** D&A use a pinned-free basis with the bridge constraint imposed by Udwadia–Kalaba. In a *truncated* basis that constraint is a Rayleigh–Ritz approximation: at their 10 kHz basis size the rigid-bridge string is +2.9 / +6.9 / +11.7 cents sharp on E2 / G3 / E4 (worse when fretted, and not fixable by static correction because of bending). The ramp + hinged-mode basis is exact in the rigid-bridge limit and still couples to the body through the exact kinematic constraint $Y_s(x_b) = Y_b(r_s)$ (D&A Eq. 21a).
+
+### 4.5 Stopping Finger and Static Correction
+The finger follows D&A Fig. 12: a stiff spring/damper at the fret ($k_{F1} = 10^6$ N/m, $c_{F1} = 1$ Ns/m) and a soft pad just behind it ($10^4$ N/m, 10 Ns/m), pulling the vertical polarization to the fret-crown height and the horizontal one to 0. They enter as centered implicit springs ($P \mathrel{+}= \tfrac{k}{2}c + \tfrac{k^2}{2}k_S$ per operator), so each contributes a non-negative spring energy and the step stays passive. All point operators are applied with Woodbury on cached $\mathbf{M}_d^{-1}\mathbf{a}_i$.
+
+A point spring on a truncated basis is over-stiff by the static compliance of the discarded modes, $R(x) = \sum_{m>N}\phi_m(x)^2/(T p_m^2 + EI p_m^4)$, which makes fretted notes 7–14 cents sharp on E4. The spring is replaced by $k_\text{eff} = 1/(1/k + R(x))$, with $R(x)$ summed exactly over 4000 tail modes plus the integral of the remainder (rescaled by the averaged residual under bends). Test 11 compares the time-domain pitch with the exact eigenfrequency of the continuous model (secular equation of the rank-2 spring update over 20000 modes): agreement is within 0.3 cents.
+
+**Fretted notes are not at 12-TET in this model.** A point constraint on a continuous stiff string keeps the slope continuous across the fret, so the dead segment partly clamps the speaking length while nut and saddle are hinged. The exact continuous model is +2.3 / +2.9 / +3.6 cents sharp at frets 1 / 5 / 9 on a wound E2 (+0.9 to +1.4 on E4). This is a consequence of the model's boundary conditions (the same ones as D&A: hinged nut, point-spring finger); no claim is made here about how much of it real, compensated instruments show.
 
 ---
 
@@ -174,26 +188,27 @@ A pluck at normalized position $\beta = x_p / L$ with pluck angle $\theta$ (angl
 
 ---
 
-## 6. Joint 6-String Bridge Coupling (Strictly Passive, Zero 1-Sample Lag)
+## 6. Joint 6-String Bridge Coupling (Zero 1-Sample Lag, No Net Coupling Work)
 
 At the bridge ($x = L$), all 6 strings in both polarizations ($12$ string channels: $s \in \{0..5\}, p \in \{\perp, \parallel\}$) couple to the body/neck modes simultaneously at step $n$ with **zero sample delay** (Invariant #3).
 
 ### 6.1 Linearized Joint Solve at Step $n$
 For each string channel $i \in \{0..11\}$:
-- The unconstrained string bridge-end velocity update at step $n$ is $v_{s,i}^{\text{free}}$, and an unknown bridge reaction force $F_i^{n}$ modifies the string velocity by $-\alpha_{s,i} F_i^n$ (where $\alpha_{s,i} = k / m_{\text{eff},i} > 0$ is the string's instantaneous boundary mobility at the saddle).
-- For the body/neck modal bank with $N_B$ modes (including the Christensen–Vistisen low-frequency modes), each mode $r$ has mass $m_r$, damping $c_r$, stiffness $k_r$, and mode-shape coupling vector $\boldsymbol{\phi}_r \in \mathbb{R}^{12}$ (separate vertical and horizontal components, Invariant #5!).
+- Each string returns its free saddle velocity $u_p^\text{free}$ and its exact $2\times 2$ saddle mobility $\mathbf{A}_s$ (from $P^{-1}$, including the point operators and the SAV rank-1 cross-polarization term), so that $u_p^{n+1/2} = u_p^\text{free} - \sum_{p'} A_{s,pp'}F_{p'}$.
+- For the body/neck modal bank with $N_B$ modes (including the Christensen–Vistisen low-frequency modes), each mode $r$ has mass $m_r$, damping $c_r$, stiffness $k_r$, and mode-shape coupling vector $\boldsymbol{\phi}_r \in \mathbb{R}^{12}$ (vertical components from D&A Fig. 3; horizontal components are zero by default, i.e. a rigid in-plane saddle per D&A Eq. 21b).
 - Under centered trapezoidal / Verlet integration, mode $r$'s velocity at step $n+\frac{1}{2}$ depends linearly on the 12 bridge forces $\mathbf{F}^n$:
   $$v_{B,r}^{n+\frac{1}{2}} = v_{B,r}^{\text{free}} + \gamma_r \boldsymbol{\phi}_r^T \mathbf{F}^n, \qquad \gamma_r = \frac{k}{m_r + \frac{k}{2}c_r + \frac{k^2}{4}k_r} > 0$$
 - The body velocity vector at the 12 string-saddle channels is:
   $$\mathbf{v}_B^{n+\frac{1}{2}} = \mathbf{v}_B^{\text{free}} + \mathbf{G}_B \mathbf{F}^n, \qquad \mathbf{G}_B = \sum_{r=1}^{N_B} \gamma_r \boldsymbol{\phi}_r \boldsymbol{\phi}_r^T \succeq 0 \quad (12\times 12\text{ SPD/SPSD})$$
-- Kinematic continuity at the saddle ($\mathbf{v}_s^{n+\frac{1}{2}} = \mathbf{v}_B^{n+\frac{1}{2}}$) gives a tiny **$12 \times 12$ symmetric positive-definite linear system**:
-  $$\left(\operatorname{diag}(\boldsymbol{\alpha}_s) + \mathbf{G}_B\right)\mathbf{F}^n = \mathbf{v}_s^{\text{free}} - \mathbf{v}_B^{\text{free}}$$
-- Because $\mathbf{A}_{\text{bridge}} = \operatorname{diag}(\boldsymbol{\alpha}_s) + \mathbf{G}_B$ is **constant** (or updated only when instrument preset changes), we **pre-factor its $12 \times 12$ Cholesky decomposition $\mathbf{L}\mathbf{L}^T$ once**! Each time step requires only a 12-element forward/backward substitution ($\sim 144$ FLOPs — negligible CPU!) and guarantees **strict passivity with zero 1-sample delay**!
+- Kinematic continuity at the saddle ($\mathbf{v}_s^{n+\frac{1}{2}} = \mathbf{v}_B^{n+\frac{1}{2}}$, D&A Eq. 21a) gives a $12 \times 12$ SPD system:
+  $$\left(\operatorname{blockdiag}(\mathbf{A}_s) + \mathbf{G}_B\right)\mathbf{F}^n = \mathbf{v}_s^{\text{free}} - \mathbf{v}_B^{\text{free}} - \mathbf{G}_B\mathbf{f}_\text{break}$$
+- $\mathbf{A}_s$ changes every step (finger springs, SAV term), so the system is factored every step. With a rigid in-plane saddle ($\mathbf{G}_B$ has no H rows/columns, D&A Eq. 21b) the H forces are eliminated per string and a $6\times 6$ Schur complement is factored instead.
+- Because both sides see the same force and the same constraint velocity, the coupling does no net work: the total string + body energy is non-increasing (Test 10, all four solver/body combinations).
 
 ### 6.2 Saddle Break-Angle Forcing (Longitudinal/Tension Coupling to Body)
-In addition to the transverse shear force $F_i^n$, dynamic tension fluctuation $\Delta T_s(t)$ acting over saddle break angle $\psi_s$ ($\approx 25^\circ\text{–}35^\circ$ acoustic, $\approx 15^\circ\text{–}25^\circ$ electric) drives the bridge normal and rocking DOFs directly:
-$$F_{\text{break},\perp,s}^n = \Delta T_s^n \sin\psi_s, \qquad F_{\text{break},\parallel,s}^n = \Delta T_s^n \cos\psi_s \cdot \rho_{\text{rock}}$$
-where $\rho_{\text{rock}}$ is the saddle-height-to-bridge-width lever ratio ($\approx 0.15\text{–}0.25$). This injects double-frequency nonlinear partials and longitudinal attack energy straight into the body.
+Optionally, the dynamic tension fluctuation $\Delta T_s(t)$ over the saddle break angle $\psi_s$ loads the vertical body channel:
+$$F_{\text{break},\perp,s}^n = \Delta T_s^n \sin\psi_s$$
+It is applied inside the joint solve, so the kinematic constraint still holds exactly. It is an **open-loop** load: the string's tension potential has no matching reaction, so it is not energy-conserving and is switched off in the passivity test. The former horizontal term $\Delta T\cos\psi\,\rho_\text{rock}$ was removed: it put a longitudinal force into a transverse channel.
 
 ---
 
@@ -214,21 +229,21 @@ Acoustic volume-velocity monopole radiation to the far field:
 $$p_{LF}(t) \propto \frac{\rho_a}{2\pi R}\left(S_p \ddot{x}_p + S_h \ddot{x}_h + \alpha_{\text{back}} S_b \ddot{x}_b\right)$$
 
 ### 7.2 Full Modal Body Bank (Vertical & Horizontal Paths + Stereo Microphones)
-- **Classical Concert (Friederich #694, Debut & Antunes Table I + Brémaud Spruce/Cedar scaling):**
-  - Low-frequency triplet calibrated to $A_0 \approx 92\text{–}98\,\text{Hz}$, $T(1,1) \approx 183\,\text{Hz}$, $B(1,1) \approx 230\,\text{Hz}$.
-  - Mid/high modal bank ($300\,\text{Hz}$ to $6.5\,\text{kHz}$, 60 modes total) with distinct vertical coupling $\phi_{r,\perp}(s)$ and horizontal rocking coupling $\phi_{r,\parallel}(s)$ (typically $15\text{–}30\%$ of vertical mobility, shifted in modal peaks — producing authentic two-stage decay and polarization beating).
-  - Tonewood scaling (Brémaud 2012):
-    - **European Spruce (`Picea abies`)**: $\rho = 450\,\text{kg/m}^3$, $E_L/\rho = 28.4$, $\tan\delta = 0.0071$ (baseline 1.0× frequency & damping).
-    - **Western Red Cedar (`Thuja plicata`)**: $\rho = 360\,\text{kg/m}^3$, lower $m_{\text{eff}}$ (0.82×), slightly warmer resonances (0.94× $f_r$), lower internal friction (0.76× $\tan\delta$ — immediate response & warmth).
-    - **Sitka Spruce Steel Dreadnought**: larger air cavity $V \approx 18.5\,\text{L}$ ($A_0 \approx 102\,\text{Hz}$), stiffer X-braced top ($T(1,1) \approx 195\,\text{Hz}$), extended bright high-mid radiation ($1.2\text{–}5\,\text{kHz}$).
+- **Classical Concert (Friederich #694, Debut & Antunes 2020 Table I and Fig. 3):**
+  - Low-frequency triplet fitted exactly to D&A Table I modes 1, 2 and 4 (89.4 Hz / 1.5 % / 0.40 kg, 182.6 Hz / 1.82 % / 0.08 kg, 310.2 Hz / 0.89 % / 0.47 kg): its third (back-plate) mode is the measured monopole-like 310 Hz mode, so the bridge mobility has exactly the 10 Table I peaks below 900 Hz (Test 4 checks frequency and peak mobility $1/(2m\zeta\omega)$). Fitted $V = 12.5$ L. Approximation: the three triplet modes share one top-plate shape across the strings (mean of Fig. 3 modes 1–2), whereas Fig. 3's 310 Hz mode falls off more towards the treble strings.
+  - D&A Table I modes 3 and 5–10 (229.9 … 848.4 Hz) with the published $\zeta$ and modal masses; shapes across the six strings read from D&A Fig. 3 and normalized to $\max|\phi| = 1$ (848.4 Hz: shape not published, uniform assumed).
+  - 47 statistical modes 0.9–6.2 kHz with random smooth shapes: a model choice to extend the measured band, not measured.
+  - Horizontal saddle channels are rigid by default (D&A Eq. 21b). An optional in-plane rocking bank exists but is not sourced from the papers.
+  - Tonewoods: European spruce matches Brémaud (2012) ($\rho = 450\,\text{kg/m}^3$, $E_L/\rho = 28.4$, $\tan\delta = 0.0071$). Cedar is a scaled spruce body (mass 0.84×, frequency 0.94×, damping 0.78×); Brémaud supports the direction qualitatively but gives no numbers for it. The Sitka dreadnought body is hand-set, not calibrated.
+  - Radiation is proportional to modal volume acceleration only (no ad-hoc velocity term).
 - **Stereo Virtual Mic Output:** Two spatial radiation weight vectors $\mathbf{w}_{\text{micL}}, \mathbf{w}_{\text{micR}}$ (e.g., 12th-fret mic emphasizing upper clarity & string articulation + lower-bout/bridge mic emphasizing $A_0$/$T(1,1)$ warmth and wood body).
 
 ---
 
 ## 8. Path B — Clean Solid-Body Electric Guitar
 
-### 8.1 Neck & Body Mechanical Coupling ("Dead Spots")
-Instead of a large radiating soundboard, the bridge and neck are coupled to a 12-mode structural modal bank representing the solid-body + bolt-on/set-neck flexural modes ($80\text{–}1200\,\text{Hz}$, high effective modal mass $M_r \approx 1.5\text{–}8\,\text{kg}$, low damping $\zeta_r \approx 1\text{–}3\%$), including classic neck bending resonances near $260\text{–}370\,\text{Hz}$ (frets 10–15 on G/B strings) that naturally create authentic electric guitar sustain variation and subtle dead spots.
+### 8.1 Solid-Body Structural Bank (at the Bridge)
+The bridge couples to a hand-set 10-mode structural bank (95–1150 Hz, modal masses 2.4–8.5 kg, $\zeta$ 1.4–3%). It is not taken from the papers. Neck "dead spots" (Fleischer & Zwicker) come from neck mobility at the **fret** where the string is stopped; the fret is rigid in this model, so dead spots are **not** reproduced.
 
 ### 8.2 Nonlinear Magnetic Pickup (Horton & Moore 2009; Paiva et al. 2012)
 For a pickup centered at $x_{pu}$ (e.g., Bridge $x_{pu} = 0.935 L$, Middle $x_{pu} = 0.840 L$, Neck $x_{pu} = 0.748 L$) with finite magnetic pole aperture $W$ ($W \approx 8\,\text{mm}$):

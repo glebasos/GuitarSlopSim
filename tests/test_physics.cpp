@@ -312,26 +312,42 @@ int main() {
         auto lf = body.lowFreqTriplet();
         lf.reset();
         const int nImp = 65536;
+        // Driving-point (top) velocity impulse response -> mobility Y(f) = sum v[n] e^{-j w n k} / F
         std::vector<double> ir(nImp, 0.0);
+        const double fImp = 100.0;
         for (int n = 0; n < nImp; ++n) {
             lf.prepareFree();
-            double fImp = (n == 0) ? 100.0 : 0.0;
-            ir[n] = lf.finishStep(fImp);
+            lf.finishStep((n == 0) ? fImp : 0.0);
+            ir[n] = lf.v[0];
         }
-        double fA0 = findPeakHz(ir, fs, 95.0, 25.0);
-        double fT11 = findPeakHz(ir, fs, 195.0, 35.0);
-        double fB11 = findPeakHz(ir, fs, 260.0, 60.0);
+        auto mobilityAbs = [&](double fHz) {
+            double re = 0.0, im = 0.0;
+            for (int n = 0; n < nImp; ++n) {
+                const double ph = kTwoPi * fHz * n / fs;
+                re += ir[n] * std::cos(ph); im -= ir[n] * std::sin(ph);
+            }
+            return std::hypot(re, im) / fImp;
+        };
+        // Table I modes 1, 2, 4: (f Hz, zeta, modal mass kg). Peak mobility of a mode = 1/(2 m zeta w)
+        const double tab[3][3] = {{89.4, 0.015, 0.40}, {182.6, 0.0182, 0.08}, {310.2, 0.0089, 0.47}};
+        std::string det;
+        bool ok = true;
+        for (const auto& t : tab) {
+            const double fPk = findPeakHz(ir, fs, t[0], 20.0);
+            const double yPk = mobilityAbs(fPk);
+            const double yTab = 1.0 / (2.0 * t[2] * t[1] * kTwoPi * t[0]);
+            ok &= std::abs(fPk - t[0]) < 1.5 && std::abs(yPk / yTab - 1.0) < 0.10;
+            det += std::to_string(fPk) + " Hz |Y|/|Y_tab|=" + std::to_string(yPk / yTab) + "; ";
+        }
         allPass &= assertNear(
-            "Coupled LF modes split into realistic A0 (~80-115 Hz) and T(1,1) (~165-225 Hz)",
-            fA0 > 75.0 && fA0 < 120.0 && fT11 > 160.0 && fT11 < 235.0,
-            "A0=" + std::to_string(fA0) + " Hz, T(1,1)=" + std::to_string(fT11) +
-            " Hz, B(1,1)=" + std::to_string(fB11) + " Hz");
+            "LF triplet matches Debut & Antunes Table I modes 1, 2, 4 (f within 1.5 Hz, peak mobility 1/(2 m zeta w) within 10%)",
+            ok, det);
     }
 
     // =========================================================================
     // TEST 5: 6-String Joint Passive Bridge Coupling & Sympathetic Resonance
     // =========================================================================
-    std::cout << "\n[Test 5] 6-String Joint 12x12 Passive Bridge & Sympathetic Resonance\n";
+    std::cout << "\n[Test 5] 6-String Joint Bridge Solve & Sympathetic Resonance\n";
     {
         GuitarEngine eng;
         eng.init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
@@ -427,7 +443,7 @@ int main() {
     {
         const int nHost = static_cast<int>(hostFs); // 48,000 host stereo frames = 1.0 s
 
-        // 7A: Full Acoustic Classical (6 coupled Modal-SAV + 12x12 Cholesky + LF triplet + 60-mode body)
+        // 7A: Full Acoustic Classical (6 coupled Modal-SAV + joint bridge solve + LF triplet + 55-mode body)
         GuitarEngine acEng;
         acEng.init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
         PerformanceLayer perfAc;
@@ -445,7 +461,7 @@ int main() {
         auto t1 = std::chrono::steady_clock::now();
         double acMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        // 7B: Full Clean Electric Strat (6 coupled Modal-SAV + 12x12 Cholesky + neck traps + nonlinear pickups + ZDF RLC)
+        // 7B: Full Clean Electric Strat (6 coupled Modal-SAV + 12x12 joint solve + structural bank + nonlinear pickups + ZDF RLC)
         GuitarEngine elEng;
         elEng.init(InstrumentType::ElectricStrat, hostFs, StringSolverType::ModalSav);
         PerformanceLayer perfEl;
@@ -464,7 +480,7 @@ int main() {
         double elMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
 
         std::cout << std::fixed << std::setprecision(2);
-        std::cout << "  Full Acoustic Engine (Modal-SAV + 60-mode body): "
+        std::cout << "  Full Acoustic Engine (Modal-SAV + 55-mode body): "
                   << acMs << " ms / 1000 ms (" << (acMs / 10.0) << "% of 1 CPU core) [ok=" << std::isfinite(acSink) << "]\n";
         std::cout << "  Full Electric Engine (Modal-SAV + Pickup + RLC): "
                   << elMs << " ms / 1000 ms (" << (elMs / 10.0) << "% of 1 CPU core) [ok=" << std::isfinite(elSink) << "]\n";
@@ -542,6 +558,152 @@ int main() {
             "High E4 string stays strictly finite & bounded across all 5 presets x frets 0..15",
             failedCases == 0 && maxPeakAll > 1.0 && maxPeakAll < 1e5,
             "failedCases=" + std::to_string(failedCases) + ", maxPeak=" + std::to_string(maxPeakAll));
+    }
+
+    // =========================================================================
+    // TEST 10: Coupled String + Body Passivity (both solvers, acoustic & electric)
+    //   With break-angle forcing off and damping on, total mechanical energy of
+    //   6 strings + body must be non-increasing at every step once the pluck ends.
+    // =========================================================================
+    std::cout << "\n[Test 10] Coupled 6-String + Body Passivity (total energy non-increasing)\n";
+    {
+        for (int inst : {0, 3}) {
+            for (auto solver : {StringSolverType::ModalSav, StringSolverType::FdtdSav}) {
+                GuitarEngine eng;
+                eng.init(static_cast<InstrumentType>(inst), hostFs, solver);
+                eng.setBreakAngleForcing(false);
+                eng.pluckString(0, makePluckPreset(PluckStyle::StiffPick, 0.9, 0.85, true));
+                eng.pluckString(3, makePluckPreset(PluckStyle::StiffPick, 0.7, 0.80, false));
+                double l = 0.0, r = 0.0;
+                for (int n = 0; n < static_cast<int>(0.02 * fs); ++n) eng.stepPhysicsTick(l, r);
+                double ePrev = eng.totalMechanicalEnergy();
+                const double e0 = ePrev;
+                double maxRelInc = 0.0;
+                for (int n = 0; n < static_cast<int>(0.25 * fs); ++n) {
+                    eng.stepPhysicsTick(l, r);
+                    double e = eng.totalMechanicalEnergy();
+                    maxRelInc = std::max(maxRelInc, (e - ePrev) / e0);
+                    ePrev = e;
+                }
+                const char* sName = (solver == StringSolverType::ModalSav) ? "Modal" : "FDTD";
+                allPass &= assertNear(
+                    std::string(inst == 0 ? "Classical " : "Electric ") + sName +
+                        ": coupled energy non-increasing (max rel. step increase < 1e-12)",
+                    maxRelInc < 1e-12 && ePrev < e0,
+                    "E0=" + fmtSci(e0) + " J, E_end=" + fmtSci(ePrev) + " J, maxRelInc=" + fmtSci(maxRelInc));
+            }
+        }
+    }
+
+    // =========================================================================
+    // TEST 11: Fretted Pitch vs 12-TET (D&A note the stiff fret constraint sets tuning)
+    // =========================================================================
+    std::cout << "\n[Test 11] Fretted Pitch: time-domain modal SAV vs exact continuous-string eigenvalue\n";
+    {
+        // Reference: the same continuous model (hinged stiff string, rigid bridge, point fret
+        // spring k_F1 and finger-pad spring k_Fj; Debut & Antunes 2020 Fig. 12), solved exactly.
+        // The springs are a rank-2 update of the diagonal modal stiffness, so the eigenfrequencies
+        // are the roots of the 2x2 secular determinant det(I + Kd Phi^T (D - mu w^2)^{-1} Phi) = 0,
+        // summed over 20000 modes (no truncation in practice).
+        // NOTE: the reference is NOT 12-TET. A point constraint on a continuous stiff string keeps
+        // the slope continuous across the fret, so the dead segment rotationally restrains the
+        // speaking length (a partly clamped end) while nut and saddle are hinged: fretted notes
+        // are sharp by O(sqrt(EI/T)/L_f), ~2-4 cents on a wound E2. It is a consequence of the
+        // model's boundary conditions; it is reported but not asserted away.
+        auto exactFrettedHz = [](const StringParams& p, int fret, double kF, double kP, double guessHz) {
+            const int Nref = 20000;
+            const double L = p.length, mu = p.linearDensity, T = p.tension, EI = p.bendingStiffness;
+            const double xf = p.fretPosition(fret);
+            const double xprev = (fret > 1) ? p.fretPosition(fret - 1) : 0.0;
+            const double xfin = xf - std::min(6.0e-3, 0.30 * (xf - xprev));
+            std::vector<double> d(Nref), a1(Nref), a2(Nref);
+            const double nrm = std::sqrt(2.0 / L);
+            for (int m = 0; m < Nref; ++m) {
+                const double pm = (m + 1) * kPi / L;
+                d[m] = T * pm * pm + EI * pm * pm * pm * pm;
+                a1[m] = nrm * std::sin(pm * xf);
+                a2[m] = nrm * std::sin(pm * xfin);
+            }
+            auto det = [&](double fHz) {
+                const double lam = mu * (kTwoPi * fHz) * (kTwoPi * fHz);
+                double s11 = 0.0, s12 = 0.0, s22 = 0.0;
+                for (int m = 0; m < Nref; ++m) {
+                    const double r = 1.0 / (d[m] - lam);
+                    s11 += a1[m] * a1[m] * r; s12 += a1[m] * a2[m] * r; s22 += a2[m] * a2[m] * r;
+                }
+                return (1.0 + kF * s11) * (1.0 + kP * s22) - kF * kP * s12 * s12;
+            };
+            double lo = guessHz * std::pow(2.0, -30.0 / 1200.0), hi = guessHz * std::pow(2.0, 30.0 / 1200.0);
+            double dlo = det(lo), dhi = det(hi);
+            if (dlo * dhi > 0.0) return -1.0;
+            for (int it = 0; it < 60; ++it) {
+                const double mid = 0.5 * (lo + hi);
+                const double dm = det(mid);
+                if (dm * dlo <= 0.0) { hi = mid; } else { lo = mid; dlo = dm; }
+            }
+            return 0.5 * (lo + hi);
+        };
+        for (int si : {0, 5}) {
+            for (int fret : {1, 5, 9}) {
+                const auto& sp = elecSet[si];
+                const double target = sp.f0 * std::pow(2.0, fret / 12.0);
+                const int nS = 131072;
+                ModalSavString::Config c0;
+                double ref = -1.0;
+                auto measure = [&](bool staticCorr) {
+                    ModalSavString m;
+                    ModalSavString::Config c;
+                    c.enableNonlinearity = false;
+                    c.enableBarriers = false;
+                    c.staticCorrection = staticCorr;
+                    m.init(sp, fs, c);
+                    if (ref < 0.0) ref = exactFrettedHz(m.params(), fret, c.fretK, c.padK, target);
+                    m.setFret(fret, 1.0);
+                    for (int n = 0; n < 4000; ++n) m.step(); // let the finger settle
+                    m.triggerPluck(makePluckPreset(PluckStyle::StiffPick, 0.3, 0.85, true));
+                    std::vector<double> sig(nS);
+                    for (int n = 0; n < nS; ++n) { m.step(); sig[n] = m.rigidBridgeForce(0); }
+                    return findPeakHz(sig, fs, target, 0.04 * target);
+                };
+                const double fSim = measure(true);
+                const double fRaw = measure(false);
+                const double cVsRef = 1200.0 * std::log2(fSim / ref);
+                const double cRawVsRef = 1200.0 * std::log2(fRaw / ref);
+                const double cRefVsTet = 1200.0 * std::log2(ref / target);
+                allPass &= assertNear(
+                    "Modal " + sp.name + " fret " + std::to_string(fret) + " within +/-0.5 cents of the exact model eigenfrequency",
+                    ref > 0.0 && std::abs(cVsRef) < 0.5,
+                    std::to_string(cVsRef) + " cents (no static correction: " + std::to_string(cRawVsRef)
+                        + "); exact model vs 12-TET: " + std::to_string(cRefVsTet) + " cents");
+            }
+        }
+    }
+
+    // =========================================================================
+    // TEST 12: High E4 Fret Sweep with the FDTD Solver (fret/pad springs vs CFL)
+    // =========================================================================
+    std::cout << "\n[Test 12] High E4 Fret Sweep, FDTD-SAV Solver (all 5 instruments)\n";
+    {
+        int failedCases = 0;
+        double maxPeakAll = 0.0;
+        for (int inst = 0; inst < 5; ++inst) {
+            GuitarEngine eng;
+            eng.init(static_cast<InstrumentType>(inst), hostFs, StringSolverType::FdtdSav);
+            for (int fret : {0, 1, 5, 12}) {
+                eng.reset();
+                eng.setFret(5, fret, 1.0);
+                eng.pluckString(5, makePluckPreset(PluckStyle::StiffPick, 0.95, 0.84, true));
+                for (int i = 0; i < 9600; ++i) {
+                    double l = 0.0, r = 0.0;
+                    eng.stepHostSample(l, r);
+                    if (!std::isfinite(l) || !std::isfinite(r) || std::abs(l) > 1e5) { ++failedCases; break; }
+                    maxPeakAll = std::max(maxPeakAll, std::max(std::abs(l), std::abs(r)));
+                }
+            }
+        }
+        allPass &= assertNear("FDTD E4 stays finite & bounded across 5 presets x frets {0,1,5,12}",
+                              failedCases == 0 && maxPeakAll > 1e-3 && maxPeakAll < 1e5,
+                              "failedCases=" + std::to_string(failedCases) + ", maxPeak=" + std::to_string(maxPeakAll));
     }
 
     std::cout << "\n===============================================================\n";

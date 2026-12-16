@@ -67,6 +67,7 @@ public:
             fExt_[pol].assign(N_, 0.0);
             cExtra_[pol].assign(N_, 0.0);
             kExtra_[pol].assign(N_, 0.0);
+            yTgt_[pol].assign(N_, 0.0);
         }
 
         // Tridiagonal Thomas scratch buffers
@@ -167,7 +168,7 @@ public:
     // Returns (vFreeV, vFreeH, alphaV, alphaH) at the bridge node (if !rigidBridge).
     struct BridgePrep {
         double vFree[2] = {0.0, 0.0};
-        double alpha[2] = {0.0, 0.0}; // dv_bridge / d(-F_bridge) > 0
+        double A[2][2] = {{0.0, 0.0}, {0.0, 0.0}}; // v_bridge = vFree - A F (exact, incl. SAV cross-pol term)
         double deltaTension = 0.0;    // Dynamic tension fluctuation Delta T(t) (N)
     };
 
@@ -215,53 +216,55 @@ public:
             }
         }
 
-        // 2. Stopping finger & fret-crown contact (presses string down onto target fret, damps nut-side)
+        // 2. Stopping finger (Debut & Antunes 2020 Fig. 12 parameters): stiff fret constraint
+        //    k_F1 = 1e6 N/m, c_F1 = 1 Ns/m + soft pad k = 1e4 N/m, c = 10 Ns/m behind the fret.
+        //    Coefficients are TOTALS spread over a normalized window (grid-independent), and the
+        //    springs are implicit & centered (mu_t.) so they never limit the time step.
         if (fretTarget_ > 0 && fingerPress_ > 1e-4) {
-            double xf = p_.fretPosition(fretTarget_);
-            double bf = p_.barrierHeight(xf);
-            // Stiff fret-crown clamping + soft finger pad damping behind fret (Debut & Antunes Fig. 12)
-            double padHalfW = 7.0e-3;
-            int iMin = std::max(0, static_cast<int>(std::floor((fingerPosX_ - padHalfW) * invH_)) - 1);
-            int iMax = std::min(N_ - 1, static_cast<int>(std::ceil((xf + 2.0e-3) * invH_)) - 1);
-            for (int i = iMin; i <= iMax; ++i) {
-                double x = (i + 1) * h_;
-                // Target fret crown clamp (strong spring + moderate damping for crisp intonation)
-                double dxFret = std::abs(x - xf);
-                if (dxFret < std::max(1.2 * h_, 2.2e-3)) {
-                    double wt = 0.5 * (1.0 + std::cos(kPi * dxFret / std::max(1.2 * h_, 2.2e-3)));
-                    double kClamp = 1.2e5 * fingerPress_ * wt;
-                    double cClamp = 3.5 * fingerPress_ * wt;
-                    // Force pulling string toward fret crown height bf (vertical) and 0 (horizontal)
-                    fExt_[0][i] += kClamp * (bf - q_[0][i]);
-                    fExt_[1][i] += kClamp * (0.0 - q_[1][i]);
-                    cExtra_[0][i] += cClamp;
-                    cExtra_[1][i] += cClamp;
+            const double xf = p_.fretPosition(fretTarget_);
+            const double bf = p_.barrierHeight(xf);
+            const double fretHalfW = std::max(1.2 * h_, 2.2e-3);
+            const double padHalfW = 7.0e-3;
+            auto spread = [&](double xc, double halfW, double kTot, double cTot) {
+                int iMin = std::max(0, static_cast<int>(std::floor((xc - halfW) * invH_)) - 1);
+                int iMax = std::min(N_ - 1, static_cast<int>(std::ceil((xc + halfW) * invH_)));
+                double wSum = 0.0;
+                for (int i = iMin; i <= iMax; ++i) {
+                    double dx = std::abs((i + 1) * h_ - xc);
+                    if (dx < halfW) wSum += 0.5 * (1.0 + std::cos(kPi * dx / halfW));
                 }
-                // Soft finger pad on nut side of fret (damps behind-the-fret segment!)
-                double dxPad = std::abs(x - fingerPosX_);
-                if (dxPad < padHalfW) {
-                    double wt = 0.5 * (1.0 + std::cos(kPi * dxPad / padHalfW));
-                    double cPad = 14.0 * fingerPress_ * wt;
-                    double kPad = 8.0e3 * fingerPress_ * wt;
-                    fExt_[0][i] += kPad * (bf - q_[0][i]);
-                    fExt_[1][i] += kPad * (0.0 - q_[1][i]);
-                    cExtra_[0][i] += cPad;
-                    cExtra_[1][i] += cPad;
+                if (wSum <= 0.0) return;
+                for (int i = iMin; i <= iMax; ++i) {
+                    double dx = std::abs((i + 1) * h_ - xc);
+                    if (dx >= halfW) continue;
+                    double wt = 0.5 * (1.0 + std::cos(kPi * dx / halfW)) / wSum;
+                    for (int pol = 0; pol < 2; ++pol) {
+                        kExtra_[pol][i] += kTot * wt;
+                        yTgt_[pol][i] = (pol == 0) ? bf : 0.0;
+                        if (cfg_.enableDamping) cExtra_[pol][i] += cTot * wt;
+                    }
                 }
-            }
+            };
+            spread(xf, fretHalfW, 1.0e6 * fingerPress_, 1.0 * fingerPress_);
+            spread(fingerPosX_, padHalfW, 1.0e4 * fingerPress_, 10.0 * fingerPress_);
         }
 
-        // 3. Palm muting near bridge (x in [L - 35mm, L])
+        // 3. Palm muting near the bridge: total damping of a few string wave impedances
         if (palmMute_ > 1e-4 && cfg_.enableDamping) {
-            double muteStart = p_.length - 0.038;
+            const double muteStart = p_.length - 0.038;
+            const double cTot = 3.0 * palmMute_ * palmMute_ * std::sqrt(effectiveTension_ * p_.linearDensity);
             int iStart = std::max(0, static_cast<int>(std::floor(muteStart * invH_)) - 1);
+            double wSum = 0.0;
             for (int i = iStart; i < N_; ++i) {
                 double x = (i + 1) * h_;
+                if (x >= muteStart) wSum += std::sin(kPi * std::min(1.0, (x - muteStart) / 0.038));
+            }
+            for (int i = iStart; i < N_ && wSum > 0.0; ++i) {
+                double x = (i + 1) * h_;
                 if (x >= muteStart) {
-                    double u = (x - muteStart) / 0.038;
-                    double cMute = 18.0 * palmMute_ * palmMute_ * std::sin(kPi * std::min(1.0, u));
-                    cExtra_[0][i] += cMute;
-                    cExtra_[1][i] += cMute;
+                    double wt = std::sin(kPi * std::min(1.0, (x - muteStart) / 0.038)) / wSum;
+                    cExtra_[0][i] += cTot * wt;
+                    cExtra_[1][i] += cTot * wt;
                 }
             }
         }
@@ -342,14 +345,17 @@ public:
                     }
                 }
 
+                // Centered implicit point spring: k F = -k kS (q^n - yT) - (k^2 kS / 2)(v+ - v-)
+                const double kS = kExtra_[pol][i];
                 rhs_[pol][i] = mass_[i] * v[i] - halfK * cv
                              - k_ * (ktq + kbq)
                              - k_ * g_[pol][i] * psi_
                              - beta_[pol][i] * betaDotVPrev
-                             + k_ * fExt_[pol][i];
+                             + k_ * fExt_[pol][i]
+                             - k_ * kS * (q[i] - yTgt_[pol][i]) + 0.5 * k_ * k_ * kS * v[i];
 
-                // Build tridiagonal M_d = M + (k/2)*C
-                triDiag_[i] = mass_[i] + halfK * cDiag;
+                // Build tridiagonal M_d = M + (k/2)*C + (k^2/2) K_spring
+                triDiag_[i] = mass_[i] + halfK * cDiag + 0.5 * k_ * k_ * kS;
                 triOff_[i] = halfK * cOff;
             }
 
@@ -380,18 +386,19 @@ public:
                 v0_[pol][i] -= coeff * w_[pol][i];
             }
             if (!cfg_.rigidBridge) {
-                // zBridge = A_s^{-1} e_{bridge, pol}
+                // P^{-1} e_{bridge,pol} = uBridge_pol - w (beta^T uBridge_pol)/denom  (w spans BOTH pols)
                 double betaDotU = 0.0;
-                for (int i = 0; i < N_; ++i) {
-                    betaDotU += beta_[pol][i] * uBridge_[pol][i];
-                }
-                double cU = betaDotU / denom;
-                for (int i = 0; i < N_; ++i) {
-                    zBridge_[pol][i] = uBridge_[pol][i] - cU * w_[pol][i];
-                }
+                for (int i = 0; i < N_; ++i) betaDotU += beta_[pol][i] * uBridge_[pol][i];
+                cU_[pol] = betaDotU / denom;
                 prep.vFree[pol] = v0_[pol][N_ - 1];
-                prep.alpha[pol] = k_ * zBridge_[pol][N_ - 1];
             }
+        }
+        if (!cfg_.rigidBridge) {
+            for (int p = 0; p < 2; ++p)
+                for (int pp = 0; pp < 2; ++pp)
+                    prep.A[p][pp] = k_ * (((p == pp) ? uBridge_[p][N_ - 1] : 0.0) - w_[p][N_ - 1] * cU_[pp]);
+            double off = 0.5 * (prep.A[0][1] + prep.A[1][0]);
+            prep.A[0][1] = prep.A[1][0] = off;
         }
         return prep;
     }
@@ -402,11 +409,12 @@ public:
         const double fB[2] = {fBridgeOnBodyV, fBridgeOnBodyH};
         double betaDotVSum = 0.0;
 
+        const double mix = (!cfg_.rigidBridge) ? k_ * (fB[0] * cU_[0] + fB[1] * cU_[1]) : 0.0;
         for (int pol = 0; pol < 2; ++pol) {
             const double scale = (!cfg_.rigidBridge) ? (-k_ * fB[pol]) : 0.0;
             for (int i = 0; i < N_; ++i) {
                 double vOld = v_[pol][i];
-                double vNew = v0_[pol][i] + scale * zBridge_[pol][i];
+                double vNew = v0_[pol][i] + scale * uBridge_[pol][i] + mix * w_[pol][i];
                 betaDotVSum += beta_[pol][i] * (vNew + vOld);
                 v_[pol][i] = vNew;
                 qPrev_[pol][i] = q_[pol][i];
@@ -621,7 +629,8 @@ private:
     std::vector<double> mass_;
     std::vector<double> barrierB_;
     std::array<std::vector<double>, 2> q_, qPrev_, v_, g_, beta_, rhs_, v0_, w_;
-    std::array<std::vector<double>, 2> uBridge_, zBridge_, fExt_, cExtra_, kExtra_;
+    std::array<std::vector<double>, 2> uBridge_, zBridge_, fExt_, cExtra_, kExtra_, yTgt_;
+    double cU_[2]{};
     std::vector<double> triDiag_, triOff_, triCPrime_, triDPrime_;
 
     double psi_ = 0.0;

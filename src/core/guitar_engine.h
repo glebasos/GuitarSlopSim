@@ -95,8 +95,6 @@ public:
             mcfg.enableNonlinearity = true;
             mcfg.enableBarriers = true;
             mcfg.enableDamping = true;
-            mcfg.maxFreqHz = 11500.0;
-            mcfg.maxModes = 72;
             modalStrings_[s].init(stringParams_[s], physFs_, mcfg);
         }
 
@@ -108,10 +106,19 @@ public:
             rebuildPickupWeights();
         }
 
-        // 4. Initialize anti-aliasing 2x decimators & pre-factor 12x12 Cholesky cache
+        // 4. Rigid in-plane saddle (D&A Eq. 21b) <=> the body mobility has no H rows/columns.
+        //    Then the H constraint forces decouple per string and the joint solve reduces to 6x6.
+        {
+            const auto& G = isElectric_ ? electricPath_.bridgeMobility() : acousticBody_.bridgeMobility();
+            hRigid_ = true;
+            for (int i = kNumStrings; i < kNumBridgeCh; ++i)
+                for (int j = 0; j < kNumBridgeCh; ++j)
+                    if (G[i][j] != 0.0 || G[j][i] != 0.0) hRigid_ = false;
+        }
+
+        // 5. Initialize anti-aliasing 2x decimators
         decimL_.init(physFs_);
         decimR_.init(physFs_);
-        choleskyValid_ = false;
         masterGain_ = isElectric_ ? 2.4 : 0.85;
     }
 
@@ -184,57 +191,107 @@ public:
         outR = filtR * masterGain_;
     }
 
-    // Single internal 96 kHz coupled physics step (exposed for unit tests & diagnostics)
+    // Single internal coupled physics step (exposed for unit tests & diagnostics)
+    //
+    // String/body coupling follows the kinematic constraint of Debut & Antunes (2020) Eq. 21:
+    // the saddle displacement of every string equals the body displacement at its contact point,
+    // per polarization. The constraint forces F (12 channels) are solved jointly at step n:
+    //   (blockdiag(A_s) + G_B) F = v_s^free - v_B^free - G_B f_break
+    // where A_s is each string's exact 2x2 saddle mobility (incl. the SAV cross-polarization
+    // term) and G_B the body mobility. No one-sample lag; the coupling does no net work.
     void stepPhysicsTick(double& outL, double& outR) {
         std::array<double, kNumBridgeCh> vFreeS{};
-        std::array<double, kNumBridgeCh> alphaS{};
         std::array<double, kNumStrings> deltaT{};
+        double Ablk[kNumStrings][2][2]{};
 
-        // 1. Prepare all 6 strings (free bridge velocities + mobilities + tension fluctuation)
+        // 1. Prepare all 6 strings (free saddle velocities, 2x2 mobilities, tension fluctuation)
         for (int s = 0; s < kNumStrings; ++s) {
             if (solver_ == StringSolverType::ModalSav) {
                 auto prep = modalStrings_[s].prepareStep();
                 vFreeS[s] = prep.vFree[0];
                 vFreeS[kNumStrings + s] = prep.vFree[1];
-                alphaS[s] = prep.alpha[0];
-                alphaS[kNumStrings + s] = prep.alpha[1];
+                for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) Ablk[s][a][b] = prep.A[a][b];
                 deltaT[s] = prep.deltaTension;
             } else {
                 auto prep = fdtdStrings_[s].prepareStep();
                 vFreeS[s] = prep.vFree[0];
                 vFreeS[kNumStrings + s] = prep.vFree[1];
-                alphaS[s] = prep.alpha[0];
-                alphaS[kNumStrings + s] = prep.alpha[1];
+                for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) Ablk[s][a][b] = prep.A[a][b];
                 deltaT[s] = prep.deltaTension;
             }
         }
 
-        // 2. Prepare body/structure free bridge velocities & mobility matrix G_B
+        // 2. Body/structure free bridge velocities & mobility matrix G_B
         std::array<double, kNumBridgeCh> vFreeB{};
         const auto& G = isElectric_ ? electricPath_.bridgeMobility() : acousticBody_.bridgeMobility();
-        if (isElectric_) {
-            vFreeB = electricPath_.prepareFreeVelocities();
-        } else {
-            vFreeB = acousticBody_.prepareFreeVelocities();
+        vFreeB = isElectric_ ? electricPath_.prepareFreeVelocities() : acousticBody_.prepareFreeVelocities();
+
+        // 3. Saddle break-angle forcing Delta_T sin(psi) on the vertical body channel. It is an
+        //    open-loop body load (no reaction in the string's tension potential), but it is applied
+        //    INSIDE the joint solve so the kinematic constraint still holds exactly.
+        std::array<double, kNumBridgeCh> fBreak{};
+        if (enableBreakAngle_) {
+            for (int s = 0; s < kNumStrings; ++s) fBreak[s] = deltaT[s] * std::sin(stringParams_[s].breakAngleRad);
         }
 
-        // 3. Joint 12x12 strictly passive bridge solve: (diag(alphaS) + G_B) * F_coup = vFreeS - vFreeB
-        //    Uses cached Cholesky factor L when alphaS is unchanged (zero sqrt per sample!)
+        // 4. Joint SPD solve (12x12, or 6x6 when the body has no in-plane saddle mobility)
         std::array<double, kNumBridgeCh> rhs{};
-        bool alphaChanged = !choleskyValid_;
         for (int i = 0; i < kNumBridgeCh; ++i) {
-            rhs[i] = vFreeS[i] - vFreeB[i];
-            if (std::abs(alphaS[i] - lastAlpha_[i]) > 1e-12) alphaChanged = true;
-        }
-        if (alphaChanged) {
-            lastAlpha_ = alphaS;
-            factorSPD12x12(G, alphaS, choleskyL_);
-            choleskyValid_ = true;
+            double gf = 0.0;
+            if (enableBreakAngle_)
+                for (int j = 0; j < kNumStrings; ++j) gf += G[i][j] * fBreak[j]; // fBreak is V-only
+            rhs[i] = vFreeS[i] - vFreeB[i] - gf;
         }
         std::array<double, kNumBridgeCh> fCoup{};
-        solveCholesky12x12(choleskyL_, rhs, fCoup);
+        if (hRigid_) {
+            // G has no H rows/columns: per string  b F_V + d F_H = rhs_H  gives F_H; the V forces
+            // solve (G_VV + diag(a - b^2/d)) F_V = rhs_V - (b/d) rhs_H  (exact Schur complement).
+            constexpr int n = kNumStrings;
+            double Ared[n][n], Lr[n][n], invDr[n], rr[n], bOverD[n];
+            for (int i = 0; i < n; ++i) {
+                const double a = Ablk[i][0][0], b = Ablk[i][0][1], d = Ablk[i][1][1];
+                bOverD[i] = b / d;
+                for (int j = 0; j < n; ++j) Ared[i][j] = G[i][j];
+                Ared[i][i] += a - b * bOverD[i];
+                rr[i] = rhs[i] - bOverD[i] * rhs[n + i];
+            }
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j <= i; ++j) {
+                    double sum = Ared[i][j];
+                    for (int k = 0; k < j; ++k) sum -= Lr[i][k] * Lr[j][k];
+                    if (i == j) { Lr[i][i] = std::sqrt(std::max(1e-300, sum)); invDr[i] = 1.0 / Lr[i][i]; }
+                    else Lr[i][j] = sum * invDr[j];
+                }
+            }
+            double y[n];
+            for (int i = 0; i < n; ++i) {
+                double sum = rr[i];
+                for (int k = 0; k < i; ++k) sum -= Lr[i][k] * y[k];
+                y[i] = sum * invDr[i];
+            }
+            for (int i = n - 1; i >= 0; --i) {
+                double sum = y[i];
+                for (int k = i + 1; k < n; ++k) sum -= Lr[k][i] * fCoup[k];
+                fCoup[i] = sum * invDr[i];
+            }
+            for (int i = 0; i < n; ++i)
+                fCoup[n + i] = (rhs[n + i] - Ablk[i][1][0] * fCoup[i]) / Ablk[i][1][1];
+        } else {
+            double Amat[kNumBridgeCh][kNumBridgeCh];
+            for (int i = 0; i < kNumBridgeCh; ++i)
+                for (int j = 0; j < kNumBridgeCh; ++j) Amat[i][j] = G[i][j];
+            for (int s = 0; s < kNumStrings; ++s) {
+                const int iv = s, ih = kNumStrings + s;
+                Amat[iv][iv] += Ablk[s][0][0];
+                Amat[iv][ih] += Ablk[s][0][1];
+                Amat[ih][iv] += Ablk[s][1][0];
+                Amat[ih][ih] += Ablk[s][1][1];
+            }
+            factorSPD12x12(Amat, choleskyL_);
+            solveCholesky12x12(choleskyL_, rhs, fCoup);
+        }
 
-        // 4. Finish all 6 strings with solved bridge reaction forces
+        // 5. Finish all 6 strings with the solved constraint forces
         for (int s = 0; s < kNumStrings; ++s) {
             if (solver_ == StringSolverType::ModalSav) {
                 modalStrings_[s].finishStep(fCoup[s], fCoup[kNumStrings + s]);
@@ -243,14 +300,9 @@ public:
             }
         }
 
-        // 5. Add saddle break-angle forcing from dynamic tension Delta_T(t) (Section 2.2)
-        //    F_break_V = Delta_T * sin(psi), F_break_H = 0.18 * Delta_T * cos(psi)
         std::array<double, kNumBridgeCh> fBody = fCoup;
-        for (int s = 0; s < kNumStrings; ++s) {
-            double psi = stringParams_[s].breakAngleRad;
-            fBody[s] += deltaT[s] * std::sin(psi);
-            fBody[kNumStrings + s] += 0.18 * deltaT[s] * std::cos(psi);
-        }
+        for (int i = 0; i < kNumBridgeCh; ++i) fBody[i] += fBreak[i];
+        lastBridgeForce_ = fCoup;
 
         // 6. Advance output path
         if (!isElectric_) {
@@ -316,6 +368,15 @@ public:
             ? modalStrings_[s].computeDiscreteEnergy()
             : fdtdStrings_[s].computeDiscreteEnergy();
     }
+    // Total mechanical energy of strings + body (for passivity verification)
+    double totalMechanicalEnergy() const {
+        double e = 0.0;
+        for (int s = 0; s < kNumStrings; ++s) e += stringEnergy(s);
+        e += isElectric_ ? electricPath_.mechanicalEnergy() : acousticBody_.mechanicalEnergy();
+        return e;
+    }
+    void setBreakAngleForcing(bool on) { enableBreakAngle_ = on; }
+    double bridgeForce(int ch) const { return lastBridgeForce_[std::clamp(ch, 0, kNumBridgeCh - 1)]; }
     bool isElectric() const { return isElectric_; }
     InstrumentType instrument() const { return instrument_; }
     StringSolverType solver() const { return solver_; }
@@ -332,39 +393,44 @@ private:
         }
     }
 
-    // Pre-factor 12x12 SPD Cholesky L * L^T = G + diag(alpha)
-    static void factorSPD12x12(const std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh>& G,
-                               const std::array<double, kNumBridgeCh>& diagAlpha,
-                               double L[kNumBridgeCh][kNumBridgeCh]) {
+    // 12x12 SPD Cholesky L L^T = A (refactored every step: string mobilities vary with the SAV state)
+    void factorSPD12x12(const double A[kNumBridgeCh][kNumBridgeCh],
+                        double L[kNumBridgeCh][kNumBridgeCh]) {
         for (int i = 0; i < kNumBridgeCh; ++i) {
-            for (int j = 0; j < kNumBridgeCh; ++j) L[i][j] = 0.0;
             for (int j = 0; j <= i; ++j) {
-                double sum = G[i][j] + ((i == j) ? diagAlpha[i] : 0.0);
+                double sum = A[i][j];
                 for (int k = 0; k < j; ++k) sum -= L[i][k] * L[j][k];
-                L[i][j] = (i == j) ? std::sqrt(std::max(1e-30, sum)) : (sum / L[j][j]);
+                if (i == j) {
+                    L[i][i] = std::sqrt(std::max(1e-300, sum));
+                    invDiag12_[i] = 1.0 / L[i][i];
+                } else {
+                    L[i][j] = sum * invDiag12_[j];
+                }
             }
         }
     }
 
-    static void solveCholesky12x12(const double L[kNumBridgeCh][kNumBridgeCh],
+    void solveCholesky12x12(const double L[kNumBridgeCh][kNumBridgeCh],
                                    const std::array<double, kNumBridgeCh>& b,
                                    std::array<double, kNumBridgeCh>& x) {
         double y[kNumBridgeCh]{};
         for (int i = 0; i < kNumBridgeCh; ++i) {
             double sum = b[i];
             for (int k = 0; k < i; ++k) sum -= L[i][k] * y[k];
-            y[i] = sum / L[i][i];
+            y[i] = sum * invDiag12_[i];
         }
         for (int i = kNumBridgeCh - 1; i >= 0; --i) {
             double sum = y[i];
             for (int k = i + 1; k < kNumBridgeCh; ++k) sum -= L[k][i] * x[k];
-            x[i] = sum / L[i][i];
+            x[i] = sum * invDiag12_[i];
         }
     }
 
     double choleskyL_[kNumBridgeCh][kNumBridgeCh]{};
-    std::array<double, kNumBridgeCh> lastAlpha_{};
-    bool choleskyValid_ = false;
+    double invDiag12_[kNumBridgeCh]{};
+    bool hRigid_ = true;
+    std::array<double, kNumBridgeCh> lastBridgeForce_{};
+    bool enableBreakAngle_ = true;
 
     InstrumentType instrument_ = InstrumentType::ClassicalSpruce;
     StringSolverType solver_ = StringSolverType::ModalSav;

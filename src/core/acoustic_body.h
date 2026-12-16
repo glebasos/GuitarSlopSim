@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guitar_types.h"
+#include "simd_kernels.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,11 +16,11 @@ namespace pg {
 //       Top Plate T(1,1) + Helmholtz Soundhole Air Slug A0 + Back Plate B(1,1)
 //     Uses the verified +S_p * Delta_p sign convention (Invariant #1) so K_LF is
 //     strictly symmetric positive-definite and cavity air stiffens the top plate.
-//  2. 60-Mode Calibrated Orthotropic Body Bank (300 Hz .. 6.5 kHz):
-//     Anchored on Debut & Antunes (2020) Friederich #694 Table I & Fig. 3 +
-//     Bremaud (2012) tonewood scaling (European Spruce, Western Red Cedar, Sitka Dreadnought).
-//     Features separate vertical and horizontal bridge admittances (Invariant #5) and
-//     separate stereo radiation paths to virtual microphones (12th-fret + lower-bout).
+//  2. Modal body bank: Debut & Antunes (2020) Table I modes 3, 5-10 (f, zeta, modal mass) with
+//     Fig. 3 shapes, plus 47 statistical modes 0.9-6.2 kHz (model choice, not measured).
+//     The LF triplet is fitted exactly to Table I modes 1, 2 and 4 (f, zeta, mass). Cedar is a scaled spruce body; the
+//     dreadnought is hand-set. The in-plane saddle is rigid by default (D&A Eq. 21b).
+//     Radiation ~ modal volume acceleration, to two virtual microphones.
 class AcousticBody {
 public:
     static constexpr int kNumBridgeCh = kNumStrings * 2; // 0..5 = V, 6..11 = H
@@ -32,6 +33,7 @@ public:
         double c = 0.0;          // 2 * m * zeta * omega
         double k = 0.0;          // m * omega^2
         double gamma = 0.0;      // Step mobility k_dt / (m + 0.5*dt*c + 0.25*dt^2*k)
+        double aV = 0.0, aQ = 0.0; // free-update coefficients (m - dt c/2 - dt^2 k/4)/D, dt k / D
         std::array<double, kNumBridgeCh> phi{}; // Mode shape at 6 strings x (V, H)
         double radL = 0.0;       // Radiation coupling to Left mic (12th fret / upper bout)
         double radR = 0.0;       // Radiation coupling to Right mic (bridge / lower bout)
@@ -173,121 +175,129 @@ public:
         }
     };
 
-    void init(InstrumentType type, double sampleRate) {
+    // horizontalRocking = false follows Debut & Antunes (2020) Eq. 21b: the string polarization
+    // parallel to the top sees a rigid saddle (Z_s(x_b) = 0). The vertical polarization couples to
+    // the measured body modes. Set true to add the (unsourced) in-plane bridge-rocking bank.
+    void init(InstrumentType type, double sampleRate, bool horizontalRocking = false) {
         type_ = type;
         fs_ = sampleRate;
         dt_ = 1.0 / sampleRate;
         modes_.clear();
 
-        // Tonewood scaling from Bremaud (2012) Table II & Fig. 8-9:
-        double freqScale = 1.0;
-        double dampScale = 1.0;
-        double massScale = 1.0;
-        double hfBright = 1.0;
+        // Scaling of the measured Friederich #694 baseline for the other tops. Bremaud (2012)
+        // gives red cedar only qualitatively (lower density, lower E/rho, much lower tan(delta)),
+        // so the cedar factors are model choices consistent in direction, not measured values.
+        double freqScale = 1.0, dampScale = 1.0, massScale = 1.0, hfBright = 1.0;
+        bool tripletHas310 = false;
 
-        if (type == InstrumentType::ClassicalSpruce) {
-            // European Spruce (Picea abies), Friederich #694 concert classical
-            // Calibrated to A0 ~ 96 Hz, T(1,1) ~ 184 Hz, B(1,1) ~ 232 Hz
-            lf_.volume = 0.0145;
-            lf_.mP = 0.082; lf_.kP = 7.4e4; lf_.rP = 1.65; lf_.sP = 0.052;
-            lf_.mH = 0.00056; lf_.rH = 0.032; lf_.sH = 0.0057;
-            lf_.mB = 0.165; lf_.kB = 3.0e5; lf_.rB = 2.4; lf_.sB = 0.050;
-            freqScale = 1.00; dampScale = 1.00; massScale = 1.00; hfBright = 0.85;
-        } else if (type == InstrumentType::ClassicalCedar) {
-            // Western Red Cedar (Thuja plicata): lighter rho (~0.36 vs 0.45), lower tan(delta)
-            lf_.volume = 0.0148;
-            lf_.mP = 0.068; lf_.kP = 5.9e4; lf_.rP = 1.25; lf_.sP = 0.053;
-            lf_.mH = 0.00056; lf_.rH = 0.028; lf_.sH = 0.0057;
-            lf_.mB = 0.155; lf_.kB = 2.7e5; lf_.rB = 2.1; lf_.sB = 0.050;
-            freqScale = 0.94; dampScale = 0.78; massScale = 0.84; hfBright = 0.72;
+        if (type == InstrumentType::ClassicalSpruce || type == InstrumentType::ClassicalCedar) {
+            // Christensen-Vistisen triplet FITTED to Debut & Antunes (2020) Table I modes 1, 2, 4:
+            // 89.4 Hz / 1.5 % / 0.40 kg, 182.6 Hz / 1.82 % / 0.08 kg, 310.2 Hz / 0.89 % / 0.47 kg
+            // (frequency, damping and modal mass at the bridge, phi = 1; exact fit). The third
+            // (back-plate) triplet mode therefore IS the measured 310.2 Hz monopole-like mode, which
+            // is not added again below. Fitted V = 12.5 L, back plate alone ~240 Hz. [Test 4]
+            lf_.volume = 0.0125341;
+            lf_.mP = 0.0583851; lf_.kP = 55618.7; lf_.rP = 2.72179714; lf_.sP = 0.052;
+            lf_.mH = 5.23365e-4; lf_.rH = 5.72934e-3; lf_.sH = 0.0058;
+            lf_.mB = 0.0297868; lf_.kB = 67578.9; lf_.rB = 1.06462435; lf_.sB = 0.050;
+            tripletHas310 = true;
+            hfBright = 0.85;
+            if (type == InstrumentType::ClassicalCedar) {
+                freqScale = 0.94; dampScale = 0.78; massScale = 0.84; hfBright = 0.72;
+                lf_.mP *= massScale;
+                lf_.kP *= massScale * freqScale * freqScale;
+                lf_.rP *= dampScale * massScale * freqScale;
+            }
         } else {
-            // Sitka Spruce X-braced Steel-String Dreadnought: larger volume, stiffer top, brighter highs
+            // Steel-string dreadnought: NOT measured. Hand-set larger volume / stiffer top.
             lf_.volume = 0.0185;
             lf_.mP = 0.095; lf_.kP = 1.05e5; lf_.rP = 2.10; lf_.sP = 0.062;
-            lf_.mH = 0.00072; lf_.rH = 0.040; lf_.sH = 0.0078; // Larger ~10 cm soundhole
+            lf_.mH = 0.00072; lf_.rH = 0.040; lf_.sH = 0.0078;
             lf_.mB = 0.190; lf_.kB = 3.7e5; lf_.rB = 2.9; lf_.sB = 0.058;
             freqScale = 1.08; dampScale = 0.92; massScale = 1.15; hfBright = 1.25;
         }
 
-        // Low-frequency triplet bridge mode shapes across the 6 strings (monopole: strong V, slight H)
+        // Top-plate shape at the 6 saddles: mean of measured modes 1 and 2 (D&A Fig. 3), max = 1
+        constexpr double lfShape[6] = {1.00, 0.975, 0.95, 0.92, 0.89, 0.86};
         for (int s = 0; s < kNumStrings; ++s) {
-            double u = (s - 2.5) / 2.5; // -1 (E2) .. +1 (E4)
-            lf_.phi[s] = 0.92 - 0.12 * u * u;        // Vertical normal monopole shape
-            lf_.phi[kNumStrings + s] = 0.10 * (1.0 - 0.2 * u); // Weak horizontal rocking into T(1,1)
+            lf_.phi[s] = lfShape[s];
+            lf_.phi[kNumStrings + s] = 0.0;
         }
         lf_.buildMatrices(dt_);
 
-        // Mid/High Modal Bank (Modes 4..10 directly from Debut & Antunes 2020 Table I & Fig. 3,
-        // plus calibrated orthotropic top/bridge/cavity modes up to 6.5 kHz)
-        struct RawMode {
-            double f; double zetaPct; double m; int symType; // 0=monopole, 1=dipole, 2=quadrupole, 3=horiz-rock
-        };
-        constexpr RawMode measuredModes[] = {
-            // Measured Friederich #694 modes above LF triplet (Debut & Antunes Table I):
-            {310.2, 0.89, 0.47, 1},
-            {403.5, 0.55, 1.06, 0},
-            {511.4, 0.75, 0.58, 0},
-            {544.2, 0.53, 1.82, 1},
-            {613.9, 0.61, 0.69, 1},
-            {669.8, 0.69, 0.38, 2},
-            {848.4, 0.59, 0.81, 0},
-            // Dedicated horizontal bridge-rocking modes (separate H admittance & radiation, Invariant #5):
-            {265.0, 0.95, 1.65, 3},
-            {382.0, 0.80, 1.90, 3},
-            {478.0, 0.75, 1.45, 3},
-            {592.0, 0.85, 1.75, 3},
-            {745.0, 0.90, 1.35, 3},
-            {940.0, 1.05, 1.60, 3},
-        };
-
-        auto addMode = [&](double f, double zeta, double mass, int symType, double radScale) {
+        auto addMode = [&](double f, double zeta, double mass, const double* shapeV, const double* shapeH,
+                           double radScale) {
             if (f > 0.42 * fs_) return;
             BodyMode bm;
             bm.freqHz = f;
-            bm.zeta = std::clamp(zeta, 0.003, 0.12);
-            bm.mass = std::max(0.05, mass);
+            bm.zeta = std::clamp(zeta, 0.002, 0.12);
+            bm.mass = std::max(0.02, mass);
             bm.omega = kTwoPi * bm.freqHz;
             bm.c = 2.0 * bm.mass * bm.zeta * bm.omega;
             bm.k = bm.mass * bm.omega * bm.omega;
             bm.gamma = dt_ / (bm.mass + 0.5 * dt_ * bm.c + 0.25 * dt_ * dt_ * bm.k);
-
+            bm.aV = (bm.mass - 0.5 * dt_ * bm.c - 0.25 * dt_ * dt_ * bm.k) * bm.gamma / dt_;
+            bm.aQ = bm.k * bm.gamma;
+            // Normalize max|phi| = 1 over the string contacts (D&A Sec. III.B convention)
+            double mx = 0.0;
             for (int s = 0; s < kNumStrings; ++s) {
-                double u = (s - 2.5) / 2.5; // -1 (bass E2) .. +1 (treble E4)
-                if (symType == 0) {
-                    // Monopole-like vertical mode
-                    bm.phi[s] = 0.85 - 0.25 * u * u;
-                    bm.phi[kNumStrings + s] = 0.12 * u;
-                } else if (symType == 1) {
-                    // Cross-dipole (treble/bass see opposite phase, Debut & Antunes Fig. 3)
-                    bm.phi[s] = 0.85 * u;
-                    bm.phi[kNumStrings + s] = 0.20 * (1.0 - 0.4 * u * u);
-                } else if (symType == 2) {
-                    // Quadrupole / higher top mode
-                    bm.phi[s] = 0.75 * (1.0 - 1.8 * u * u);
-                    bm.phi[kNumStrings + s] = 0.18 * u;
-                } else {
-                    // Primarily horizontal bridge-rocking mode (couples strongly to H polarization!)
-                    bm.phi[s] = 0.14 * u;
-                    bm.phi[kNumStrings + s] = 0.78 * (1.0 - 0.18 * u * u);
-                }
+                mx = std::max(mx, std::abs(shapeV[s]));
+                if (shapeH) mx = std::max(mx, std::abs(shapeH[s]));
             }
-
-            // Separate radiation efficiency & stereo mic directivity (12th-fret Left vs lower-bout Right)
-            double freqFactor = std::min(1.8, std::pow(f / 400.0, 0.35));
-            double polRad = (symType == 3) ? 0.55 : 1.0; // Horizontal rocking radiates differently than V monopole
-            double baseRad = radScale * polRad * freqFactor / std::sqrt(bm.mass);
-            double stereoBias = (symType == 1) ? 0.45 : ((symType == 3) ? -0.35 : 0.15 * std::sin(f * 0.017));
-            bm.radL = baseRad * (1.0 + stereoBias);
-            bm.radR = baseRad * (1.0 - stereoBias);
+            mx = std::max(mx, 1e-9);
+            double sumV = 0.0, asym = 0.0;
+            for (int s = 0; s < kNumStrings; ++s) {
+                bm.phi[s] = shapeV[s] / mx;
+                bm.phi[kNumStrings + s] = shapeH ? shapeH[s] / mx : 0.0;
+                sumV += bm.phi[s];
+            }
+            asym = 0.5 * (bm.phi[kNumStrings - 1] - bm.phi[0]);
+            // Far-field radiation ~ volume acceleration of the mode. Effective radiating area is a
+            // heuristic (no measured radiation data): net-volume (same-sign) shapes radiate more,
+            // cross-dipole shapes radiate mostly sideways (stereo bias).
+            const double netVol = std::abs(sumV) / kNumStrings;
+            const double sEff = radScale * lf_.sP * (0.15 + 0.85 * netVol) * std::sqrt(0.4 / bm.mass)
+                              * std::min(1.8, std::pow(f / 400.0, 0.35));
+            const double bias = std::clamp(0.6 * asym, -0.6, 0.6);
+            bm.radL = sEff * (1.0 + bias);
+            bm.radR = sEff * (1.0 - bias);
             modes_.push_back(bm);
         };
 
-        for (const auto& rm : measuredModes) {
-            addMode(rm.f * freqScale, (rm.zetaPct * 0.01) * dampScale, rm.m * massScale, rm.symType, 1.0);
+        // Debut & Antunes (2020) Table I modes 3..10 with Fig. 3 real-part shapes (E A D G B E).
+        // Modes 1-2 (and 4 for the classical bodies) are represented by the triplet above.
+        struct Measured { double f, zetaPct, m; double shape[6]; };
+        constexpr Measured measured[] = {
+            {229.9, 0.64, 0.20, {-0.60, -0.30, -0.05, 0.30, 0.70, 1.00}},
+            {310.2, 0.89, 0.47, { 1.00,  0.97,  0.90, 0.82, 0.73, 0.62}},
+            {403.5, 0.55, 1.06, { 0.90,  0.93,  0.95, 0.97, 0.99, 1.00}},
+            {511.4, 0.75, 0.58, { 1.00,  1.00,  1.00, 1.00, 1.00, 1.00}},
+            {544.2, 0.53, 1.82, { 1.00,  0.85,  0.70, 0.50, 0.33, 0.15}},
+            {613.9, 0.61, 0.69, {-0.55, -0.25,  0.00, 0.30, 0.65, 1.00}},
+            {669.8, 0.69, 0.38, {-0.75, -0.42, -0.08, 0.25, 0.65, 1.00}},
+            {848.4, 0.59, 0.81, { 1.00,  1.00,  1.00, 1.00, 1.00, 1.00}}, // shape not published: uniform assumed
+        };
+        for (const auto& md : measured) {
+            if (tripletHas310 && md.f == 310.2) continue;
+            addMode(md.f * freqScale, md.zetaPct * 0.01 * dampScale, md.m * massScale, md.shape, nullptr, 1.0);
         }
 
-        // Generate 47 physically spaced orthotropic upper-plate modes (900 Hz .. 6.2 kHz)
-        // Plate modal density in 2D is approximately constant dN/df = const!
+        if (horizontalRocking) {
+            // In-plane bridge-rocking modes (model choice; NOT from the papers)
+            constexpr double rock[][3] = {{265.0, 0.95, 1.65}, {382.0, 0.80, 1.90}, {478.0, 0.75, 1.45},
+                                          {592.0, 0.85, 1.75}, {745.0, 0.90, 1.35}, {940.0, 1.05, 1.60}};
+            for (const auto& r : rock) {
+                double sv[6], sh[6];
+                for (int s = 0; s < kNumStrings; ++s) {
+                    double u = (s - 2.5) / 2.5;
+                    sv[s] = 0.18 * u; sh[s] = 1.0 - 0.18 * u * u;
+                }
+                addMode(r[0] * freqScale, r[1] * 0.01 * dampScale, r[2] * massScale, sv, sh, 0.55);
+            }
+        }
+
+        // Statistical extension above the measured band (D&A identification is reliable to ~700 Hz):
+        // 47 modes 0.9-6.2 kHz with near-constant plate modal density. Model choice, not measured.
         uint64_t rng = 0x517CC1B727220A95ULL;
         auto nextRand01 = [&]() {
             rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -296,29 +306,41 @@ public:
         const int nUpper = 47;
         for (int i = 0; i < nUpper; ++i) {
             double frac = static_cast<double>(i) / static_cast<double>(nUpper - 1);
-            // Smooth density from 900 Hz to 6200 Hz with slight organic modal jitter
             double f = (910.0 + 5200.0 * std::pow(frac, 1.25) + 45.0 * (nextRand01() - 0.5)) * freqScale;
-            // Wood internal friction tan(delta) rises slightly with shear at high freq (Bremaud 2012)
-            double zeta = (0.008 + 0.018 * frac + 0.005 * nextRand01()) * dampScale;
-            // Effective modal mass increases gradually at higher modes (smaller local area, stiffer)
+            double zeta = (0.006 + 0.012 * frac + 0.004 * nextRand01()) * dampScale;
             double mass = (0.75 + 1.8 * frac + 0.6 * nextRand01()) * massScale;
-            int symType = (i % 4 == 3) ? 3 : (i % 3); // Mix of V monopole/dipole/quad + H rocking
-            double radScale = (0.65 * hfBright) / (1.0 + 0.45 * frac);
-            addMode(f, zeta, mass, symType, radScale);
+            // Random smooth shape across the bridge (low-order polynomial in string position)
+            double c0 = 2.0 * nextRand01() - 1.0, c1 = 2.0 * nextRand01() - 1.0, c2 = 2.0 * nextRand01() - 1.0;
+            double sv[6];
+            for (int s = 0; s < kNumStrings; ++s) {
+                double u = (s - 2.5) / 2.5;
+                sv[s] = c0 + c1 * u + c2 * (1.5 * u * u - 0.5);
+            }
+            addMode(f, zeta, mass, sv, nullptr, (0.65 * hfBright) / (1.0 + 0.45 * frac));
         }
 
-        // Precompute the 12x12 body bridge mobility matrix G_B = sum_r gamma_r phi_r phi_r^T + G_LF
         computeBridgeMobilityMatrix();
+        buildSoA();
         reset();
+    }
+
+    // Mechanical energy E^{n} = 1/2 v^T M v + 1/2 x^T K x of all body DOFs (trapezoidal invariant)
+    double mechanicalEnergy() const {
+        double e = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            e += 0.5 * lf_.M[i] * lf_.v[i] * lf_.v[i];
+            for (int j = 0; j < 3; ++j) e += 0.5 * lf_.x[i] * lf_.K[i][j] * lf_.x[j];
+        }
+        for (int i = 0; i < bank_.n; ++i)
+            e += 0.5 * modes_[i].mass * bank_.v[i] * bank_.v[i] + 0.5 * modes_[i].k * bank_.q[i] * bank_.q[i];
+        return e;
     }
 
     void reset() {
         lf_.reset();
-        for (auto& m : modes_) {
-            m.q = 0.0;
-            m.v = 0.0;
-            m.vFree = 0.0;
-        }
+        std::fill(bank_.q.begin(), bank_.q.end(), 0.0);
+        std::fill(bank_.v.begin(), bank_.v.end(), 0.0);
+        std::fill(bank_.vFree.begin(), bank_.vFree.end(), 0.0);
         hpStateL_ = hpStateR_ = 0.0;
         hpPrevL_ = hpPrevR_ = 0.0;
     }
@@ -335,14 +357,15 @@ public:
         for (int ch = 0; ch < kNumBridgeCh; ++ch) {
             vFree[ch] += lf_.phi[ch] * lf_.vFree[0];
         }
-        for (auto& m : modes_) {
-            double denom = m.mass + 0.5 * dt_ * m.c + 0.25 * dt_ * dt_ * m.k;
-            double rhs = (m.mass - 0.5 * dt_ * m.c - 0.25 * dt_ * dt_ * m.k) * m.v
-                       - dt_ * m.k * m.q;
-            m.vFree = rhs / denom;
-            for (int ch = 0; ch < kNumBridgeCh; ++ch) {
-                vFree[ch] += m.phi[ch] * m.vFree;
-            }
+        // Modal bank (structure-of-arrays, only channels with a nonzero mode shape)
+        const int np = bank_.np;
+        double* vf = bank_.vFree.data();
+        const double* v = bank_.v.data();
+        const double* q = bank_.q.data();
+        for (int i = 0; i < np; ++i) vf[i] = bank_.aV[i] * v[i] - bank_.aQ[i] * q[i];
+        for (int c = 0; c < bank_.nActive; ++c) {
+            const int ch = bank_.activeCh[c];
+            vFree[ch] += msimd::dot(bank_.phiT[ch].data(), vf, np);
         }
         return vFree;
     }
@@ -358,29 +381,35 @@ public:
         }
         double pLF = lf_.finishStep(fTopLF);
 
-        // 2. 60-Mode Orthotropic Body Bank
+        // 2. Modal body bank: far-field pressure ~ modal volume acceleration
         double pMidL = 0.0, pMidR = 0.0;
-        for (auto& m : modes_) {
-            double fm = 0.0;
-            for (int ch = 0; ch < kNumBridgeCh; ++ch) {
-                fm += m.phi[ch] * fBridge[ch];
+        {
+            const int np = bank_.np;
+            double* fm = bank_.fm.data();
+            std::fill(bank_.fm.begin(), bank_.fm.end(), 0.0);
+            for (int c = 0; c < bank_.nActive; ++c) {
+                const int ch = bank_.activeCh[c];
+                msimd::axpy(fm, fBridge[ch], bank_.phiT[ch].data(), np);
             }
-            double vNew = m.vFree + m.gamma * fm;
-            double acc = (vNew - m.v) * fs_;
-            m.q += 0.5 * dt_ * (m.v + vNew);
-            m.v = vNew;
-
-            // Acoustic radiation is proportional to modal acceleration (high-freq) + velocity (mid-freq)
-            double radSig = 0.00018 * acc + 0.35 * vNew;
-            pMidL += m.radL * radSig;
-            pMidR += m.radR * radSig;
+            double* v = bank_.v.data();
+            double* q = bank_.q.data();
+            const double* vf = bank_.vFree.data();
+            const double* gm = bank_.gamma.data();
+            const double halfDt = 0.5 * dt_;
+            for (int i = 0; i < np; ++i) {
+                const double vNew = vf[i] + gm[i] * fm[i];
+                fm[i] = (vNew - v[i]) * fs_;            // reuse as acceleration
+                q[i] += halfDt * (v[i] + vNew);
+                v[i] = vNew;
+            }
+            pMidL = msimd::dot(bank_.radL.data(), fm, np);
+            pMidR = msimd::dot(bank_.radR.data(), fm, np);
         }
 
-        // Blend LF monopole cavity/top radiation + mid/high modal soundboard radiation
-        // Slight stereo perspective: Left mic (12th fret) has slightly less boom, more clarity;
-        // Right mic (lower bout/soundhole) has fuller A0/T(1,1) body resonance.
-        double rawL = 42.0 * pLF + 0.52 * pMidL;
-        double rawR = 52.0 * pLF + 0.48 * pMidR;
+        // Same acoustic gain for the LF volume acceleration and the modal bank (consistent units);
+        // L mic (12th fret) slightly less LF than R mic (lower bout).
+        double rawL = 42.0 * (0.80 * pLF + pMidL);
+        double rawR = 42.0 * (1.00 * pLF + pMidR);
 
         // Gentle DC / subsonic blocker (25 Hz highpass)
         const double hpAlpha = 0.9983;
@@ -415,6 +444,42 @@ private:
                     G_[i][j] += m.gamma * m.phi[i] * m.phi[j];
         }
     }
+
+    // Structure-of-arrays copy of the modal bank for the per-sample loops (zero-padded to 4)
+    void buildSoA() {
+        const int n = static_cast<int>(modes_.size());
+        const int np = (n + 3) & ~3;
+        bank_.n = n;
+        bank_.np = np;
+        for (auto* vec : {&bank_.aV, &bank_.aQ, &bank_.gamma, &bank_.radL, &bank_.radR,
+                          &bank_.q, &bank_.v, &bank_.vFree, &bank_.fm})
+            vec->assign(np, 0.0);
+        bank_.nActive = 0;
+        for (int ch = 0; ch < kNumBridgeCh; ++ch) {
+            bank_.phiT[ch].assign(np, 0.0);
+            bool any = false;
+            for (int i = 0; i < n; ++i) {
+                bank_.phiT[ch][i] = modes_[i].phi[ch];
+                any |= (modes_[i].phi[ch] != 0.0);
+            }
+            if (any) bank_.activeCh[bank_.nActive++] = ch;
+        }
+        for (int i = 0; i < n; ++i) {
+            bank_.aV[i] = modes_[i].aV;
+            bank_.aQ[i] = modes_[i].aQ;
+            bank_.gamma[i] = modes_[i].gamma;
+            bank_.radL[i] = modes_[i].radL;
+            bank_.radR[i] = modes_[i].radR;
+        }
+    }
+    struct Bank {
+        int n = 0, np = 0;
+        std::vector<double> aV, aQ, gamma, radL, radR, q, v, vFree, fm;
+        std::array<std::vector<double>, kNumBridgeCh> phiT;
+        int activeCh[kNumBridgeCh]{};
+        int nActive = 0;
+    };
+    Bank bank_{};
 
     InstrumentType type_ = InstrumentType::ClassicalSpruce;
     double fs_ = 96000.0;
