@@ -1,0 +1,3 @@
+User Notification (literature-search-arxiv)
+Timestamp: 2026-12-16T19:45:00+04:00
+Please check the arXiv API Terms of Use at https://info.arxiv.org/help/api/index.html and always check the license of the papers retrieved by this skill for any restrictions.
