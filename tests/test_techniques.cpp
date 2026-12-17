@@ -9,6 +9,7 @@
 #include "test_util.h"
 
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -424,6 +425,200 @@ int main() {
         ok &= check("Slap and pop rattle the frets > 5x more than a pick at the same velocity",
                     cSlap > 5.0 * cPick && cPop > 5.0 * cPick && cSlap > 0.0,
                     "pick " + fmtSci(cPick) + ", slap " + fmtSci(cSlap) + ", pop " + fmtSci(cPop) + " (J x steps)");
+    }
+
+    // ======================================================================================
+    // T7b: Slap / pop multi-fret strike window (roadmap 2.6)
+    // ======================================================================================
+    std::cout << "\n[T7b] Slap / pop strike window: several frets take the impact\n";
+    {
+        auto popcount = [](uint32_t v) { int n = 0; while (v) { n += v & 1u; v >>= 1; } return n; };
+        for (int fret : {0, 5}) {
+            for (PluckStyle st : {PluckStyle::Slap, PluckStyle::Pop}) {
+                ModalSavString m;
+                m.init(elec[0], kFs);
+                if (fret > 0) { m.setFret(fret, 1.0); run(m, 4000); }
+                const uint32_t before = m.contactFretMask();
+                m.triggerPluck(makePluckPreset(st, 0.9, 0.76, true));
+                const auto sig = run(m, static_cast<int>(0.3 * kFs));
+                const uint32_t hit = m.contactFretMask() & ~before;
+                const int n = popcount(hit);
+                char mask[16];
+                std::snprintf(mask, sizeof(mask), "%x", hit);
+                ok &= check(std::string(st == PluckStyle::Slap ? "Slap" : "Pop") + " (fret " + std::to_string(fret) +
+                                "): >= 2 distinct frets newly touched, no dropped ops, finite",
+                            allFinite(sig) && n >= 2 && m.droppedOps() == 0,
+                            std::to_string(n) + " frets (mask 0x" + mask + "), dropped ops " + std::to_string(m.droppedOps()));
+            }
+        }
+    }
+
+    // ======================================================================================
+    // T12: Action setup scale (roadmap 2.6)
+    // ======================================================================================
+    std::cout << "\n[T12] Action / fret-buzz setup scale\n";
+    {
+        // (a) scale -> back to 1.0 restores the preset barrier exactly (never compounds)
+        {
+            auto engHolder = std::make_unique<GuitarEngine>();
+            GuitarEngine& eng = *engHolder;
+            eng.init(InstrumentType::ElectricStrat, kHostFs, StringSolverType::ModalSav);
+            const auto ref = makeElectricSteelSet();
+            eng.setActionScale(0.6, true);
+            eng.setActionScale(1.7, true);
+            eng.setActionScale(1.0, true);
+            bool exact = true;
+            for (int s = 0; s < kNumStrings; ++s) {
+                for (const StringParams* p : {&eng.modalString(s).params(), &eng.fdtdString(s).params(),
+                                              &eng.art(s).params()}) {
+                    exact &= p->nutAction == ref[s].nutAction && p->actionAt12th == ref[s].actionAt12th;
+                    for (int f = 1; f <= kNumFrets; ++f)
+                        exact &= p->barrierHeight(ref[s].fretPosition(f)) == ref[s].barrierHeight(ref[s].fretPosition(f));
+                }
+            }
+            ok &= check("x0.6 -> x1.7 -> x1.0 restores preset action and barrier exactly (modal, FDTD, articulation)",
+                        exact, exact ? "bit-exact" : "mismatch");
+        }
+
+        // (b) static clearance: on the lowest action a fretted string's rest line stays above
+        //     every crown beyond the speaking fret (all presets, strings, frets)
+        {
+            double worst = 1.0;
+            std::string where;
+            for (int inst = 0; inst <= 4; ++inst) {
+                auto engHolder = std::make_unique<GuitarEngine>();
+                GuitarEngine& eng = *engHolder;
+                eng.init(static_cast<InstrumentType>(inst), kHostFs, StringSolverType::ModalSav);
+                eng.setActionScale(GuitarEngine::kMinActionScale, true);
+                for (int s = 0; s < kNumStrings; ++s) {
+                    const StringParams& p = eng.art(s).params();
+                    for (int f = 1; f < kNumFrets; ++f) {
+                        const double xf = p.fretPosition(f), yf = p.barrierHeight(xf);
+                        for (int k = f + 1; k <= kNumFrets; ++k) {
+                            const double xk = p.fretPosition(k);
+                            const double clear = yf * (p.length - xk) / (p.length - xf) - p.barrierHeight(xk);
+                            if (clear < worst) {
+                                worst = clear;
+                                where = "inst " + std::to_string(inst) + " string " + std::to_string(s) +
+                                        " fret " + std::to_string(f) + " over " + std::to_string(k);
+                            }
+                        }
+                    }
+                }
+            }
+            ok &= check("x0.5 action: fretted rest line clears every higher crown (5 presets x 6 strings x 21 frets)",
+                        worst > 0.0, "min clearance " + fmt(1e6 * worst, 1) + " um (" + where + ")");
+        }
+
+        auto contactOf = [](const GuitarEngine& e, int s, StringSolverType solver) {
+            return solver == StringSolverType::ModalSav ? e.modalString(s).contactEnergy()
+                                                        : e.fdtdString(s).contactEnergy();
+        };
+        for (auto solver : {StringSolverType::ModalSav, StringSolverType::FdtdSav}) {
+            const std::string sn = solver == StringSolverType::ModalSav ? "Modal" : "FDTD";
+
+            // (c) same picks, lower action buzzes more. A single note's fret contact is chaotic,
+            //     so sum over strings E2/G3/E4 x frets 5/12, after the press transient settles.
+            {
+                auto buzz = [&](double scale) {
+                    double total = 0.0;
+                    bool fin = true;
+                    for (int str : {0, 3, 5}) {
+                        for (int fret : {5, 12}) {
+                            auto engHolder = std::make_unique<GuitarEngine>();
+                            GuitarEngine& eng = *engHolder;
+                            eng.init(InstrumentType::ElectricStrat, kHostFs, solver);
+                            eng.setActionScale(scale, true);
+                            eng.setFret(str, fret, 1.0);
+                            double l, r;
+                            for (int i = 0; i < static_cast<int>(0.25 * kHostFs); ++i) eng.stepHostSample(l, r);
+                            const double c0 = contactOf(eng, str, solver);
+                            eng.pluckString(str, makePluckPreset(PluckStyle::MediumPick, 0.8, 0.85, true));
+                            for (int i = 0; i < static_cast<int>(0.4 * kHostFs); ++i) {
+                                eng.stepHostSample(l, r);
+                                fin &= std::isfinite(l) && std::isfinite(r);
+                            }
+                            total += contactOf(eng, str, solver) - c0;
+                        }
+                    }
+                    return fin ? total : -1.0;
+                };
+                const double lo = buzz(0.5), mid = buzz(1.0), hi = buzz(2.0);
+                ok &= check(sn + ": summed pick buzz x0.5 > x1.0 > x2.0 action, x0.5 > 2x x2.0",
+                            hi >= 0.0 && lo > mid && mid > hi && lo > 2.0 * hi,
+                            "x0.5 " + fmtSci(lo) + ", x1.0 " + fmtSci(mid) + ", x2.0 " + fmtSci(hi) + " (J x steps)");
+            }
+
+            // (d) changing the action mid-note glides. Raising the action pushes a fretted string
+            //     further down (static strain energy), so the checks are: no runaway on a
+            //     rattling note, and little ringing from the glide on a silent fretted string.
+            {
+                auto engHolder = std::make_unique<GuitarEngine>();
+                GuitarEngine& eng = *engHolder;
+                eng.init(InstrumentType::ElectricStrat, kHostFs, solver);
+                eng.setActionScale(0.5, true);
+                eng.setFret(0, 3, 1.0);
+                double l, r;
+                for (int i = 0; i < static_cast<int>(0.25 * kHostFs); ++i) eng.stepHostSample(l, r);
+                eng.pluckString(0, makePluckPreset(PluckStyle::Slap, 0.9, 0.76, true));
+                for (int i = 0; i < static_cast<int>(0.05 * kHostFs); ++i) eng.stepHostSample(l, r);
+                const double eSlap = eng.stringEnergy(0);
+                bool fin = true, reached = true;
+                double eMax = 0.0;
+                for (double sc : {2.0, 0.5, 1.3}) {
+                    eng.setActionScale(sc);
+                    for (int i = 0; i < static_cast<int>(1.6 * kHostFs); ++i) {
+                        eng.stepHostSample(l, r);
+                        fin &= std::isfinite(l) && std::isfinite(r);
+                        eMax = std::max(eMax, eng.stringEnergy(0));
+                    }
+                    reached &= eng.actionScale() == sc;
+                }
+                ok &= check(sn + ": action glides x0.5 -> x2.0 -> x0.5 -> x1.3 under a slapped fret-3 note: finite, "
+                                 "reaches each target, energy never above the slap's",
+                            fin && reached && eMax < eSlap, "max " + fmtSci(eMax) + " J vs slap " + fmtSci(eSlap) + " J");
+
+                // Glide-induced output alone: run the same fretted (unplucked) string with and
+                // without the change, deterministic and identical up to it, and take the peak of
+                // the difference, after the press transient has rung out (it would otherwise be
+                // phase-shifted by the change and dominate the difference). 0 = glide, 1 = step.
+                auto addedPeak = [&](int mode) {
+                    auto h0 = std::make_unique<GuitarEngine>(), h1 = std::make_unique<GuitarEngine>();
+                    for (auto* e : {h0.get(), h1.get()}) {
+                        e->init(InstrumentType::ElectricStrat, kHostFs, solver);
+                        e->setActionScale(0.5, true);
+                        e->setFret(0, 3, 1.0);
+                        double a, b;
+                        for (int i = 0; i < static_cast<int>(4.0 * kHostFs); ++i) e->stepHostSample(a, b);
+                    }
+                    h1->setActionScale(2.0, mode == 1);
+                    double pk = 0.0;
+                    for (int i = 0; i < static_cast<int>(2.0 * kHostFs); ++i) {
+                        double a0, b0, a1, b1;
+                        h0->stepHostSample(a0, b0);
+                        h1->stepHostSample(a1, b1);
+                        pk = std::max(pk, std::abs(a1 - a0));
+                    }
+                    return pk;
+                };
+                auto softPick = [&] {
+                    auto hold = std::make_unique<GuitarEngine>();
+                    GuitarEngine& e = *hold;
+                    e.init(InstrumentType::ElectricStrat, kHostFs, solver);
+                    e.setFret(0, 3, 1.0);
+                    double a, b, pk = 0.0;
+                    for (int i = 0; i < static_cast<int>(0.5 * kHostFs); ++i) e.stepHostSample(a, b);
+                    e.pluckString(0, makePluckPreset(PluckStyle::MediumPick, 0.3, 0.85, true));
+                    for (int i = 0; i < static_cast<int>(kHostFs); ++i) { e.stepHostSample(a, b); pk = std::max(pk, std::abs(a)); }
+                    return pk;
+                };
+                const double pGlide = addedPeak(0), pStep = addedPeak(1), pPick = softPick();
+                ok &= check(sn + ": fretted string, x0.5 -> x2.0: glide adds < 0.25x a soft pick's peak and < 0.1x a step's",
+                            pGlide < 0.25 * pPick && pGlide < 0.1 * pStep,
+                            "glide " + fmtSci(pGlide) + " (" + fmt(20.0 * std::log10(pGlide / pPick), 1) +
+                                " dB re soft pick), step " + fmtSci(pStep) + ", soft pick " + fmtSci(pPick));
+            }
+        }
     }
 
     // ======================================================================================

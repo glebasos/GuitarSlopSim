@@ -147,8 +147,8 @@ int main() {
     const uint32_t nParams = params->count(plug);
     clap_note_port_info_t npi{};
     nPorts->get(plug, 0, true, &npi);
-    ok &= check("Extensions: 18 params (8 original ids kept + 10 technique params), MPE note dialect",
-                nParams == 18 && (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0,
+    ok &= check("Extensions: 19 params (8 original ids kept + 10 technique params + Action), MPE note dialect",
+                nParams == 19 && (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0,
                 "params=" + std::to_string(nParams) + ", audioOut=" + std::to_string(aPorts->count(plug, false)) +
                     ", noteIn=" + std::to_string(nPorts->count(plug, true)));
     bool infoOk = true;
@@ -169,7 +169,7 @@ int main() {
         ms.maxRead = 5;
         clap_istream_t is{&ms, MemStream::read};
         const bool rt = state->save(plug, &os) && state->load(plug, &is);
-        ok &= check("State v2 save/load round trip with partial reads", rt && ms.data.size() == 12 + 8 * 18,
+        ok &= check("State v2 save/load round trip with partial reads", rt && ms.data.size() == 12 + 8 * 19,
                     std::to_string(ms.data.size()) + " bytes");
     }
     // State: legacy v0.1 blob (8 raw doubles) loads; new parameters fall back to defaults

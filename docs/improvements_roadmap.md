@@ -109,6 +109,7 @@ Before adopting ideas from these references, preserve the first-principles advan
   - *Precedent:* the Weonix demo's slap animation notes that "the slope of the fretboard colliders are reduced" during slap — i.e. setup/slope is treated as a per-technique contact parameter.
   - Expand the Slap/Pop transient barrier candidate window in `ModalSavString` to include 2–3 upper frets (`strikeFret_ - 1`, `strikeFret_`, plus upper fingerboard fret) while the slap/pop strike window is active.
 - **Primary Files:** `src/core/guitar_types.h`, `src/core/articulation.h`, `src/core/modal_sav_string.h`, `src/core/fdtd_sav_string.h`.
+- **Status (2026-12-17, branch `roadmap/action-slap`): implemented.** `GuitarEngine::setActionScale` (x0.5–x2.0 of the preset nut + 12th-fret action, smoothstep glide so held notes do not click; CLAP param `Action`, standalone slider) refreshes modal `fretB_`, FDTD `barrierB_` (O(N) via a precomputed crown profile) and the articulation's `crownY_`, and re-syncs the SAV scalar. Slap/pop add a 3-fret strike window (`ArticulationFrame::strikeFrets`, separate from the hammer target); the modal contact set grew from 4 to 7 candidates. Tests: `test_techniques` T7b, T12. The Weonix-style per-technique slope reduction during slap is not modelled.
 
 ---
 

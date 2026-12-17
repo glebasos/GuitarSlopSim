@@ -33,7 +33,9 @@ enum ParamId : clap_id {
     kParamFbRadius   = 15,
     kParamWheelMode  = 16,
     kParamVibRateHz  = 17,
-    kNumParams       = 18
+    // --- setup (v0.3) ---
+    kParamAction     = 18,
+    kNumParams       = 19
 };
 constexpr int kNumLegacyParams = 8; // v0.1 state blob: 8 raw doubles, no header
 
@@ -61,6 +63,7 @@ constexpr ParamDef kParamDefs[kNumParams] = {
     {"Fretboard Radius",      0.0,   4.0,  0.0,  true},
     {"Pitch Wheel",           0.0,   2.0,  0.0,  true},
     {"Vibrato Rate (Hz)",     3.0,   9.0,  5.5,  false},
+    {"Action",                pg::GuitarEngine::kMinActionScale, pg::GuitarEngine::kMaxActionScale, 1.0, false},
 };
 constexpr double kRadiusM[5] = {0.0 /* instrument */, 0.1842, 0.2413, 0.3048, 0.4064};
 
@@ -140,6 +143,8 @@ struct PluginInstance {
         if (changed(kParamWheelMode, p(kParamWheelMode)))
             perf.setPitchWheelMode(static_cast<pg::PitchWheelMode>(roundIdx(p(kParamWheelMode), 0, 2)));
         if (changed(kParamVibRateHz, p(kParamVibRateHz), 1e-4)) perf.setVibratoRate(p(kParamVibRateHz));
+        const bool actionFresh = applied[kParamAction] < -1e8; // right after engine.init: snap, don't glide
+        if (changed(kParamAction, p(kParamAction), 1e-4)) engine.setActionScale(p(kParamAction), actionFresh);
     }
 
     bool mpe() const { return perf.pitchWheelMode() == pg::PitchWheelMode::Mpe; }
@@ -365,6 +370,7 @@ static bool CLAP_ABI paramsValueToText(const clap_plugin_t*, clap_id id, double 
     case kParamHarmOffMm: std::snprintf(buf, cap, "%+.2f mm", val); return true;
     case kParamSlideMs: std::snprintf(buf, cap, "%.0f ms", val); return true;
     case kParamVibRateHz: std::snprintf(buf, cap, "%.2f Hz", val); return true;
+    case kParamAction: std::snprintf(buf, cap, "x%.2f", val); return true;
     default: std::snprintf(buf, cap, "%.0f%%", val * 100.0); return true;
     }
 }

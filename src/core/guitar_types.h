@@ -129,6 +129,12 @@ struct StringParams {
     }
     // Total elastic length from tuning post to tail anchor
     double totalElasticLength() const { return nutToPostLength + length + tailLength; }
+    // Straight crown line -(h_nut + 2 t (h_12 - h_nut)), t = x / L: the part of barrierHeight
+    // that depends on the action (the fret-crown profile below it does not)
+    double actionLine(double x) const {
+        const double t = std::clamp(x / length, 0.0, 1.0);
+        return -(nutAction + 2.0 * t * (actionAt12th - nutAction));
+    }
     // Barrier profile b(x) <= 0 along [0, L]: continuous fretboard + raised fret crowns
     double barrierHeight(double x, double fretWidth = 2.0e-3) const {
         // Linear action slope from nut to bridge

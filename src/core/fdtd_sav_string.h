@@ -85,9 +85,11 @@ public:
 
         // Precompute continuous fretboard + raised fret crowns barrier profile b_l <= 0
         barrierB_.assign(N_, 0.0);
+        crownProfile_.assign(N_, 0.0);
         for (int i = 0; i < N_; ++i) {
             double x = (i + 1) * h_;
             barrierB_[i] = p_.barrierHeight(x);
+            crownProfile_[i] = barrierB_[i] - p_.actionLine(x); // action-independent part
         }
 
         // Initialize SAV scalar psi^{1/2} = sqrt(2 * (V'(0) + eps))
@@ -130,6 +132,17 @@ public:
     void setFret(int fret, double press01 = 1.0) { art_.setFret(fret, press01); }
     void setPalmMute(double mute01) { art_.setPalmMute(mute01); }
     void triggerPluck(const PluckEvent& ev) { art_.triggerPluck(ev); }
+    // Setup: action at the nut and the 12th fret. Refreshes the barrier profile in place, O(N)
+    // and allocation-free (action line + precomputed crown profile); the articulation re-syncs
+    // the SAV scalar. The full-grid barrier already covers every fret, so slap/pop needs no
+    // extra contact candidates here.
+    void setActionHeights(double nutAction, double actionAt12th) {
+        p_.nutAction = nutAction;
+        p_.actionAt12th = actionAt12th;
+        for (int i = 0; i < N_; ++i) barrierB_[i] = p_.actionLine((i + 1) * h_) + crownProfile_[i];
+        art_.setActionHeights(nutAction, actionAt12th);
+    }
+    double contactEnergy() const { return contactEnergy_; } // accumulated barrier potential (J*steps)
     StringArticulation& articulation() { return art_; }
     const StringArticulation& articulation() const { return art_; }
 
@@ -487,7 +500,9 @@ private:
                 if (pen > 0.0 && std::abs(i - targetNode) <= 1) targetContact = true;
                 if (pen > 0.0) {
                     double penA = (alpha == 1.5) ? (pen * std::sqrt(pen)) : std::pow(pen, alpha);
-                    Vp += hK * invAlphaP1 * penA * pen;
+                    const double vb = hK * invAlphaP1 * penA * pen;
+                    Vp += vb;
+                    contactEnergy_ += vb;
                     g_[0][i] -= hK * penA; // Pushes string upward (+y_perp)
                     if (cfg_.enableDamping && cfg_.barrierGamma > 0.0) {
                         // Passive Hunt-Crossley impact dissipation
@@ -594,7 +609,8 @@ private:
     double h_ = 0.0, invH_ = 0.0, invH2_ = 0.0, invH4_ = 0.0;
 
     std::vector<double> mass_;
-    std::vector<double> barrierB_;
+    std::vector<double> barrierB_, crownProfile_;
+    double contactEnergy_ = 0.0;
     std::array<std::vector<double>, 2> q_, qPrev_, v_, g_, beta_, rhs_, v0_, w_;
     std::array<std::vector<double>, 2> uBridge_, zBridge_, fExt_, cExtra_, kExtra_, kyT_;
     double cU_[2]{};
