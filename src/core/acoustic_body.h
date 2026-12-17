@@ -17,6 +17,52 @@ struct Vec3 {
     double x = 0.0, y = 0.0, z = 0.0;
 };
 
+// 3D Virtual Microphone Presets in Perry (2015) coordinates (+x front, +y treble, +z neck)
+enum class VirtualMicPreset {
+    StudioStereo = 0,       // 12th-fret / upper-bout (L) + bridge / lower-bout (R)
+    CloseSoundhole = 1,     // Close soundhole + close bridge (strong near-field dipole warmth)
+    Audience1m = 2,         // 1 m front concert stereo pair
+    PlayerPerspective = 3,  // Binaural-like over-the-top player ear positions
+    WideSpaced = 4          // Wide stereo spaced pair highlighting T(2,1) y-dipole width
+};
+constexpr int kNumVirtualMicPresets = 5;
+
+inline const char* virtualMicPresetName(VirtualMicPreset preset) {
+    switch (preset) {
+    case VirtualMicPreset::StudioStereo:      return "Studio 12+Br";
+    case VirtualMicPreset::CloseSoundhole:    return "Close Hole";
+    case VirtualMicPreset::Audience1m:        return "Audience 1m";
+    case VirtualMicPreset::PlayerPerspective: return "Player POV";
+    case VirtualMicPreset::WideSpaced:        return "Wide Spaced";
+    }
+    return "Studio 12+Br";
+}
+
+inline void virtualMicPresetPositions(VirtualMicPreset preset, Vec3& outL, Vec3& outR) {
+    switch (preset) {
+    case VirtualMicPreset::StudioStereo:
+        outL = {0.45, -0.05,  0.24};
+        outR = {0.45,  0.11, -0.14};
+        break;
+    case VirtualMicPreset::CloseSoundhole:
+        outL = {0.22, -0.04,  0.14};
+        outR = {0.24,  0.08, -0.08};
+        break;
+    case VirtualMicPreset::Audience1m:
+        outL = {1.00, -0.22,  0.06};
+        outR = {1.00,  0.22, -0.04};
+        break;
+    case VirtualMicPreset::PlayerPerspective:
+        outL = {0.18, -0.18,  0.42};
+        outR = {0.18,  0.06,  0.40};
+        break;
+    case VirtualMicPreset::WideSpaced:
+        outL = {0.55, -0.32,  0.22};
+        outR = {0.55,  0.32, -0.18};
+        break;
+    }
+}
+
 // Path A: Physical Acoustic & Classical Guitar Body + Air Cavity + 3D Multipole Stereo Radiation
 //
 // Components:
@@ -246,6 +292,7 @@ public:
         type_ = type;
         fs_ = sampleRate;
         dt_ = 1.0 / sampleRate;
+        horizontalRocking_ = horizontalRocking;
         modes_.clear();
 
         // Bandlimited bilinear differentiator for far-field dipole pressure (1/c * d/dt):
@@ -256,11 +303,9 @@ public:
         diffB_ = (2.0 * wd) / (2.0 + wd * dt_);
         diffA_ = (2.0 - wd * dt_) / (2.0 + wd * dt_);
 
-        // Default stereo virtual microphone positions (Perry coordinates: +x front, +y treble, +z neck):
-        //   Left  mic: 12th-fret / upper-bout / slightly bass-side (r ~ 0.51 m)
-        //   Right mic: bridge / lower-bout / treble-side (r ~ 0.48 m)
-        micL_ = {0.45, -0.05,  0.24};
-        micR_ = {0.45,  0.11, -0.14};
+        // Default stereo virtual microphone positions (Perry coordinates: +x front, +y treble, +z neck)
+        micPreset_ = VirtualMicPreset::StudioStereo;
+        virtualMicPresetPositions(micPreset_, micL_, micR_);
 
         double freqScale = 1.0, dampScale = 1.0, massScale = 1.0, hfEtaScale = 1.0;
         bool tripletHas310 = false;
@@ -338,13 +383,15 @@ public:
             bm.aQ = bm.k * bm.gamma;
             bm.rockCoupling = rockCoup;
 
-            // Normalize max|phi| = 1 over the string contacts (D&A Sec. III.B convention)
-            double mx = 0.0;
+            // Normalize max|phi_V| = 1 over vertical contacts (D&A Sec. III.B convention) when the
+            // mode has significant vertical motion so enabling shapeH preserves exact vertical
+            // driving-point mobility; fall back to max(|phi_V|, |phi_H|) for H-dominated modes.
+            double mxV = 0.0, mxH = 0.0;
             for (int s = 0; s < kNumStrings; ++s) {
-                mx = std::max(mx, std::abs(shapeV[s]));
-                if (shapeH) mx = std::max(mx, std::abs(shapeH[s]));
+                mxV = std::max(mxV, std::abs(shapeV[s]));
+                if (shapeH) mxH = std::max(mxH, std::abs(shapeH[s]));
             }
-            mx = std::max(mx, 1e-9);
+            const double mx = std::max((mxV > 0.25) ? mxV : std::max(mxV, mxH), 1e-9);
             for (int s = 0; s < kNumStrings; ++s) {
                 bm.phi[s] = shapeV[s] / mx;
                 bm.phi[kNumStrings + s] = shapeH ? shapeH[s] / mx : 0.0;
@@ -379,6 +426,8 @@ public:
         struct MeasuredSpec {
             double f, zetaPct, m;
             double shape[6];
+            double shapeH[6];        // Per-mode in-plane H coupling when horizontalRocking=true (Perry 2015; Wright Ch. 6.3.3)
+            bool hasH;
             double etaCl, dipCl;     // Classical efficiency & dipole power fraction (Perry Ch. 5)
             double etaDr, dipDr;     // Dreadnought efficiency & dipole fraction (Perry Ch. 8: ~300 Hz crossover)
             double monoSign;         // Wright (1996) signed A_n polarity
@@ -386,30 +435,39 @@ public:
             double rockCl, rockDr;   // Longitudinal bridge-rocking participation (Carruth p. 14)
         };
         constexpr MeasuredSpec measured[] = {
-            // Mode 3: T(2,1) cross-dipole — Perry: eta~0.07, pure y-dipole, front-axis null (slight asym on X-braced)
+            // Mode 3: T(2,1) cross-dipole — Perry: eta~0.07, pure y-dipole, front-axis null;
+            // Wright Ch. 6.3.3: cross-bridge tilt induces >100% H string motion on E2 via saddle lever arm!
             {229.9, 0.64, 0.20, {-0.60, -0.30, -0.05, 0.30, 0.70, 1.00},
+             {0.50, 0.52, 0.54, 0.54, 0.52, 0.50}, true,
              0.07, 0.90,  0.14, 0.72, -1.0, {0.10, 1.00, 0.05}, 0.0, 0.0},
             // Mode 4: B(1,2)_1 / monopole-like (only added separately for Dreadnought; classical uses triplet mode 3)
             {310.2, 0.89, 0.47, { 1.00,  0.97,  0.90, 0.82, 0.73, 0.62},
+             {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, false,
              0.45, 0.30,  0.32, 0.58, -1.0, {-0.60, 0.10, 0.80}, 0.05, 0.02},
             // Mode 5: T(1,2)_2 — Meyer #1-#3 quality predictor (high Q~91!), Perry peak radiator (eta=0.88-0.99),
             // coupled in-phase with 2nd internal air mode; strong bridge-rocking on classical, suppressed on dreadnought!
             {403.5, 0.55, 1.06, { 0.90,  0.93,  0.95, 0.97, 0.99, 1.00},
+             {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, false,
              0.88, 0.20,  0.50, 0.62, -1.0, {-0.75, 0.05, 0.65}, 0.65, 0.18},
             // Mode 6: T(3,1) — Perry upper boundary of high-efficiency plateau (odd-lobe monopole + upper-bout z-dipole)
             {511.4, 0.75, 0.58, { 1.00,  1.00,  1.00, 1.00, 1.00, 1.00},
+             {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, false,
              0.52, 0.35,  0.28, 0.72, -1.0, {-0.55, 0.20, 0.80}, 0.12, 0.04},
-            // Mode 7: T(2,2)/T(4,2) — Perry: <0.2 eta, dipole-dominated cancellation
+            // Mode 7: T(2,2)/T(4,2) — Perry: <0.2 eta, dipole-dominated cancellation; Y_xy ~ Y_xx at 540 Hz!
             {544.2, 0.53, 1.82, { 1.00,  0.85,  0.70, 0.50, 0.33, 0.15},
+             {0.84, 0.78, 0.72, 0.64, 0.54, 0.44}, true,
              0.14, 0.82,  0.11, 0.85, -1.0, {0.25, 0.75, 0.60}, 0.0, 0.0},
-            // Mode 8: T(4,1) — cross-antisymmetric, dipole-dominated
+            // Mode 8: T(4,1) — cross-antisymmetric, dipole-dominated, lateral bridge-rocking sink
             {613.9, 0.61, 0.69, {-0.55, -0.25,  0.00, 0.30, 0.65, 1.00},
+             {0.34, 0.36, 0.38, 0.38, 0.36, 0.34}, true,
              0.11, 0.80,  0.09, 0.84, -1.0, {0.20, 0.90, -0.35}, 0.0, 0.0},
-            // Mode 9: T(3,2) — mixed dipole, low monopole
+            // Mode 9: T(3,2) — mixed dipole, low monopole, lateral bridge-rocking sink
             {669.8, 0.69, 0.38, {-0.75, -0.42, -0.08, 0.25, 0.65, 1.00},
+             {0.28, 0.30, 0.32, 0.32, 0.30, 0.28}, true,
              0.12, 0.78,  0.09, 0.84, -1.0, {-0.30, 0.80, 0.50}, 0.0, 0.0},
             // Mode 10: T(5,1)-like — Perry isolated odd-lobe monopole bump (~700-850 Hz), positive A (Wright Table 7.1)
             {848.4, 0.59, 0.81, { 1.00,  1.00,  1.00, 1.00, 1.00, 1.00},
+             {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, false,
              0.15, 0.55,  0.10, 0.75, +1.0, {-0.50, 0.25, 0.80}, 0.0, 0.0},
         };
         for (const auto& md : measured) {
@@ -417,23 +475,29 @@ public:
             const double eta = isDread ? md.etaDr : md.etaCl;
             const double dip = isDread ? md.dipDr : md.dipCl;
             const double rock = isDread ? md.rockDr : md.rockCl;
+            const double* sh = (horizontalRocking && md.hasH) ? md.shapeH : nullptr;
             addMode(md.f * freqScale, md.zetaPct * 0.01 * dampScale, md.m * massScale,
-                    md.shape, nullptr, eta, dip, md.monoSign, md.dipDir, rock);
+                    md.shape, sh, eta, dip, md.monoSign, md.dipDir, rock);
         }
 
         if (horizontalRocking) {
-            // In-plane bridge-rocking / symmetric energy-sink modes (Perry 2015: large Y_xy/Y_xz
-            // with low radiation efficiency -> drain mechanical energy without spurious radiation).
-            constexpr double rock[][3] = {{230.0, 0.70, 0.85}, {371.0, 0.80, 1.40}, {540.0, 0.75, 1.20},
-                                          {680.0, 0.85, 1.65}, {860.0, 0.90, 1.50}, {1080.0, 1.05, 1.80}};
+            // Additional in-plane symmetric dipole energy-sink modes (Perry 2015 Ch. 5):
+            //   - T(1,2)_1 (~368 Hz, anti-phase with 2nd internal air mode, eta ~ 0.12, low monopole)
+            //   - Upper in-plane bridge-rocking sinks (860 Hz, 1120 Hz, eta ~ 0.03)
+            constexpr double rock[][4] = {
+                {368.0, 0.80, 1.35, 0.12},
+                {860.0, 0.90, 1.50, 0.03},
+                {1120.0, 1.05, 1.80, 0.03},
+            };
             for (const auto& r : rock) {
                 double sv[6], sh[6];
                 for (int s = 0; s < kNumStrings; ++s) {
                     double u = (s - 2.5) / 2.5;
-                    sv[s] = 0.14 * u; sh[s] = 1.0 - 0.18 * u * u;
+                    sv[s] = 0.16 * u;
+                    sh[s] = 1.0 - 0.16 * u * u;
                 }
                 addMode(r[0] * freqScale, r[1] * 0.01 * dampScale, r[2] * massScale,
-                        sv, sh, 0.03, 0.92, -1.0, {0.1, 0.9, 0.4}, 0.0);
+                        sv, sh, r[3], 0.90, -1.0, {0.10, 0.85, 0.50}, 0.0);
             }
         }
 
@@ -488,6 +552,14 @@ public:
         rebuildRadiationWeights();
     }
 
+    void setVirtualMicPreset(VirtualMicPreset preset) {
+        micPreset_ = preset;
+        virtualMicPresetPositions(preset, micL_, micR_);
+        rebuildRadiationWeights();
+    }
+
+    VirtualMicPreset micPreset() const { return micPreset_; }
+    bool isHorizontalRocking() const { return horizontalRocking_; }
     Vec3 micLeft() const { return micL_; }
     Vec3 micRight() const { return micR_; }
 
@@ -742,6 +814,8 @@ private:
     InstrumentType type_ = InstrumentType::ClassicalSpruce;
     double fs_ = 96000.0;
     double dt_ = 1.0 / 96000.0;
+    bool horizontalRocking_ = false;
+    VirtualMicPreset micPreset_ = VirtualMicPreset::StudioStereo;
     LowFreqTriplet lf_{};
     std::vector<BodyMode> modes_;
     std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh> G_{};

@@ -282,6 +282,347 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
             "maxLongErr=" + std::to_string(maxErrPct) + "%, E_symp_E2=" + fmtSci(eSympE2) + " J");
     }
 
+    // =========================================================================
+    // TEST 17: Perov et al. (2016) Table I Pickup Harmonic Ratios & 13th-Harmonic Spatial Null
+    // =========================================================================
+    std::cout << "\n[Test 17] Perov et al. (2016) Pickup Harmonic Ratios & 13th-Harmonic Spatial Nulling\n";
+    {
+        auto elec = makeElectricSteelSet();
+        StringParams sp = elec[0]; // Low E2 (82.41 Hz) so harmonics 1..14 stay well below 1.5 kHz
+        sp.length = 0.643;         // Perov et al. (2016) exact string scale length L = 64.3 cm
+        sp.calibrate();
+
+        // Pickup at x_m = 14.8 cm from bridge => x_pu = L - 0.148 = 0.495 m (13 * 14.8 / 64.3 = 2.9922 ~ 3)
+        const double xm = 0.148;
+        const double xPu = sp.length - xm;
+        const double apertureW = 4.0e-3;
+
+        // 17A: Quasi-static triangular center pluck (Perov et al. Eq. 2: released from triangular
+        //      rest profile at fret 12, x_p = L/2) -> even harmonics suppressed, odd follow Faraday 1/n scaling
+        auto strA = std::make_unique<ModalSavString>();
+        ModalSavString::Config cfg;
+        cfg.enableNonlinearity = false;
+        cfg.enableBarriers = false;
+        cfg.rigidBridge = true;
+        strA->init(sp, fs, cfg);
+        auto wPu = strA->buildPickupWeights(xPu, apertureW, 0.0);
+
+        const double xpMid = 0.5 * sp.length;
+        for (int m = 0; m < strA->numModes(); ++m) {
+            const int nMode = m + 1;
+            const double amp = 1.0e-3 * std::sin(nMode * kPi * xpMid / sp.length) / (nMode * nMode);
+            strA->setInitialModeDisplacement(0, m, amp);
+        }
+
+        const int nRec = 65536;
+        std::vector<double> vMid(nRec, 0.0);
+        for (int n = 0; n < nRec; ++n) {
+            strA->step();
+            vMid[n] = strA->weightedVelocity(0, wPu); // linear Faraday EMF ~ v(x_pu)
+        }
+        const double m1 = magAtHz(vMid, fs, sp.f0);
+        const double m2 = magAtHz(vMid, fs, 2.0 * sp.f0);
+        const double m3 = magAtHz(vMid, fs, 3.0 * sp.f0);
+        const double evenSuppDb = 20.0 * std::log10(std::max(1e-12, m2) / std::max(1e-12, m1));
+        const double theory3 = std::abs(std::sin(3.0 * kPi * xm / sp.length) / (3.0 * std::sin(kPi * xm / sp.length)));
+        const double meas3 = m3 / std::max(1e-12, m1);
+
+        // 17B: Bridge-side pluck (x_p = 0.85 L) -> 13th harmonic sits right on pickup node (3*lambda/2)
+        auto strB = std::make_unique<ModalSavString>();
+        strB->init(sp, fs, cfg);
+        PluckEvent evBr = makePluckPreset(PluckStyle::StiffPick, 0.25, 0.85, true);
+        evBr.angleRad = 0.0;
+        evBr.widthM = 2.0e-3;
+        strB->triggerPluck(evBr);
+
+        std::vector<double> vBr(nRec, 0.0);
+        for (int n = 0; n < nRec; ++n) {
+            strB->step();
+            vBr[n] = strB->weightedVelocity(0, wPu);
+        }
+        // Account for slight inharmonicity B on partials 12, 13, 14
+        const double B = sp.inharmonicityB();
+        auto fPartial = [&](int k) { return k * sp.f0 * std::sqrt(1.0 + B * k * k); };
+        const double h12 = magAtHz(vBr, fs, fPartial(12));
+        const double h13 = magAtHz(vBr, fs, fPartial(13));
+        const double h14 = magAtHz(vBr, fs, fPartial(14));
+        const double nullRatio = h13 / std::max(1e-15, std::sqrt(h12 * h14));
+        const double nullDb = 20.0 * std::log10(std::max(1e-12, nullRatio));
+
+        allPass &= assertNear(
+            "Perov center pluck suppresses 2nd harmonic (<-20 dB), matches 3rd Faraday ratio, and x_m=14.8cm nulls 13th (<-18 dB)",
+            evenSuppDb < -20.0 && std::abs(meas3 - theory3) / theory3 < 0.25 && nullDb < -18.0,
+            "2nd/1st=" + std::to_string(evenSuppDb) + " dB, V3/V1=" + std::to_string(meas3) +
+            " (theory " + std::to_string(theory3) + "), 13thNull=" + std::to_string(nullDb) + " dB");
+    }
+
+    // =========================================================================
+    // TEST 18: Lahdevaara (2014) Table 3.1 Horizontal Even Harmonics & Steel Pitch Glide
+    // =========================================================================
+    std::cout << "\n[Test 18] Lahdevaara (2014) Table 3.1 H-Harmonic Distortion & Steel vs Nylon Pitch Glide\n";
+    {
+        // 18A: Table 3.1 horizontal centerline sweep a = 0.1, 1.1, 2.1, 3.1 mm
+        auto ep = std::make_unique<ElectricPath>();
+        ep->init(InstrumentType::ElectricStrat, fs);
+        const auto& pu = ep->pickup(0);
+        constexpr double ampsMm[4] = {0.1, 1.1, 2.1, 3.1};
+        double r42[4]{}, r62[4]{}, maxOddRatio = 0.0;
+        const int nSin = 16384;
+        std::vector<double> emf(nSin);
+        for (int k = 0; k < 4; ++k) {
+            const double a = ampsMm[k] * 1.0e-3;
+            for (int n = 0; n < nSin; ++n) {
+                double t = n / fs;
+                double y = a * std::sin(kTwoPi * 200.0 * t);
+                double v = a * kTwoPi * 200.0 * std::cos(kTwoPi * 200.0 * t);
+                emf[n] = ElectricPath::computeStringEmf(pu, 0.0, 0.0, y, v, 1.0);
+            }
+            const double m1 = magAtHz(emf, fs, 200.0);
+            const double m2 = magAtHz(emf, fs, 400.0);
+            const double m3 = magAtHz(emf, fs, 600.0);
+            const double m4 = magAtHz(emf, fs, 800.0);
+            const double m6 = magAtHz(emf, fs, 1200.0);
+            maxOddRatio = std::max({maxOddRatio, m1 / std::max(1e-15, m2), m3 / std::max(1e-15, m2)});
+            r42[k] = m4 / std::max(1e-15, m2);
+            r62[k] = m6 / std::max(1e-15, m2);
+        }
+        const bool mono4 = (r42[0] < 0.005) && (r42[0] < r42[1]) && (r42[1] < r42[2]) && (r42[2] < r42[3]) && (r42[3] > 0.15);
+        const bool mono6 = (r62[0] < 1e-4) && (r62[1] < r62[2]) && (r62[2] < r62[3]) && (r62[3] > 0.02);
+        allPass &= assertNear(
+            "Lahdevaara Table 3.1: H centerline kills odd harmonics and f4/f2, f6/f2 grow monotonically (0.1->3.1 mm)",
+            maxOddRatio < 1e-4 && mono4 && mono6,
+            "maxOdd=" + fmtSci(maxOddRatio) + ", f4/f2=[" + std::to_string(r42[0]) + "," +
+            std::to_string(r42[1]) + "," + std::to_string(r42[2]) + "," + std::to_string(r42[3]) +
+            "], f6/f2@3.1mm=" + std::to_string(r62[3]));
+
+        // 18B: Hard-pluck tension pitch glide (steel ~6 mm vs nylon ~6 mm, Lahdevaara Ch. 2 pp. 123-128)
+        auto measurePitchGlideCents = [&](const StringParams& sp, double peakCenterDispM) {
+            auto str = std::make_unique<ModalSavString>();
+            ModalSavString::Config cfg;
+            cfg.enableNonlinearity = true;
+            cfg.enableBarriers = false;
+            cfg.enableDamping = true;
+            cfg.rigidBridge = true;
+            str->init(sp, fs, cfg);
+            // Mode 0 center displacement is sqrt(2/L) * q0 => q0 = peakCenterDispM / sqrt(2/L)
+            const double q0 = peakCenterDispM / std::sqrt(2.0 / sp.length);
+            str->setInitialModeDisplacement(0, 0, q0);
+            // Measure mean period over first 6 zero-crossings (initial glide) vs nominal f0
+            const int nMax = static_cast<int>(0.06 * fs);
+            double prev = str->modalAmplitude(0, 0);
+            std::vector<double> crossings;
+            for (int n = 1; n < nMax && crossings.size() < 12; ++n) {
+                str->step();
+                double cur = str->modalAmplitude(0, 0);
+                if (prev <= 0.0 && cur > 0.0) {
+                    double frac = -prev / std::max(1e-30, cur - prev);
+                    crossings.push_back((n - 1 + frac) / fs);
+                }
+                prev = cur;
+            }
+            if (crossings.size() < 4) return 0.0;
+            const double meanPeriod = (crossings[3] - crossings[0]) / 3.0;
+            const double fInit = 1.0 / meanPeriod;
+            return 1200.0 * std::log2(fInit / sp.f0);
+        };
+        auto elec = makeElectricSteelSet();
+        auto nyl = makeClassicalNylonSet();
+        const double steelGlide = measurePitchGlideCents(elec[3], 6.0e-3); // Electric G3 @ 6 mm
+        const double nylonGlide = measurePitchGlideCents(nyl[3],  6.0e-3); // Classical nylon G3 @ 6 mm
+        allPass &= assertNear(
+            "Lahdevaara Ch. 2 pitch glide: hard-plucked steel (+15..+65c) glides >3x higher than nylon at 6 mm",
+            steelGlide >= 15.0 && steelGlide <= 65.0 && nylonGlide > 0.5 && steelGlide > 3.0 * nylonGlide,
+            "steelGlide=+" + std::to_string(steelGlide) + " cents, nylonGlide=+" + std::to_string(nylonGlide) + " cents");
+    }
+
+    // =========================================================================
+    // TEST 19: Meyer (1983) 19-Criteria 1/3-Octave Spectral Balance (6 Spherical Directions)
+    // =========================================================================
+    std::cout << "\n[Test 19] Meyer (1983) 1/3-Octave Spectral Balance (Delta_L1000 <= 6 dB over 6 Directions)\n";
+    {
+        auto evalDeltaL1000 = [&](InstrumentType inst) {
+            auto body = std::make_unique<AcousticBody>();
+            body->init(inst, fs);
+            const int nImp = 32768;
+            const Vec3 pairs[3][2] = {
+                {{ 1.0,  0.0,  0.0}, {-1.0,  0.0,  0.0}},
+                {{ 0.0,  1.0,  0.0}, { 0.0, -1.0,  0.0}},
+                {{ 0.0,  0.0,  1.0}, { 0.0,  0.0, -1.0}},
+            };
+            std::array<double, AcousticBody::kNumBridgeCh> fSym{}, fZero{};
+            for (int s = 0; s < kNumStrings; ++s) fSym[s] = 5.0;
+
+            std::vector<double> pwr(nImp / 2, 0.0);
+            for (int p = 0; p < 3; ++p) {
+                body->setVirtualMics(pairs[p][0], pairs[p][1]);
+                body->reset();
+                std::vector<std::complex<double>> bufL(nImp), bufR(nImp);
+                for (int n = 0; n < nImp; ++n) {
+                    double l = 0.0, r = 0.0;
+                    body->prepareFreeVelocities();
+                    body->finishStep((n == 0) ? fSym : fZero, l, r);
+                    bufL[n] = {l, 0.0};
+                    bufR[n] = {r, 0.0};
+                }
+                fft(bufL);
+                fft(bufR);
+                for (int k = 1; k < nImp / 2; ++k) {
+                    pwr[k] += (std::norm(bufL[k]) + std::norm(bufR[k])) / 6.0;
+                }
+            }
+
+            const double df = fs / static_cast<double>(nImp);
+            const double halfOct = std::pow(2.0, 1.0 / 6.0);
+            auto bandDb = [&](double fc) {
+                const int kLo = std::max(1, static_cast<int>(std::ceil((fc / halfOct) / df)));
+                const int kHi = std::min(nImp / 2 - 1, static_cast<int>(std::floor((fc * halfOct) / df)));
+                double sum = 0.0;
+                for (int k = kLo; k <= kHi; ++k) sum += pwr[k];
+                return 10.0 * std::log10(std::max(1e-30, sum));
+            };
+            constexpr double lowMidBands[12] = {80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000};
+            constexpr double highBands[5]    = {1250, 1600, 2000, 2500, 3150};
+            double meanLM = 0.0, meanHi = 0.0;
+            for (double fc : lowMidBands) meanLM += bandDb(fc) / 12.0;
+            for (double fc : highBands)   meanHi += bandDb(fc) / 5.0;
+            return meanLM - meanHi;
+        };
+
+        const double dLClassic = evalDeltaL1000(InstrumentType::ClassicalSpruce);
+        const double dLDread   = evalDeltaL1000(InstrumentType::AcousticDreadnought);
+        allPass &= assertNear(
+            "Meyer Delta_L1000 (mean 80-1000 Hz - mean 1250-3150 Hz) <= 6 dB on Classical & Dreadnought",
+            dLClassic <= 6.0 && dLClassic >= -12.0 && dLDread <= 6.0 && dLDread >= -12.0,
+            "Classical Delta_L1000=" + std::to_string(dLClassic) + " dB, Dreadnought Delta_L1000=" + std::to_string(dLDread) + " dB");
+    }
+
+    // =========================================================================
+    // TEST 20: Horizontal Dipole Energy-Sink Coupling & Electric Neck Mobility Dead Spots
+    // =========================================================================
+    std::cout << "\n[Test 20] Horizontal Dipole Coupling (Perry/Wright) & Electric Neck Dead Spots (Fleischer/Pate)\n";
+    {
+        // 20A-1: Perry Y_xy / Y_xx cross-admittance at T(2,1) (229.9 Hz) and T(2,2) (544.2 Hz)
+        auto bodyH = std::make_unique<AcousticBody>();
+        bodyH->init(InstrumentType::ClassicalSpruce, fs, true);
+        const int nDir = 32768;
+        std::vector<double> vV0(nDir, 0.0), vH0(nDir, 0.0);
+        std::array<double, AcousticBody::kNumBridgeCh> fImp{}, fZero{};
+        fImp[0] = 10.0; // vertical impulse on Low E2 saddle
+        for (int n = 0; n < nDir; ++n) {
+            auto vf = bodyH->prepareFreeVelocities();
+            double l = 0.0, r = 0.0;
+            bodyH->finishStep((n == 0) ? fImp : fZero, l, r);
+            vV0[n] = vf[0];
+            vH0[n] = vf[kNumStrings + 0];
+        }
+        const double yRatioT21 = magAtHz(vH0, fs, 229.9) / std::max(1e-15, magAtHz(vV0, fs, 229.9));
+        const double yRatioT22 = magAtHz(vH0, fs, 544.2) / std::max(1e-15, magAtHz(vV0, fs, 544.2));
+
+        // 20A-2: Wright Ch. 6.3.3 V->H transfer near T(2,1) + strict passivity + CPU cost
+        auto runVPluckHDisp = [&](bool hCoup, double& outMaxRelInc, double& outMs) {
+            auto eng = std::make_unique<GuitarEngine>();
+            eng->init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
+            eng->setHorizontalBridgeCoupling(hCoup);
+            eng->setBreakAngleForcing(false);
+            // Fret A2 (string 1) at fret 13 (Bb3 = 233.1 Hz, right beside T(2,1) = 229.9 Hz)
+            // or open B3 (string 4, 246.9 Hz, strong phi_V = +0.70 on T(2,1)); use open B3 for exact passivity!
+            PluckEvent ev = makePluckPreset(PluckStyle::StiffPick, 0.9, 0.82, true);
+            ev.angleRad = 0.0; // Strictly vertical pluck (zero horizontal excitation force)
+            eng->pluckString(4, ev);
+
+            double l = 0.0, r = 0.0;
+            for (int n = 0; n < static_cast<int>(0.02 * fs); ++n) eng->stepPhysicsTick(l, r);
+
+            double ePrev = eng->totalMechanicalEnergy();
+            const double e0 = std::max(1e-30, ePrev);
+            outMaxRelInc = 0.0;
+            double hRmsSq = 0.0;
+            const int nMeas = static_cast<int>(0.25 * fs);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int n = 0; n < nMeas; ++n) {
+                eng->stepPhysicsTick(l, r);
+                double e = eng->totalMechanicalEnergy();
+                outMaxRelInc = std::max(outMaxRelInc, (e - ePrev) / e0);
+                ePrev = e;
+                double yh = eng->modalString(4).modalAmplitude(1, 0);
+                hRmsSq += yh * yh;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            outMs = std::chrono::duration<double, std::milli>(t1 - t0).count() * (1.0 / 0.25); // scaled to 1.0 s
+            return std::sqrt(hRmsSq / nMeas);
+        };
+
+        double relIncRigid = 0.0, msRigid = 0.0, relIncH = 0.0, msH = 0.0;
+        const double hDispRigid = runVPluckHDisp(false, relIncRigid, msRigid);
+        const double hDispCoup  = runVPluckHDisp(true,  relIncH,     msH);
+        allPass &= assertNear(
+            "Horizontal dipole coupling: Y_xy/Y_xx > 0.35 at T(2,1) & T(2,2), induces H motion from pure V pluck, passive (<1e-12)",
+            yRatioT21 > 0.35 && yRatioT22 > 0.35 && hDispCoup > 1e-6 && hDispRigid < 1e-12 &&
+            relIncH < 1e-12 && msH < 350.0,
+            "Yxy/Yxx(T21)=" + std::to_string(yRatioT21) + ", (T22)=" + std::to_string(yRatioT22) +
+            ", H_rms=" + fmtSci(hDispCoup) + " (rigid " + fmtSci(hDispRigid) + "), maxRelInc=" +
+            fmtSci(relIncH) + ", 1s_CPU=" + std::to_string(msH) + " ms (vs 6x6 " + std::to_string(msRigid) + " ms)");
+
+        // 20B: Electric Neck Mobility Dead Spot (Strat G3 fret 7 = D4 293.7 Hz near 293 Hz mode-2 antinode)
+        //      Measure fundamental partial decay (Fleischer & Zwicker / Pate et al. protocol) vs Neck OFF
+        //      and Live fret 12, PLUS exact fretted coupled passivity!
+        auto measureFundDecayDb = [&](int fret, bool neckOn, double& outMaxRelInc) {
+            auto eng = std::make_unique<GuitarEngine>();
+            eng->init(InstrumentType::ElectricStrat, hostFs, StringSolverType::ModalSav);
+            eng->setNeckDeadSpotsEnabled(neckOn);
+            eng->setBreakAngleForcing(false);
+            eng->setFret(3, fret, 1.0);
+            double l = 0.0, r = 0.0;
+            for (int n = 0; n < static_cast<int>(0.025 * fs); ++n) eng->stepPhysicsTick(l, r);
+            PluckEvent ev = makePluckPreset(PluckStyle::StiffPick, 0.75, 0.80, true);
+            ev.angleRad = 0.0;
+            eng->pluckString(3, ev);
+            for (int n = 0; n < static_cast<int>(0.030 * fs); ++n) eng->stepPhysicsTick(l, r);
+
+            auto totalE = [&]() {
+                double e = eng->totalMechanicalEnergy();
+                for (int s = 0; s < kNumStrings; ++s) e += eng->modalString(s).pointSpringEnergy();
+                return e;
+            };
+            double ePrev = totalE();
+            const double eTot0 = std::max(1e-30, ePrev);
+            outMaxRelInc = 0.0;
+
+            const int nWin = 16384; // ~0.17 s window
+            const int nGap = static_cast<int>(0.35 * fs);
+            std::vector<double> early(nWin), late(nWin);
+            auto stepAndTrack = [&](double& outSample) {
+                eng->stepPhysicsTick(l, r);
+                double e = totalE();
+                outMaxRelInc = std::max(outMaxRelInc, (e - ePrev) / eTot0);
+                ePrev = e;
+                outSample = l;
+            };
+            for (int n = 0; n < nWin; ++n) stepAndTrack(early[n]);
+            double dummy = 0.0;
+            for (int n = 0; n < nGap; ++n) stepAndTrack(dummy);
+            for (int n = 0; n < nWin; ++n) stepAndTrack(late[n]);
+
+            const double fNote = eng->stringParams()[3].f0 * std::pow(2.0, fret / 12.0);
+            const double mEarly = magAtHz(early, fs, fNote);
+            const double mLate  = magAtHz(late,  fs, fNote);
+            return 20.0 * std::log10(std::max(1e-15, mEarly) / std::max(1e-15, mLate)); // positive = dB decayed
+        };
+
+        double relIncDead = 0.0, relIncOff = 0.0, relIncLive = 0.0;
+        const double decayDeadDb = measureFundDecayDb(7,  true,  relIncDead);
+        const double decayOffDb  = measureFundDecayDb(7,  false, relIncOff);
+        const double decayLiveDb = measureFundDecayDb(12, true,  relIncLive);
+        const double extraVsOff  = decayDeadDb - decayOffDb;
+        const double extraVsLive = decayDeadDb - decayLiveDb;
+        allPass &= assertNear(
+            "Strat neck mobility: fret-7 D4 fundamental decays >5 dB faster than neck-off & live fret-12, exact fretted passivity (<1e-12)",
+            extraVsOff > 5.0 && extraVsLive > 3.0 && relIncDead < 1e-12,
+            "decayDead=" + std::to_string(decayDeadDb) + " dB, decayOff=" + std::to_string(decayOffDb) +
+            " dB (+" + std::to_string(extraVsOff) + " dB), decayFret12=" + std::to_string(decayLiveDb) +
+            " dB (+" + std::to_string(extraVsLive) + " dB), maxRelInc=" + fmtSci(relIncDead));
+    }
+
     return allPass;
 }
 

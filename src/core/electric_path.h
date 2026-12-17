@@ -11,9 +11,9 @@ namespace pg {
 // Path B: Clean Solid-Body Electric Guitar Output
 //
 // Components:
-//  1. Hand-set 10-mode solid-body structural bank coupled at the BRIDGE (not from the papers).
-//     Neck dead spots (Fleischer & Zwicker) need neck mobility at the stopping fret, which is
-//     not modelled (frets are rigid), so this bank does not reproduce them.
+//  1. Solid-body structural bank coupled at the bridge (wood-calibrated damping per Ryniewicz
+//     et al. 2024) + cantilevered neck flexural mobility preset (`makeNeckMobility`) for true
+//     stopping-fret dead spots (Fleischer & Zwicker 1998/1999; Pate et al. 2014).
 //  2. Electromagnetic Magnetic Pickups (Horton & Moore 2009; Paiva, Pakarinen & Valimaki 2012):
 //     - Spatial pole-piece aperture window + dual-coil humbucker comb spacing
 //     - Asymmetric vertical & symmetric horizontal nonlinear distance-dependent flux map
@@ -189,6 +189,29 @@ public:
     }
 
     const CircuitSpec& circuit() const { return ckt_; }
+
+    // Calibrated cantilevered neck flexural modes for electric guitar stopping-fret dead spots
+    // (Fleischer & Zwicker 1998/1999; Pate et al. 2014; Ryniewicz et al. 2024).
+    static NeckMobilitySpec makeNeckMobility(InstrumentType type) {
+        NeckMobilitySpec spec{};
+        if (type == InstrumentType::ElectricLesPaulPAF) {
+            // Set mahogany neck: heavier modal mass & higher wood damping -> gentler, higher-pitched dead spots
+            spec.enabled = true;
+            spec.heelFrac = 0.55; // ~fret 14-15 set-neck heel
+            spec.modes[0] = {198.0, 0.024, 0.65};
+            spec.modes[1] = {348.0, 0.022, 0.45}; // subtle F4 dead spot (G3 fret 10 / B3 fret 6)
+            spec.modes[2] = {535.0, 0.024, 0.55};
+        } else if (type == InstrumentType::ElectricStrat) {
+            // Bolt-on maple neck: lighter modal mass (~1/3 neck mass per Fleischer & Zwicker 1998)
+            // -> classic Strat mid-neck D4 dead spot (Re[Y_neck] ~ 0.06-0.08 s/kg)
+            spec.enabled = true;
+            spec.heelFrac = 0.58; // ~fret 15-16 bolt-on heel
+            spec.modes[0] = {176.0, 0.018, 0.52}; // low-fret neck bend (~F3)
+            spec.modes[1] = {293.0, 0.016, 0.36}; // classic mid-neck dead spot (G3 fret 7 / B3 fret 3 = D4, T60 ~1.3s)
+            spec.modes[2] = {585.0, 0.020, 0.55}; // 3rd neck bending mode (~D5, Euler-Bernoulli ~2x f2)
+        }
+        return spec;
+    }
 
     const PickupSpec& pickup(int idx) const { return pickups_[std::clamp(idx, 0, 2)]; }
     PickupSelector selector() const { return selector_; }

@@ -67,6 +67,13 @@ enum class CmdType : uint8_t {
     SetPluckStyle,
     SetPickPos,
     SetPalmMute,
+    SetMicPreset,  // a = VirtualMicPreset index (0..4)
+    SetHorizontalBridge, // a = 0/1
+    SetTrebleBleed,// x = pF
+    SetAmpInput,   // x = ohms
+    SetCableCap,   // x = pF
+    SetPoleOffset, // x = meters
+    SetNeckDeadSpots, // a = 0/1
     SetPitchBend,
     SetSustain,
     SetPlayMode,
@@ -157,8 +164,15 @@ struct AppState {
     // UI state (main thread only)
     int instrumentIdx = 0; // 0..4
     int pickupIdx = 4;     // 0..4
+    int micPresetIdx = 0;  // 0..4 (VirtualMicPreset)
     int pluckStyleIdx = 1; // 0..5 (Stiff, Medium, Nail, Flesh, Slap, Pop)
     int activeChord = 0;
+    bool hBridgeOn = false;
+    int trebleBleedIdx = 0; // 0=Off, 1=470pF, 2=680pF, 3=1000pF
+    bool ampLoInput = false; // false=1MOhm, true=68kOhm
+    int cableCapIdx = 1;    // 0=250pF, 1=450pF, 2=750pF, 3=1000pF
+    int poleOffsetIdx = 0;  // 0=0.0mm, 1=0.5mm, 2=1.0mm, 3=1.5mm
+    bool neckDeadSpotsOn = true;
     double elecVol = 1.0;
     double elecTone = 0.88;
     double pickPos = 0.82;
@@ -306,6 +320,13 @@ void audioThreadMain() {
     double curElecVol = 1.0;
     double curElecTone = 0.88;
     int curPickup = 4;
+    int curMicPreset = 0;
+    bool curHBridge = false;
+    double curTrebleBleedPf = 0.0;
+    double curAmpOhms = 1.0e6;
+    double curCableCapPf = 450.0;
+    double curPoleOffsetM = 0.0;
+    bool curNeckDeadSpots = true;
     int curInstrument = 0;
     std::array<int, pg::kNumStrings> tuning{40, 45, 50, 55, 59, 64};
     const pg::tab::CompiledTab* curTab = nullptr;
@@ -315,8 +336,15 @@ void audioThreadMain() {
     auto reinitEngine = [&](double sr) {
         engineSampleRate = sr;
         engine.init(static_cast<pg::InstrumentType>(curInstrument), sr, pg::StringSolverType::ModalSav, &tuning);
+        engine.setHorizontalBridgeCoupling(curHBridge);
+        engine.setVirtualMicPreset(static_cast<pg::VirtualMicPreset>(curMicPreset));
         engine.setPickupSelector(static_cast<pg::ElectricPath::PickupSelector>(curPickup));
         engine.setElectricKnobs(curElecVol, curElecTone);
+        engine.setElectricTrebleBleedPf(curTrebleBleedPf);
+        engine.setElectricAmpInputOhms(curAmpOhms);
+        engine.setElectricCableCapPf(curCableCapPf);
+        engine.setElectricPoleOffsetY(curPoleOffsetM);
+        engine.setNeckDeadSpotsEnabled(curNeckDeadSpots);
         const pg::PlayMode keepMode = perf.playMode();
         perf.init(sr);
         perf.setPlayMode(keepMode);
@@ -390,6 +418,34 @@ void audioThreadMain() {
                 curPalmMute = std::clamp(cmd.x, 0.0, 1.0);
                 perf.setPalmMute(engine, curPalmMute);
                 tabPlayer.setUserPalm(curPalmMute);
+                break;
+            case CmdType::SetMicPreset:
+                curMicPreset = std::clamp(cmd.a, 0, pg::kNumVirtualMicPresets - 1);
+                engine.setVirtualMicPreset(static_cast<pg::VirtualMicPreset>(curMicPreset));
+                break;
+            case CmdType::SetHorizontalBridge:
+                curHBridge = (cmd.a != 0);
+                engine.setHorizontalBridgeCoupling(curHBridge);
+                break;
+            case CmdType::SetTrebleBleed:
+                curTrebleBleedPf = cmd.x;
+                engine.setElectricTrebleBleedPf(curTrebleBleedPf);
+                break;
+            case CmdType::SetAmpInput:
+                curAmpOhms = cmd.x;
+                engine.setElectricAmpInputOhms(curAmpOhms);
+                break;
+            case CmdType::SetCableCap:
+                curCableCapPf = cmd.x;
+                engine.setElectricCableCapPf(curCableCapPf);
+                break;
+            case CmdType::SetPoleOffset:
+                curPoleOffsetM = cmd.x;
+                engine.setElectricPoleOffsetY(curPoleOffsetM);
+                break;
+            case CmdType::SetNeckDeadSpots:
+                curNeckDeadSpots = (cmd.a != 0);
+                engine.setNeckDeadSpotsEnabled(curNeckDeadSpots);
                 break;
             case CmdType::SetPitchBend:
                 perf.setPitchWheel(engine, std::clamp(cmd.x, -2.0, 4.0));
@@ -613,9 +669,10 @@ inline RECT getFretRect() { return {gApp.simOffsetX + 40, kTopBarH + 158, gApp.s
 inline RECT getInstBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 198, kTopBarH + 20, gApp.simOffsetX + 40 + i * 198 + 188, kTopBarH + 54}; }
 inline RECT getPickupBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 102, kTopBarH + 68, gApp.simOffsetX + 40 + i * 102 + 94, kTopBarH + 98}; }
 inline RECT getPluckBtnRect(int i) { return {gApp.simOffsetX + 580 + i * 74, kTopBarH + 68, gApp.simOffsetX + 580 + i * 74 + 68, kTopBarH + 98}; }
-inline RECT getSliderRect(int i) { return {gApp.simOffsetX + 40 + i * 248, kTopBarH + 114, gApp.simOffsetX + 40 + i * 248 + 230, kTopBarH + 142}; }
-inline RECT getChordBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 124, kTopBarH + 402, gApp.simOffsetX + 40 + i * 124 + 114, kTopBarH + 446}; }
-inline RECT getScopeRect() { return {gApp.simOffsetX + 40, kTopBarH + 464, gApp.simOffsetX + 1020, kTopBarH + 584}; }
+inline RECT getSliderRect(int i) { return {gApp.simOffsetX + 40 + i * 248, kTopBarH + 114, gApp.simOffsetX + 40 + i * 248 + 232, kTopBarH + 142}; }
+inline RECT getChordBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 124, kTopBarH + 392, gApp.simOffsetX + 40 + i * 124 + 114, kTopBarH + 432}; }
+inline RECT getPhysBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 198, kTopBarH + 442, gApp.simOffsetX + 40 + i * 198 + 188, kTopBarH + 470}; }
+inline RECT getScopeRect() { return {gApp.simOffsetX + 40, kTopBarH + 480, gApp.simOffsetX + 1020, kTopBarH + 584}; }
 inline RECT getSimTabBannerRect() { return {gApp.simOffsetX + 40, kTopBarH + 616, gApp.simOffsetX + 1020, kTopBarH + 648}; }
 
 double getSmoothTabTime() {
@@ -1159,17 +1216,27 @@ void paintUI(HWND hwnd) {
         drawTextCentered(hdc, getInstBtnRect(i), kInstNames[i], sel ? RGB(255, 255, 255) : RGB(195, 202, 214));
     }
 
-    // 2. Pickup Selector (Electric) & Pluck Style
+    // 2. Context-aware Left Selector: Pickup Selector (Electric) or 3D Virtual Mic Presets (Acoustic)
     static const char* kPuNames[5] = {"Bridge", "Br+Mid", "Middle", "Mid+Nk", "Neck"};
     SelectObject(hdc, fontSmall);
+    const bool isElec = (gApp.instrumentIdx >= 3);
     for (int i = 0; i < 5; ++i) {
-        bool sel = (gApp.pickupIdx == i);
-        bool elec = (gApp.instrumentIdx >= 3);
-        drawRoundedRect(hdc, getPickupBtnRect(i),
-                        (sel && elec) ? RGB(200, 120, 35) : RGB(30, 33, 40),
-                        (sel && elec) ? RGB(250, 180, 90) : RGB(52, 56, 66));
-        drawTextCentered(hdc, getPickupBtnRect(i), kPuNames[i],
-                         elec ? (sel ? RGB(255, 255, 255) : RGB(190, 195, 205)) : RGB(95, 100, 110));
+        if (isElec) {
+            bool sel = (gApp.pickupIdx == i);
+            drawRoundedRect(hdc, getPickupBtnRect(i),
+                            sel ? RGB(200, 120, 35) : RGB(30, 33, 40),
+                            sel ? RGB(250, 180, 90) : RGB(52, 56, 66));
+            drawTextCentered(hdc, getPickupBtnRect(i), kPuNames[i],
+                             sel ? RGB(255, 255, 255) : RGB(190, 195, 205));
+        } else {
+            bool sel = (gApp.micPresetIdx == i);
+            drawRoundedRect(hdc, getPickupBtnRect(i),
+                            sel ? RGB(36, 130, 165) : RGB(30, 33, 40),
+                            sel ? RGB(105, 205, 240) : RGB(52, 56, 66));
+            drawTextCentered(hdc, getPickupBtnRect(i),
+                             pg::virtualMicPresetName(static_cast<pg::VirtualMicPreset>(i)),
+                             sel ? RGB(255, 255, 255) : RGB(185, 198, 210));
+        }
     }
 
     static const char* kPluckNames[6] = {"Stiff", "Medium", "Nail", "Flesh", "Slap", "Pop"};
@@ -1280,6 +1347,51 @@ void paintUI(HWND hwnd) {
                         sel ? RGB(65, 95, 155) : RGB(34, 38, 46),
                         sel ? RGB(130, 180, 255) : RGB(62, 68, 80));
         drawTextCentered(hdc, getChordBtnRect(i), kChords[i].name, RGB(240, 242, 248));
+    }
+
+    // 5b. Context-Aware Physics & Electronics Strip (3D Mics + H-Bridge for Acoustic; Circuit + Neck Dead Spots for Electric)
+    SelectObject(hdc, fontSmall);
+    if (isElec) {
+        static const char* kBleedLbl[4] = {"Treble Bleed: Off", "Treble Bleed: 470pF", "Treble Bleed: 680pF", "Treble Bleed: 1000pF"};
+        static const char* kCabLbl[4]   = {"Cable: 250 pF", "Cable: 450 pF", "Cable: 750 pF", "Cable: 1000 pF"};
+        static const char* kOffLbl[4]   = {"Pole Offset: 0.0mm", "Pole Offset: 0.5mm", "Pole Offset: 1.0mm", "Pole Offset: 1.5mm"};
+        const char* eLbls[5] = {
+            kBleedLbl[gApp.trebleBleedIdx],
+            gApp.ampLoInput ? "Amp Input: Lo 68k" : "Amp Input: Hi 1M",
+            kCabLbl[gApp.cableCapIdx],
+            kOffLbl[gApp.poleOffsetIdx],
+            gApp.neckDeadSpotsOn ? "Neck Dead Spots: On" : "Neck Dead Spots: Off"
+        };
+        const bool eLit[5] = {
+            gApp.trebleBleedIdx > 0,
+            gApp.ampLoInput,
+            gApp.cableCapIdx != 1,
+            gApp.poleOffsetIdx > 0,
+            gApp.neckDeadSpotsOn
+        };
+        for (int i = 0; i < 5; ++i) {
+            drawRoundedRect(hdc, getPhysBtnRect(i),
+                            eLit[i] ? RGB(62, 48, 28) : RGB(28, 31, 38),
+                            eLit[i] ? RGB(220, 150, 65) : RGB(56, 62, 74), 5);
+            drawTextCentered(hdc, getPhysBtnRect(i), eLbls[i], eLit[i] ? RGB(255, 224, 175) : RGB(180, 186, 198));
+        }
+    } else {
+        drawRoundedRect(hdc, getPhysBtnRect(0),
+                        gApp.hBridgeOn ? RGB(32, 82, 108) : RGB(28, 31, 38),
+                        gApp.hBridgeOn ? RGB(95, 195, 235) : RGB(56, 62, 74), 5);
+        drawTextCentered(hdc, getPhysBtnRect(0),
+                         gApp.hBridgeOn ? "H-Bridge: On (12x12)" : "H-Bridge: Off (6x6)",
+                         gApp.hBridgeOn ? RGB(230, 248, 255) : RGB(180, 186, 198));
+        RECT infoR = {getPhysBtnRect(1).left, getPhysBtnRect(1).top, getPhysBtnRect(4).right, getPhysBtnRect(4).bottom};
+        drawRoundedRect(hdc, infoR, RGB(24, 28, 35), RGB(48, 56, 70), 5);
+        pg::Vec3 mL{}, mR{};
+        pg::virtualMicPresetPositions(static_cast<pg::VirtualMicPreset>(gApp.micPresetIdx), mL, mR);
+        char micInfo[160];
+        std::snprintf(micInfo, sizeof(micInfo),
+                      "3D Multipole Mics [%s]  |  L (%.2f, %.2f, %.2f) m   R (%.2f, %.2f, %.2f) m   |   Saddle-Rocking Active",
+                      pg::virtualMicPresetName(static_cast<pg::VirtualMicPreset>(gApp.micPresetIdx)),
+                      mL.x, mL.y, mL.z, mR.x, mR.y, mR.z);
+        drawTextCentered(hdc, infoR, micInfo, RGB(150, 195, 215));
     }
 
     // 6. Real-Time Stereo Oscilloscope & Keybinding Legend
@@ -1463,11 +1575,50 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (inRect(getPickupBtnRect(i))) {
-                gApp.pickupIdx = i;
-                AudioCmd c{CmdType::SetPickup, i, 0, 0, 0, {}};
+                if (gApp.instrumentIdx >= 3) {
+                    gApp.pickupIdx = i;
+                    AudioCmd c{CmdType::SetPickup, i, 0, 0, 0, {}};
+                    gApp.queue.push(c);
+                } else {
+                    gApp.micPresetIdx = i;
+                    AudioCmd c{CmdType::SetMicPreset, i, 0, 0, 0, {}};
+                    gApp.queue.push(c);
+                }
+                return 0;
+            }
+        }
+        // Context-aware Physics & Electronics Strip hits
+        if (gApp.instrumentIdx >= 3) {
+            static constexpr double kBleedVals[4] = {0.0, 470.0, 680.0, 1000.0};
+            static constexpr double kCabVals[4]   = {250.0, 450.0, 750.0, 1000.0};
+            static constexpr double kOffVals[4]   = {0.0, 0.5e-3, 1.0e-3, 1.5e-3};
+            for (int i = 0; i < 5; ++i) {
+                if (!inRect(getPhysBtnRect(i))) continue;
+                AudioCmd c{};
+                if (i == 0) {
+                    gApp.trebleBleedIdx = (gApp.trebleBleedIdx + 1) % 4;
+                    c.type = CmdType::SetTrebleBleed; c.x = kBleedVals[gApp.trebleBleedIdx];
+                } else if (i == 1) {
+                    gApp.ampLoInput = !gApp.ampLoInput;
+                    c.type = CmdType::SetAmpInput; c.x = gApp.ampLoInput ? 68.0e3 : 1.0e6;
+                } else if (i == 2) {
+                    gApp.cableCapIdx = (gApp.cableCapIdx + 1) % 4;
+                    c.type = CmdType::SetCableCap; c.x = kCabVals[gApp.cableCapIdx];
+                } else if (i == 3) {
+                    gApp.poleOffsetIdx = (gApp.poleOffsetIdx + 1) % 4;
+                    c.type = CmdType::SetPoleOffset; c.x = kOffVals[gApp.poleOffsetIdx];
+                } else if (i == 4) {
+                    gApp.neckDeadSpotsOn = !gApp.neckDeadSpotsOn;
+                    c.type = CmdType::SetNeckDeadSpots; c.a = gApp.neckDeadSpotsOn ? 1 : 0;
+                }
                 gApp.queue.push(c);
                 return 0;
             }
+        } else if (inRect(getPhysBtnRect(0))) {
+            gApp.hBridgeOn = !gApp.hBridgeOn;
+            AudioCmd c{CmdType::SetHorizontalBridge, gApp.hBridgeOn ? 1 : 0, 0, 0, 0, {}};
+            gApp.queue.push(c);
+            return 0;
         }
         for (int i = 0; i < 6; ++i) {
             if (inRect(getPluckBtnRect(i))) {

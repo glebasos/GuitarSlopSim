@@ -156,22 +156,21 @@ public:
         }
 
         // 3. Initialize active output path (Path A Acoustic or Path B Electric)
+        horizontalBridgeCoupling_ = false;
         if (!isElectric_) {
-            acousticBody_.init(instrument, physFs_);
+            acousticBody_.init(instrument, physFs_, horizontalBridgeCoupling_);
+            neckDeadSpotsEnabled_ = false;
         } else {
             electricPath_.init(instrument, physFs_);
             rebuildPickupWeights();
+            neckDeadSpotsEnabled_ = true;
+            const auto neckSpec = ElectricPath::makeNeckMobility(instrument);
+            for (int s = 0; s < kNumStrings; ++s) modalStrings_[s].setNeckMobility(neckSpec);
         }
 
         // 4. Rigid in-plane saddle (D&A Eq. 21b) <=> the body mobility has no H rows/columns.
         //    Then the H constraint forces decouple per string and the joint solve reduces to 6x6.
-        {
-            const auto& G = isElectric_ ? electricPath_.bridgeMobility() : acousticBody_.bridgeMobility();
-            hRigid_ = true;
-            for (int i = kNumStrings; i < kNumBridgeCh; ++i)
-                for (int j = 0; j < kNumBridgeCh; ++j)
-                    if (G[i][j] != 0.0 || G[j][i] != 0.0) hRigid_ = false;
-        }
+        updateHRigidFlag();
 
         // 5. Initialize anti-aliasing 2x decimators
         decimL_.init(physFs_);
@@ -327,6 +326,26 @@ public:
     void setVirtualMics(Vec3 leftPos, Vec3 rightPos) {
         acousticBody_.setVirtualMics(leftPos, rightPos);
     }
+    void setVirtualMicPreset(VirtualMicPreset preset) {
+        acousticBody_.setVirtualMicPreset(preset);
+    }
+    VirtualMicPreset virtualMicPreset() const { return acousticBody_.micPreset(); }
+
+    // Toggle acoustic in-plane horizontal dipole bridge coupling (Perry 2015; Wright Ch. 6.3.3).
+    // Off by default (D&A Eq. 21b rigid-H 6x6 fast path); on enables 12x12 joint solve with
+    // symmetric dipole energy sinks on T(2,1), T(1,2)_1, T(2,2), T(4,1), T(3,2).
+    void setHorizontalBridgeCoupling(bool on) {
+        if (isElectric_ || horizontalBridgeCoupling_ == on) return;
+        horizontalBridgeCoupling_ = on;
+        const Vec3 keepL = acousticBody_.micLeft();
+        const Vec3 keepR = acousticBody_.micRight();
+        const auto keepPreset = acousticBody_.micPreset();
+        acousticBody_.init(instrument_, physFs_, on);
+        acousticBody_.setVirtualMicPreset(keepPreset);
+        acousticBody_.setVirtualMics(keepL, keepR);
+        updateHRigidFlag();
+    }
+    bool horizontalBridgeCoupling() const { return horizontalBridgeCoupling_; }
 
     // Electric-specific controls
     void setPickupSelector(ElectricPath::PickupSelector sel) {
@@ -335,15 +354,27 @@ public:
     void setElectricKnobs(double volume01, double tone01) {
         electricPath_.setKnobs(volume01, tone01);
     }
+    void setElectricCableCapPf(double pf) {
+        electricPath_.setCableCapPf(pf);
+    }
     void setElectricTrebleBleedPf(double pf) {
         electricPath_.setTrebleBleedPf(pf);
     }
     void setElectricAmpInputOhms(double ohms) {
         electricPath_.setAmpInputOhms(ohms);
     }
+    void setElectricEddyLossOhms(double ohms) {
+        electricPath_.setEddyLossOhms(ohms);
+    }
     void setElectricPoleOffsetY(double meters) {
         electricPath_.setPoleOffsetY(meters);
     }
+    void setNeckDeadSpotsEnabled(bool on) {
+        neckDeadSpotsEnabled_ = isElectric_ && on;
+        NeckMobilitySpec spec = neckDeadSpotsEnabled_ ? ElectricPath::makeNeckMobility(instrument_) : NeckMobilitySpec{};
+        for (int s = 0; s < kNumStrings; ++s) modalStrings_[s].setNeckMobility(spec);
+    }
+    bool neckDeadSpotsEnabled() const { return neckDeadSpotsEnabled_; }
 
     // Advance one HOST sample (runs 2 internal 96 kHz physics steps + anti-aliased decimation)
     void stepHostSample(double& outL, double& outR) {
@@ -621,6 +652,14 @@ private:
         }
     }
 
+    void updateHRigidFlag() {
+        const auto& G = isElectric_ ? electricPath_.bridgeMobility() : acousticBody_.bridgeMobility();
+        hRigid_ = true;
+        for (int i = kNumStrings; i < kNumBridgeCh; ++i)
+            for (int j = 0; j < kNumBridgeCh; ++j)
+                if (G[i][j] != 0.0 || G[j][i] != 0.0) hRigid_ = false;
+    }
+
     void rebuildPickupWeights() {
         for (int puIdx = 0; puIdx < 3; ++puIdx) {
             const auto& pu = electricPath_.pickup(puIdx);
@@ -668,6 +707,8 @@ private:
     double choleskyL_[kNumBridgeCh][kNumBridgeCh]{};
     double invDiag12_[kNumBridgeCh]{};
     bool hRigid_ = true;
+    bool horizontalBridgeCoupling_ = false;
+    bool neckDeadSpotsEnabled_ = false;
     std::array<double, kNumBridgeCh> lastBridgeForce_{};
     bool enableBreakAngle_ = true;
     struct LatCache { double y = 0.0, w = 1.0, dw = 0.0; };

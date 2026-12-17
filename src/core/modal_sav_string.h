@@ -142,6 +142,7 @@ public:
         ctrlCount_ = 0;
         droppedOps_ = 0;
         frame_ = ArticulationFrame{};
+        neck_ = NeckState{};
     }
 
     void resetState() {
@@ -155,7 +156,36 @@ public:
         psi_ = std::sqrt(2.0 * cfg_.savGaugeEps);
         deltaTension_ = 0.0;
         art_.resetTransients();
+        resetNeckState();
     }
+
+    // Configure optional 3-mode cantilevered neck flexural mobility at the stopping fret
+    // (Fleischer & Zwicker 1998/1999; Pate et al. 2014). Allocation-free.
+    void setNeckMobility(const NeckMobilitySpec& spec) {
+        neck_.enabled = spec.enabled;
+        neck_.active = false;
+        neck_.fret = 0;
+        neck_.opIdx = -1;
+        resetNeckState();
+        if (!spec.enabled) return;
+        for (int r = 0; r < kNeckModes; ++r) {
+            const double mr = std::max(0.05, spec.modes[r].mass);
+            const double wr = kTwoPi * std::clamp(spec.modes[r].freqHz, 30.0, 0.35 * fs_);
+            const double kr = mr * wr * wr;
+            const double cr = cfg_.enableDamping ? (2.0 * mr * std::clamp(spec.modes[r].zeta, 0.001, 0.25) * wr) : 0.0;
+            const double Ar = mr / k_ + 0.5 * cr + 0.5 * k_ * kr;
+            const double Br = mr / k_ - 0.5 * cr + 0.5 * k_ * kr;
+            neck_.m[r] = mr;
+            neck_.c[r] = cr;
+            neck_.k[r] = kr;
+            neck_.alpha[r] = 1.0 / Ar;
+            neck_.B[r] = Br;
+            for (int f = 1; f <= kNumFrets; ++f) {
+                neck_.psi[r][f - 1] = spec.modeShape(r, fretX_[f] / L_);
+            }
+        }
+    }
+    bool neckMobilityEnabled() const { return neck_.enabled; }
 
     // Initial displacement of one mode at rest; psi^{1/2} set from Bilbao Eq. 28 (zero velocity).
     void setInitialModeDisplacement(int pol, int modeIdx0, double amp) {
@@ -243,6 +273,17 @@ public:
 
         // 3. Point operators (centered springs / dampers): stiff clamps, then the fret contacts,
         //    then the soft dampers, so the contacts are never the ones dropped at capacity.
+        neck_.active = false;
+        neck_.fret = 0;
+        neck_.opIdx = -1;
+        if (neck_.enabled && (frame_.barrierBaseFret > 0 || neck_.ringing)) {
+            for (int r = 0; r < kNeckModes; ++r) {
+                const double vf = neck_.alpha[r] * (neck_.B[r] * neck_.v[r] - neck_.k[r] * neck_.q[r]);
+                neck_.vFree[r] = vf;
+                neck_.qFree[r] = neck_.q[r] + halfK * (vf - neck_.v[r]);
+                neck_.vBarFree[r] = 0.5 * (vf + neck_.v[r]);
+            }
+        }
         nOps_[0] = nOps_[1] = 0;
         for (int i = 0; i < frame_.nOps; ++i)
             if (frame_.ops[i].beforeContacts) realizeOp(frame_.ops[i]);
@@ -357,6 +398,7 @@ public:
         const int N = Np_;
         const double k = k_;
         const double mix = k * (F[0] * cTe_[0] + F[1] * cTe_[1]);
+        const double vuPrev0 = vu_[0];
         double gDotSum = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
             const PolSolve& s = sol_[pol];
@@ -410,6 +452,31 @@ public:
             lastBridgeForce_[pol] = F[pol];
         }
         psi_ += bScale_ * gDotSum; // Bilbao Eq. 23c / 34c: psi+ = psi- + beta^T (v+ + v-)
+
+        // Exact passive update of stopping-fret neck flexural modes via solved fret force F_f
+        if (neck_.enabled && (neck_.active || neck_.ringing)) {
+            double fFret = 0.0;
+            if (neck_.active && neck_.opIdx >= 0 && neck_.opIdx < nOps_[0]) {
+                const Op& op = ops_[0][neck_.opIdx];
+                const PolSolve& s0 = sol_[0];
+                const double yN = s0.pq[neck_.opIdx] + op.au * uPrev_[0];
+                const double vPrevS = s0.pv[neck_.opIdx] + op.au * vuPrev0;
+                const double vNewS = op.au * vu_[0] + msimd::dot(op.phi, v_[0].data(), Np_);
+                const double yMid = yN + 0.5 * k * (vNewS - vPrevS);
+                const double vMid = 0.5 * (vNewS + vPrevS);
+                fFret = op.kS * (yMid - op.yT) + op.c * (vMid - op.vT);
+            }
+            double magSum = 0.0;
+            for (int r = 0; r < kNeckModes; ++r) {
+                const double psi = (neck_.active && neck_.fret > 0) ? neck_.psi[r][neck_.fret - 1] : 0.0;
+                const double vNew = neck_.vFree[r] + neck_.alpha[r] * psi * fFret;
+                neck_.v[r] = vNew;
+                neck_.qPrev[r] = neck_.q[r];
+                neck_.q[r] += k * vNew;
+                magSum += std::abs(neck_.q[r]) + std::abs(vNew);
+            }
+            neck_.ringing = neck_.active || (magSum > 1e-18);
+        }
     }
 
 #if defined(__AVX2__)
@@ -528,7 +595,40 @@ public:
             e += 0.5 * (a * vu * vu + 2.0 * mu_ * vu * bDotV + mu_ * vv);
             e += 0.5 * (pot + kuu_ * u_[pol] * uPrev_[pol]);
         }
-        return e + 0.5 * psi_ * psi_;
+        return e + 0.5 * psi_ * psi_ + neckMechanicalEnergy();
+    }
+
+    double neckMechanicalEnergy() const {
+        if (!neck_.enabled) return 0.0;
+        double e = 0.0;
+        for (int r = 0; r < kNeckModes; ++r)
+            e += 0.5 * neck_.m[r] * neck_.v[r] * neck_.v[r] + 0.5 * neck_.k[r] * neck_.q[r] * neck_.qPrev[r];
+        return e;
+    }
+
+    // Centered discrete potential energy of all active point springs (incl. fret-to-neck coupling)
+    double pointSpringEnergy() const {
+        double e = 0.0;
+        for (int pol = 0; pol < 2; ++pol) {
+            for (int i = 0; i < nOps_[pol]; ++i) {
+                const Op& op = ops_[pol][i];
+                if (op.kS <= 0.0) continue;
+                const double yCur = op.au * u_[pol] + msimd::dot(op.phi, q_[pol].data(), Np_);
+                const double yPrev = op.au * uPrev_[pol] + msimd::dot(op.phi, qPrev_[pol].data(), Np_);
+                if (pol == 0 && neck_.enabled && neck_.active && i == neck_.opIdx) {
+                    double yNCur = 0.0, yNPrev = 0.0;
+                    for (int r = 0; r < kNeckModes; ++r) {
+                        const double psi = neck_.psi[r][neck_.fret - 1];
+                        yNCur += psi * neck_.q[r];
+                        yNPrev += psi * neck_.qPrev[r];
+                    }
+                    e += 0.5 * neck_.kEff0 * (yCur - neck_.bf0 - yNCur) * (yPrev - neck_.bf0 - yNPrev);
+                } else {
+                    e += 0.5 * op.kS * (yCur - op.yT) * (yPrev - op.yT);
+                }
+            }
+        }
+        return e;
     }
 
     int numModes() const { return Nm_; }
@@ -671,6 +771,28 @@ private:
         double kS = op.kS;
         if (kS > 0.0 && resid >= 0.0) kS = springWithStaticCorrection(kS, resid);
         const double c = cfg_.enableDamping ? op.c : 0.0;
+        if (neck_.enabled && !neck_.active && op.pt.kind == PointKind::Fret && (op.polMask & 1u) &&
+            op.pt.idx == frame_.barrierBaseFret && op.pt.idx >= 1 && op.pt.idx <= kNumFrets && kS > 0.0) {
+            double alphaEff = 0.0, yNFree = 0.0, vNBarFree = 0.0;
+            for (int r = 0; r < kNeckModes; ++r) {
+                const double psi = neck_.psi[r][op.pt.idx - 1];
+                alphaEff += neck_.alpha[r] * psi * psi;
+                yNFree += psi * neck_.qFree[r];
+                vNBarFree += psi * neck_.vBarFree[r];
+            }
+            if (alphaEff > 0.0) {
+                // Exact Schur complement of the centered 3-mode neck oscillator at the speaking fret
+                const double DN = 1.0 + 0.5 * alphaEff * (k_ * kS + c);
+                addOp(0, au, phi, kS / DN, c / DN, op.yT[0] + yNFree, op.vT[0] + vNBarFree);
+                neck_.active = true;
+                neck_.fret = op.pt.idx;
+                neck_.opIdx = nOps_[0] - 1;
+                neck_.kEff0 = kS;
+                neck_.bf0 = op.yT[0];
+                if (op.polMask & 2u) addOp(1, au, phi, kS, c, op.yT[1], op.vT[1]);
+                return;
+            }
+        }
         for (int pol = 0; pol < 2; ++pol)
             if (op.polMask & (1u << pol)) addOp(pol, au, phi, kS, c, op.yT[pol], op.vT[pol]);
     }
@@ -1148,6 +1270,33 @@ private:
     double effectiveTension_ = 75.0;
     double dampTension_ = 75.0;
     double deltaTension_ = 0.0;
+
+    static constexpr int kNeckModes = NeckMobilitySpec::kNumModes;
+    struct NeckState {
+        bool enabled = false;
+        bool ringing = false;
+        double m[kNeckModes]{}, c[kNeckModes]{}, k[kNeckModes]{};
+        double alpha[kNeckModes]{}, B[kNeckModes]{};
+        double psi[kNeckModes][kNumFrets]{};
+        double q[kNeckModes]{}, qPrev[kNeckModes]{}, v[kNeckModes]{};
+        double vFree[kNeckModes]{}, qFree[kNeckModes]{}, vBarFree[kNeckModes]{};
+        bool active = false;
+        int fret = 0;
+        int opIdx = -1;
+        double kEff0 = 0.0;
+        double bf0 = 0.0;
+    };
+    void resetNeckState() {
+        for (int r = 0; r < kNeckModes; ++r) {
+            neck_.q[r] = neck_.qPrev[r] = neck_.v[r] = 0.0;
+            neck_.vFree[r] = neck_.qFree[r] = neck_.vBarFree[r] = 0.0;
+        }
+        neck_.active = false;
+        neck_.ringing = false;
+        neck_.fret = 0;
+        neck_.opIdx = -1;
+    }
+    NeckState neck_{};
 
     StringArticulation art_{};
     ArticulationFrame frame_{};

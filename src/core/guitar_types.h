@@ -27,6 +27,33 @@ enum class StringSolverType {
     ModalSav
 };
 
+// Lightweight 3-mode flexural neck admittance for electric guitar fret dead spots
+// (Fleischer & Zwicker 1998/1999; Pate et al. 2014; Ryniewicz et al. 2024).
+// Mode shapes psi_r(x_f) along the cantilevered neck [0, heelFrac * L]:
+//   r = 0: 1st cantilever bend  cos((pi/2) * u)        (antinode near low frets)
+//   r = 1: 2nd neck bend        sin(pi * u)            (classic mid-neck dead spot, frets 5-10)
+//   r = 2: 3rd neck bend        sin(2*pi * u)          (upper-neck dead spot, frets 10-12)
+struct NeckMobilitySpec {
+    static constexpr int kNumModes = 3;
+    bool enabled = false;
+    double heelFrac = 0.58; // Neck-body heel joint position x_heel / L (~fret 15)
+    struct Mode {
+        double freqHz = 290.0;
+        double zeta = 0.016;
+        double mass = 0.65; // Effective modal mass at antinode (kg)
+    };
+    std::array<Mode, kNumModes> modes{};
+
+    double modeShape(int r, double xNorm) const {
+        if (!enabled || r < 0 || r >= kNumModes || heelFrac <= 1e-4) return 0.0;
+        if (xNorm <= 0.0 || xNorm >= heelFrac) return 0.0;
+        const double u = xNorm / heelFrac;
+        if (r == 0) return std::cos(0.5 * kPi * u);
+        if (r == 1) return std::sin(kPi * u);
+        return std::sin(2.0 * kPi * u);
+    }
+};
+
 struct StringParams {
     std::string name;
     int midiNoteOpen = 40;       // E2=40, A2=45, D3=50, G3=55, B3=59, E4=64

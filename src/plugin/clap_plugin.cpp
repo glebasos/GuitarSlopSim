@@ -33,7 +33,15 @@ enum ParamId : clap_id {
     kParamFbRadius   = 15,
     kParamWheelMode  = 16,
     kParamVibRateHz  = 17,
-    kNumParams       = 18
+    // --- 3D mics, electronics & structural physics (v0.3) ---
+    kParamMicPreset     = 18,
+    kParamHBridge       = 19,
+    kParamTrebleBleed   = 20,
+    kParamAmpLoad       = 21,
+    kParamCableCapPf    = 22,
+    kParamPoleOffsetMm  = 23,
+    kParamNeckDeadSpots = 24,
+    kNumParams          = 25
 };
 constexpr int kNumLegacyParams = 8; // v0.1 state blob: 8 raw doubles, no header
 
@@ -61,6 +69,13 @@ constexpr ParamDef kParamDefs[kNumParams] = {
     {"Fretboard Radius",      0.0,   4.0,  0.0,  true},
     {"Pitch Wheel",           0.0,   2.0,  0.0,  true},
     {"Vibrato Rate (Hz)",     3.0,   9.0,  5.5,  false},
+    {"3D Mic Preset",         0.0,   static_cast<double>(pg::kNumVirtualMicPresets - 1), 0.0, true},
+    {"H-Bridge Coupling",     0.0,   1.0,  0.0,  true},
+    {"Treble Bleed (pF)",     0.0, 1500.0, 0.0,  false},
+    {"Amp Input Load",        0.0,   1.0,  0.0,  true},
+    {"Cable Cap (pF)",       50.0, 1500.0, 450.0, false},
+    {"Pole Offset (mm)",     -2.0,   2.0,  0.0,  false},
+    {"Neck Dead Spots",       0.0,   1.0,  1.0,  true},
 };
 constexpr double kRadiusM[5] = {0.0 /* instrument */, 0.1842, 0.2413, 0.3048, 0.4064};
 
@@ -140,6 +155,20 @@ struct PluginInstance {
         if (changed(kParamWheelMode, p(kParamWheelMode)))
             perf.setPitchWheelMode(static_cast<pg::PitchWheelMode>(roundIdx(p(kParamWheelMode), 0, 2)));
         if (changed(kParamVibRateHz, p(kParamVibRateHz), 1e-4)) perf.setVibratoRate(p(kParamVibRateHz));
+        if (changed(kParamHBridge, p(kParamHBridge)))
+            engine.setHorizontalBridgeCoupling(roundIdx(p(kParamHBridge), 0, 1) != 0);
+        if (changed(kParamMicPreset, p(kParamMicPreset)))
+            engine.setVirtualMicPreset(static_cast<pg::VirtualMicPreset>(roundIdx(p(kParamMicPreset), 0, pg::kNumVirtualMicPresets - 1)));
+        if (changed(kParamTrebleBleed, p(kParamTrebleBleed), 1e-2))
+            engine.setElectricTrebleBleedPf(p(kParamTrebleBleed));
+        if (changed(kParamAmpLoad, p(kParamAmpLoad)))
+            engine.setElectricAmpInputOhms(roundIdx(p(kParamAmpLoad), 0, 1) != 0 ? 68.0e3 : 1.0e6);
+        if (changed(kParamCableCapPf, p(kParamCableCapPf), 1e-2))
+            engine.setElectricCableCapPf(p(kParamCableCapPf));
+        if (changed(kParamPoleOffsetMm, p(kParamPoleOffsetMm), 1e-4))
+            engine.setElectricPoleOffsetY(1.0e-3 * p(kParamPoleOffsetMm));
+        if (changed(kParamNeckDeadSpots, p(kParamNeckDeadSpots)))
+            engine.setNeckDeadSpotsEnabled(roundIdx(p(kParamNeckDeadSpots), 0, 1) != 0);
     }
 
     bool mpe() const { return perf.pitchWheelMode() == pg::PitchWheelMode::Mpe; }
@@ -309,7 +338,8 @@ static bool CLAP_ABI paramsGetInfo(const clap_plugin_t*, uint32_t idx, clap_para
     info->id = idx;
     info->flags = CLAP_PARAM_IS_AUTOMATABLE | (d.stepped ? CLAP_PARAM_IS_STEPPED : 0u);
     std::snprintf(info->name, sizeof(info->name), "%s", d.name);
-    std::snprintf(info->module, sizeof(info->module), "%s", idx >= kParamPlayMode ? "Techniques" : "Instrument");
+    std::snprintf(info->module, sizeof(info->module), "%s",
+                  idx >= kParamMicPreset ? "Physics" : (idx >= kParamPlayMode ? "Techniques" : "Instrument"));
     info->min_value = d.minV;
     info->max_value = d.maxV;
     info->default_value = d.defV;
@@ -365,6 +395,15 @@ static bool CLAP_ABI paramsValueToText(const clap_plugin_t*, clap_id id, double 
     case kParamHarmOffMm: std::snprintf(buf, cap, "%+.2f mm", val); return true;
     case kParamSlideMs: std::snprintf(buf, cap, "%.0f ms", val); return true;
     case kParamVibRateHz: std::snprintf(buf, cap, "%.2f Hz", val); return true;
+    case kParamMicPreset:
+        std::snprintf(buf, cap, "%s", pg::virtualMicPresetName(static_cast<pg::VirtualMicPreset>(roundIdx(val, 0, pg::kNumVirtualMicPresets - 1))));
+        return true;
+    case kParamHBridge: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "On (12x12)" : "Off (6x6)"); return true;
+    case kParamTrebleBleed: std::snprintf(buf, cap, "%.0f pF", val); return true;
+    case kParamAmpLoad: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "Lo 68 kOhm" : "Hi 1 MOhm"); return true;
+    case kParamCableCapPf: std::snprintf(buf, cap, "%.0f pF", val); return true;
+    case kParamPoleOffsetMm: std::snprintf(buf, cap, "%+.2f mm", val); return true;
+    case kParamNeckDeadSpots: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "On" : "Off"); return true;
     default: std::snprintf(buf, cap, "%.0f%%", val * 100.0); return true;
     }
 }
