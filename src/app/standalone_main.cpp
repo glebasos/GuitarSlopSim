@@ -27,6 +27,8 @@ using std::min;
 #include "tab/tab_compiler.h"
 #include "tab/tab_player.h"
 #include "app/tab_view.h"
+#include "app/audio_output.h"
+#include "app/audio_settings_view.h"
 
 #include <array>
 #include <atomic>
@@ -48,6 +50,7 @@ using std::min;
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "avrt.lib")
 
 namespace {
 
@@ -163,7 +166,12 @@ struct AppState {
     int draggingSlider = -1; // 0=Vol, 1=Tone, 2=PickPos, 3=PalmMute
 
     std::string midiDeviceName = "No MIDI device";
+    std::wstring midiDeviceNameW;
     HMIDIIN hMidiIn = nullptr;
+
+    // ---- Audio Output & Settings ----
+    pg::audio::AudioController audioCtrl;
+    pg::ui::AudioSettingsView audioView;
 
     // ---- Guitar Pro tab player ----
     // published by the audio thread
@@ -190,7 +198,7 @@ struct AppState {
     double tabSpeed = 1.0;
 
     // ---- Top-level navigation & TabView ----
-    int activeTab = 0;        // 0 = Guitar Simulator, 1 = Tab Player
+    int activeTab = 0;        // 0 = Guitar Simulator, 1 = Tab Player, 2 = Audio
     int simOffsetX = 0;       // Horizontal centering offset for Guitar Simulator tab
     pg::ui::TabView tabView;
 };
@@ -253,79 +261,74 @@ struct MidiRouter {
     }
 };
 
-// ---- Dedicated Real-Time WASAPI Audio Thread ----
+// ---- Dedicated Real-Time WASAPI Audio Thread (hot-switchable output device, channel routing & buffer size) ----
 void audioThreadMain() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    IMMDeviceEnumerator* pEnum = nullptr;
-    IMMDevice* pDevice = nullptr;
-    IAudioClient* pClient = nullptr;
-    IAudioRenderClient* pRender = nullptr;
-    WAVEFORMATEX* pwfx = nullptr;
+    DWORD mmcssTaskIdx = 0;
+    HANDLE hMmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIdx);
 
+    IMMDeviceEnumerator* pEnum = nullptr;
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                   __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&pEnum));
-    if (FAILED(hr) || !pEnum) { CoUninitialize(); return; }
-
-    hr = pEnum->GetDefaultAudioEndpoint(eRender, eConsole, &pDevice);
-    if (FAILED(hr) || !pDevice) { pEnum->Release(); CoUninitialize(); return; }
-
-    hr = pDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&pClient));
-    if (FAILED(hr) || !pClient) { pDevice->Release(); pEnum->Release(); CoUninitialize(); return; }
-
-    hr = pClient->GetMixFormat(&pwfx);
-    if (FAILED(hr) || !pwfx) { pClient->Release(); pDevice->Release(); pEnum->Release(); CoUninitialize(); return; }
-
-    // 20 ms shared-mode buffer (low latency, glitch-free)
-    const REFERENCE_TIME hnsBufDur = 200000;
-    hr = pClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hnsBufDur, 0, pwfx, nullptr);
-    if (FAILED(hr)) {
-        CoTaskMemFree(pwfx); pClient->Release(); pDevice->Release(); pEnum->Release(); CoUninitialize(); return;
+    if (FAILED(hr) || !pEnum) {
+        pg::audio::AudioRuntimeStatus st{};
+        st.active = false;
+        st.message = L"Failed to create Windows MMDeviceEnumerator.";
+        gApp.audioCtrl.publishStatus(st);
+        if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
+        CoUninitialize();
+        return;
     }
-
-    UINT32 bufferFrames = 0;
-    pClient->GetBufferSize(&bufferFrames);
-    pClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&pRender));
-
-    const double sampleRate = static_cast<double>(pwfx->nSamplesPerSec);
-    const int nChannels = pwfx->nChannels;
-    const bool isFloat = (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
-        (pwfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-         reinterpret_cast<WAVEFORMATEXTENSIBLE*>(pwfx)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
 
     pg::GuitarEngine engine;
     pg::PerformanceLayer perf;
-    engine.init(pg::InstrumentType::ClassicalSpruce, sampleRate, pg::StringSolverType::ModalSav);
-    perf.init(sampleRate);
-    pg::PluckStyle curStyle = pg::PluckStyle::MediumPick;
-    double curPickPos = 0.82;
-    int curInstrument = 0;
-    std::array<int, pg::kNumStrings> tuning{40, 45, 50, 55, 59, 64};
     MidiRouter midi;
     pg::tab::TabPlayer tabPlayer;
-    tabPlayer.init(sampleRate);
-    auto reinitEngine = [&]() {
-        engine.init(static_cast<pg::InstrumentType>(curInstrument), sampleRate, pg::StringSolverType::ModalSav, &tuning);
-        const pg::PlayMode keep = perf.playMode();
-        perf.init(sampleRate);
-        perf.setPlayMode(keep);
+    pg::audio::TestChime testChime;
+
+    pg::PluckStyle curStyle = pg::PluckStyle::MediumPick;
+    double curPickPos = 0.82;
+    double curPalmMute = 0.0;
+    double curElecVol = 1.0;
+    double curElecTone = 0.88;
+    int curPickup = 4;
+    int curInstrument = 0;
+    std::array<int, pg::kNumStrings> tuning{40, 45, 50, 55, 59, 64};
+    const pg::tab::CompiledTab* curTab = nullptr;
+    double engineSampleRate = 0.0;
+    uint32_t seenCheckTone = 0;
+
+    auto reinitEngine = [&](double sr) {
+        engineSampleRate = sr;
+        engine.init(static_cast<pg::InstrumentType>(curInstrument), sr, pg::StringSolverType::ModalSav, &tuning);
+        engine.setPickupSelector(static_cast<pg::ElectricPath::PickupSelector>(curPickup));
+        engine.setElectricKnobs(curElecVol, curElecTone);
+        const pg::PlayMode keepMode = perf.playMode();
+        perf.init(sr);
+        perf.setPlayMode(keepMode);
         perf.setPluckStyle(curStyle);
         perf.setPickPosition(curPickPos);
+        perf.setPalmMute(engine, curPalmMute);
     };
 
-    pClient->Start();
-
-    while (gApp.running.load(std::memory_order_relaxed)) {
-        UINT32 padding = 0;
-        if (FAILED(pClient->GetCurrentPadding(&padding))) break;
-        UINT32 avail = (bufferFrames > padding) ? (bufferFrames - padding) : 0;
-        if (avail < 64) {
-            Sleep(2);
-            continue;
+    auto reinitTabPlayerForSampleRate = [&](double sr) {
+        const bool wasPlaying = tabPlayer.playing();
+        const double curTime = tabPlayer.time();
+        const double curSpeed = tabPlayer.speed();
+        tabPlayer.init(sr);
+        tabPlayer.setPluckStyle(curStyle);
+        tabPlayer.setPickPosition(curPickPos);
+        tabPlayer.setUserPalm(curPalmMute);
+        tabPlayer.setSpeed(curSpeed);
+        if (curTab) {
+            tabPlayer.setTab(engine, curTab);
+            if (curTime > 0.0) tabPlayer.seek(engine, curTime);
+            if (wasPlaying) tabPlayer.play();
         }
-        UINT32 toWrite = std::min<UINT32>(avail, 256);
+    };
 
-        // Drain lock-free command queue
+    auto processCommands = [&]() {
         AudioCmd cmd{};
         while (gApp.queue.pop(cmd)) {
             switch (cmd.type) {
@@ -343,13 +346,16 @@ void audioThreadMain() {
                 break;
             case CmdType::SetInstrument:
                 curInstrument = std::clamp(cmd.a, 0, 4);
-                reinitEngine();
+                reinitEngine(engineSampleRate > 0.0 ? engineSampleRate : 48000.0);
                 break;
             case CmdType::SetPickup:
-                engine.setPickupSelector(static_cast<pg::ElectricPath::PickupSelector>(std::clamp(cmd.a, 0, 4)));
+                curPickup = std::clamp(cmd.a, 0, 4);
+                engine.setPickupSelector(static_cast<pg::ElectricPath::PickupSelector>(curPickup));
                 break;
             case CmdType::SetKnobs:
-                engine.setElectricKnobs(cmd.x, cmd.y);
+                curElecVol = cmd.x;
+                curElecTone = cmd.y;
+                engine.setElectricKnobs(curElecVol, curElecTone);
                 break;
             case CmdType::SetPluckStyle:
                 curStyle = static_cast<pg::PluckStyle>(std::clamp(cmd.a, 0, 5));
@@ -362,8 +368,9 @@ void audioThreadMain() {
                 tabPlayer.setPickPosition(curPickPos);
                 break;
             case CmdType::SetPalmMute:
-                perf.setPalmMute(engine, std::clamp(cmd.x, 0.0, 1.0));
-                tabPlayer.setUserPalm(std::clamp(cmd.x, 0.0, 1.0));
+                curPalmMute = std::clamp(cmd.x, 0.0, 1.0);
+                perf.setPalmMute(engine, curPalmMute);
+                tabPlayer.setUserPalm(curPalmMute);
                 break;
             case CmdType::SetPitchBend:
                 perf.setPitchWheel(engine, std::clamp(cmd.x, -2.0, 4.0));
@@ -383,13 +390,15 @@ void audioThreadMain() {
                 break;
             case CmdType::TabLoad: {
                 const auto* tab = static_cast<const pg::tab::CompiledTab*>(cmd.ptr);
+                curTab = tab;
                 tabPlayer.setTab(engine, nullptr);
                 const std::array<int, pg::kNumStrings> want = tab ? tab->engineTuning : std::array<int, pg::kNumStrings>{40, 45, 50, 55, 59, 64};
-                if (want != tuning) { tuning = want; reinitEngine(); }
+                if (want != tuning) { tuning = want; reinitEngine(engineSampleRate > 0.0 ? engineSampleRate : 48000.0); }
                 else perf.allNotesOff(engine);
                 tabPlayer.setTab(engine, tab);
                 tabPlayer.setPluckStyle(curStyle);
                 tabPlayer.setPickPosition(curPickPos);
+                tabPlayer.setUserPalm(curPalmMute);
                 gApp.tabActive.store(tab, std::memory_order_release);
                 if (tab && cmd.x > 0.0) tabPlayer.seek(engine, cmd.x);
                 if (tab && cmd.a) tabPlayer.play();
@@ -402,84 +411,129 @@ void audioThreadMain() {
             case CmdType::TabSpeed: tabPlayer.setSpeed(cmd.x); break;
             }
         }
+    };
 
-        BYTE* pData = nullptr;
-        if (FAILED(pRender->GetBuffer(toWrite, &pData)) || !pData) continue;
+    while (gApp.running.load(std::memory_order_relaxed)) {
+        const uint32_t activeGen = gApp.audioCtrl.generation();
+        const pg::audio::AudioSettings cfg = gApp.audioCtrl.getSettings();
 
-        auto t0 = std::chrono::steady_clock::now();
-        const double gain = engine.isElectric() ? 0.28 : 0.0022;
-        double blkPeak = 0.0;
-        int sw = gApp.scopeWrite.load(std::memory_order_relaxed);
+        pg::audio::WasapiStream stream;
+        pg::audio::AudioRuntimeStatus status{};
+        if (!stream.open(pEnum, cfg, status)) {
+            gApp.audioCtrl.publishStatus(status);
+            // Wait briefly before retrying, waking early if user changes audio settings or exits
+            for (int i = 0; i < 25 && gApp.running.load(std::memory_order_relaxed) &&
+                            gApp.audioCtrl.generation() == activeGen; ++i) {
+                Sleep(10);
+            }
+            continue;
+        }
 
-        for (UINT32 f = 0; f < toWrite; ++f) {
-            tabPlayer.tick(engine);
-            perf.tick(engine);
-            double l = 0.0, r = 0.0;
-            engine.stepHostSample(l, r);
-            if (!std::isfinite(l) || !std::isfinite(r) || std::abs(l) > 1e6 || std::abs(r) > 1e6) {
-                engine.reset();
-                l = r = 0.0;
+        gApp.audioCtrl.publishStatus(status);
+
+        if (std::abs(stream.sampleRate - engineSampleRate) > 1.0) {
+            reinitEngine(stream.sampleRate);
+            reinitTabPlayerForSampleRate(stream.sampleRate);
+        }
+
+        const UINT32 maxChunk = static_cast<UINT32>(std::clamp(cfg.bufferSizeSamples / 2, 64, 512));
+        const UINT32 minAvail = static_cast<UINT32>(std::min<UINT32>(64, std::max<UINT32>(16, stream.bufferFrames / 4)));
+        const DWORD sleepMs = (cfg.bufferSizeSamples <= 256) ? 1u : 2u;
+
+        while (gApp.running.load(std::memory_order_relaxed) &&
+               gApp.audioCtrl.generation() == activeGen) {
+            if (gApp.audioCtrl.consumeCheckTone(seenCheckTone)) {
+                testChime.trigger(stream.sampleRate);
             }
 
-            float sL = static_cast<float>(std::tanh(l * gain));
-            float sR = static_cast<float>(std::tanh(r * gain));
-            if (!std::isfinite(sL)) sL = 0.0f;
-            if (!std::isfinite(sR)) sR = 0.0f;
-            blkPeak = std::max(blkPeak, static_cast<double>(std::max(std::abs(sL), std::abs(sR))));
-
-            if ((f & 1) == 0) {
-                gApp.scopeBuf[sw] = 0.5f * (sL + sR);
-                sw = (sw + 1) % AppState::kScopeN;
+            UINT32 padding = 0;
+            if (FAILED(stream.pClient->GetCurrentPadding(&padding))) {
+                // Device disconnected or invalidated; break to reopen / fallback
+                break;
             }
+            UINT32 avail = (stream.bufferFrames > padding) ? (stream.bufferFrames - padding) : 0;
+            if (avail < minAvail) {
+                Sleep(sleepMs);
+                continue;
+            }
+            UINT32 toWrite = std::min<UINT32>(avail, maxChunk);
 
-            if (isFloat) {
-                float* out = reinterpret_cast<float*>(pData) + f * nChannels;
-                out[0] = sL;
-                if (nChannels > 1) out[1] = sR;
-                for (int c = 2; c < nChannels; ++c) out[c] = 0.0f;
-            } else {
-                int16_t* out = reinterpret_cast<int16_t*>(pData) + f * nChannels;
-                out[0] = static_cast<int16_t>(std::clamp(sL * 32767.0f, -32767.0f, 32767.0f));
-                if (nChannels > 1) out[1] = static_cast<int16_t>(std::clamp(sR * 32767.0f, -32767.0f, 32767.0f));
-                for (int c = 2; c < nChannels; ++c) out[c] = 0;
+            processCommands();
+
+            BYTE* pData = nullptr;
+            if (FAILED(stream.pRender->GetBuffer(toWrite, &pData)) || !pData) continue;
+
+            auto t0 = std::chrono::steady_clock::now();
+            const double gain = engine.isElectric() ? 0.28 : 0.0022;
+            double blkPeak = 0.0;
+            int sw = gApp.scopeWrite.load(std::memory_order_relaxed);
+
+            for (UINT32 f = 0; f < toWrite; ++f) {
+                tabPlayer.tick(engine);
+                perf.tick(engine);
+                double l = 0.0, r = 0.0;
+                engine.stepHostSample(l, r);
+                if (!std::isfinite(l) || !std::isfinite(r) || std::abs(l) > 1e6 || std::abs(r) > 1e6) {
+                    engine.reset();
+                    l = r = 0.0;
+                }
+
+                float sL = static_cast<float>(std::tanh(l * gain));
+                float sR = static_cast<float>(std::tanh(r * gain));
+                if (!std::isfinite(sL)) sL = 0.0f;
+                if (!std::isfinite(sR)) sR = 0.0f;
+
+                if (testChime.active()) {
+                    float cL = 0.0f, cR = 0.0f;
+                    testChime.nextSample(cL, cR);
+                    sL = std::clamp(sL + cL, -1.0f, 1.0f);
+                    sR = std::clamp(sR + cR, -1.0f, 1.0f);
+                }
+
+                blkPeak = std::max(blkPeak, static_cast<double>(std::max(std::abs(sL), std::abs(sR))));
+
+                if ((f & 1) == 0) {
+                    gApp.scopeBuf[sw] = 0.5f * (sL + sR);
+                    sw = (sw + 1) % AppState::kScopeN;
+                }
+
+                pg::audio::writeRoutedFrame(pData, f, stream.channels, stream.sampleFmt,
+                                            cfg.channelMode, cfg.channelStart, sL, sR);
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            stream.pRender->ReleaseBuffer(toWrite, 0);
+
+            gApp.scopeWrite.store(sw, std::memory_order_relaxed);
+            double elapsedUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
+            double budgetUs = (static_cast<double>(toWrite) / stream.sampleRate) * 1.0e6;
+            double pct = 100.0 * elapsedUs / std::max(1.0, budgetUs);
+            gApp.cpuPct.store(0.85 * gApp.cpuPct.load() + 0.15 * pct, std::memory_order_relaxed);
+            gApp.masterPeak.store(std::max(blkPeak, 0.85 * gApp.masterPeak.load()), std::memory_order_relaxed);
+
+            gApp.playModeVis.store(static_cast<int>(perf.playMode()), std::memory_order_relaxed);
+            gApp.tabTime.store(tabPlayer.time(), std::memory_order_relaxed);
+            gApp.tabPlaying.store(tabPlayer.playing(), std::memory_order_relaxed);
+            {
+                const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                gApp.tabClockSeq.fetch_add(1, std::memory_order_acq_rel);
+                gApp.tabClockTime = tabPlayer.time();
+                gApp.tabClockSpeed = tabPlayer.speed();
+                gApp.tabClockNs = nowNs;
+                gApp.tabClockPlaying = tabPlayer.playing();
+                gApp.tabClockSeq.fetch_add(1, std::memory_order_release);
+            }
+            for (int s = 0; s < 6; ++s) gApp.tabFrets[s].store(tabPlayer.playing() ? tabPlayer.stringFret(s) : -1, std::memory_order_relaxed);
+            for (int s = 0; s < 6; ++s) {
+                double e = std::max(0.0, engine.stringEnergy(s) - 1.0e-4);
+                gApp.stringEnergyVis[s].store(e, std::memory_order_relaxed);
             }
         }
-        auto t1 = std::chrono::steady_clock::now();
-        pRender->ReleaseBuffer(toWrite, 0);
-
-        gApp.scopeWrite.store(sw, std::memory_order_relaxed);
-        double elapsedUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
-        double budgetUs = (static_cast<double>(toWrite) / sampleRate) * 1.0e6;
-        double pct = 100.0 * elapsedUs / std::max(1.0, budgetUs);
-        gApp.cpuPct.store(0.85 * gApp.cpuPct.load() + 0.15 * pct, std::memory_order_relaxed);
-        gApp.masterPeak.store(std::max(blkPeak, 0.85 * gApp.masterPeak.load()), std::memory_order_relaxed);
-
-        gApp.playModeVis.store(static_cast<int>(perf.playMode()), std::memory_order_relaxed);
-        gApp.tabTime.store(tabPlayer.time(), std::memory_order_relaxed);
-        gApp.tabPlaying.store(tabPlayer.playing(), std::memory_order_relaxed);
-        {
-            const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            gApp.tabClockSeq.fetch_add(1, std::memory_order_acq_rel);
-            gApp.tabClockTime = tabPlayer.time();
-            gApp.tabClockSpeed = tabPlayer.speed();
-            gApp.tabClockNs = nowNs;
-            gApp.tabClockPlaying = tabPlayer.playing();
-            gApp.tabClockSeq.fetch_add(1, std::memory_order_release);
-        }
-        for (int s = 0; s < 6; ++s) gApp.tabFrets[s].store(tabPlayer.playing() ? tabPlayer.stringFret(s) : -1, std::memory_order_relaxed);
-        for (int s = 0; s < 6; ++s) {
-            double e = std::max(0.0, engine.stringEnergy(s) - 1.0e-4);
-            gApp.stringEnergyVis[s].store(e, std::memory_order_relaxed);
-        }
+        stream.close();
     }
 
-    pClient->Stop();
-    pRender->Release();
-    CoTaskMemFree(pwfx);
-    pClient->Release();
-    pDevice->Release();
     pEnum->Release();
+    if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
     CoUninitialize();
 }
 
@@ -491,7 +545,14 @@ constexpr int kMinWinH = 700;
 constexpr int kTopBarH = 44;
 
 inline RECT getTopTabBtnRect(int idx) {
-    return {245 + idx * 148, 8, 245 + idx * 148 + 140, 36};
+    static constexpr int kWidths[3] = {140, 120, 94};
+    int x = 218;
+    for (int i = 0; i < idx; ++i) x += kWidths[i] + 8;
+    return {x, 8, x + kWidths[idx], 36};
+}
+
+inline RECT getTopStatusRect(RECT clientRc) {
+    return {605, 8, clientRc.right - 12, 36};
 }
 
 inline RECT getFretRect() { return {gApp.simOffsetX + 40, kTopBarH + 158, gApp.simOffsetX + 1020, kTopBarH + 378}; }
@@ -696,6 +757,80 @@ void tabSelectPlayable(int idx, int seekMasterBar = -1) {
     if (wasPlaying) tabTogglePlay();
 }
 
+void closeMidiInput() {
+    if (gApp.hMidiIn) {
+        midiInStop(gApp.hMidiIn);
+        midiInClose(gApp.hMidiIn);
+        gApp.hMidiIn = nullptr;
+    }
+    gApp.midiDeviceName = "No MIDI device";
+    gApp.midiDeviceNameW.clear();
+}
+
+void initMidiFromSavedSetting(const std::wstring& savedMidiName) {
+    closeMidiInput();
+    if (savedMidiName == L"__NONE__") return;
+    const UINT n = midiInGetNumDevs();
+    if (n == 0) return;
+    int pickIdx = -1;
+    if (!savedMidiName.empty()) {
+        for (UINT i = 0; i < n; ++i) {
+            MIDIINCAPSW caps{};
+            if (midiInGetDevCapsW(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR && savedMidiName == caps.szPname) {
+                pickIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    } else {
+        pickIdx = 0; // default behavior: auto-open first MIDI device
+    }
+    if (pickIdx >= 0) {
+        MIDIINCAPSW caps{};
+        if (midiInGetDevCapsW(static_cast<UINT>(pickIdx), &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
+            if (midiInOpen(&gApp.hMidiIn, static_cast<UINT>(pickIdx),
+                           reinterpret_cast<DWORD_PTR>(midiInProc), 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR) {
+                midiInStart(gApp.hMidiIn);
+                gApp.midiDeviceNameW = caps.szPname;
+                gApp.midiDeviceName = pg::audio::toUtf8(gApp.midiDeviceNameW);
+            }
+        }
+    }
+}
+
+void applyAudioSettingsAction(const pg::ui::AudioSettingsAction& act) {
+    switch (act.kind) {
+    case pg::ui::AudioSettingsActionKind::None:
+        break;
+    case pg::ui::AudioSettingsActionKind::ApplyAudioSettings:
+        gApp.audioCtrl.applySettings(act.settings, true);
+        break;
+    case pg::ui::AudioSettingsActionKind::TriggerCheckTone:
+        gApp.audioCtrl.triggerCheckTone();
+        break;
+    case pg::ui::AudioSettingsActionKind::SelectMidiDevice: {
+        closeMidiInput();
+        if (act.midiIndex >= 0 && static_cast<UINT>(act.midiIndex) < midiInGetNumDevs()) {
+            MIDIINCAPSW caps{};
+            if (midiInGetDevCapsW(static_cast<UINT>(act.midiIndex), &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
+                if (midiInOpen(&gApp.hMidiIn, static_cast<UINT>(act.midiIndex),
+                               reinterpret_cast<DWORD_PTR>(midiInProc), 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR) {
+                    midiInStart(gApp.hMidiIn);
+                    gApp.midiDeviceNameW = caps.szPname;
+                    gApp.midiDeviceName = pg::audio::toUtf8(gApp.midiDeviceNameW);
+                }
+            }
+        }
+        auto s = gApp.audioView.settings();
+        s.midiDeviceName = act.midiName;
+        pg::audio::saveAudioSettings(s);
+        break;
+    }
+    case pg::ui::AudioSettingsActionKind::RefreshDevices:
+        gApp.audioView.refreshDevices(gApp.audioCtrl.getSettings(), gApp.midiDeviceNameW);
+        break;
+    }
+}
+
 void applyTabViewAction(HWND hwnd, const pg::ui::TabViewAction& act) {
     switch (act.kind) {
     case pg::ui::TabViewActionKind::None: break;
@@ -796,9 +931,9 @@ void paintTopNavBar(HDC hdc, RECT rc, HFONT fontTitle, HFONT fontUi, HFONT fontS
     TextOutA(hdc, 18, 12, "PhysicalGuitar", 14);
 
     // Navigation Tabs
-    static const char* kTabLabels[2] = {"Guitar Simulator", "Tab Player"};
+    static const char* kTabLabels[3] = {"Guitar Simulator", "Tab Player", "Audio"};
     SelectObject(hdc, fontUi);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         const bool sel = (gApp.activeTab == i);
         RECT tr = getTopTabBtnRect(i);
         drawRoundedRect(hdc, tr,
@@ -815,14 +950,21 @@ void paintTopNavBar(HDC hdc, RECT rc, HFONT fontTitle, HFONT fontUi, HFONT fontS
         }
     }
 
-    // Right status telemetry
+    // Right status telemetry (click to open Audio settings)
+    const auto audioSt = gApp.audioCtrl.getStatus();
+    std::wstring devShort = audioSt.activeDeviceName.empty() ? L"No Audio" : audioSt.activeDeviceName;
+    if (devShort.size() > 30) devShort = devShort.substr(0, 27) + L"...";
+    wchar_t statusW[256];
+    std::swprintf(statusW, 256, L"Out: %ls (%d kHz)  |  CPU: %.1f%%  |  MIDI: %ls",
+                  devShort.c_str(),
+                  audioSt.sampleRate / 1000,
+                  gApp.cpuPct.load(),
+                  pg::audio::fromUtf8(gApp.midiDeviceName).c_str());
     SelectObject(hdc, fontSmall);
-    char statusBuf[256];
-    std::snprintf(statusBuf, sizeof(statusBuf), "96 kHz Core  |  CPU: %.1f%%  |  MIDI: %s",
-                  gApp.cpuPct.load(), gApp.midiDeviceName.c_str());
-    SetTextColor(hdc, RGB(140, 195, 255));
-    RECT rStat = {560, 10, rc.right - 16, 36};
-    DrawTextA(hdc, statusBuf, -1, &rStat, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT rStat = getTopStatusRect(rc);
+    drawTextW(hdc, rStat, statusW,
+              audioSt.active ? RGB(140, 195, 255) : RGB(240, 130, 130),
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 void paintUI(HWND hwnd) {
@@ -847,6 +989,16 @@ void paintUI(HWND hwnd) {
     DeleteObject(bg);
 
     paintTopNavBar(hdc, rc, fontTitle, fontUi, fontSmall);
+
+    if (gApp.activeTab == 2) {
+        RECT audioArea = {0, kTopBarH, rc.right, rc.bottom};
+        gApp.audioView.paint(hdc, audioArea, fontTitle, fontUi, fontSmall,
+                             gApp.audioCtrl.getStatus(),
+                             gApp.masterPeak.load(std::memory_order_relaxed));
+        BitBlt(hdcWin, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
+        EndPaint(hwnd, &ps);
+        return;
+    }
 
     if (gApp.activeTab == 1) {
         RECT tabArea = {0, kTopBarH, rc.right, rc.bottom};
@@ -1130,12 +1282,33 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto inRect = [&](RECT r) { return PtInRect(&r, pt) != 0; };
 
         // Top navigation tab buttons
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             if (inRect(getTopTabBtnRect(i))) {
                 gApp.activeTab = i;
+                if (i == 2) gApp.audioView.refreshDevices(gApp.audioCtrl.getSettings(), gApp.midiDeviceNameW);
+                else gApp.audioView.closeDropdown();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+        }
+        {
+            RECT clientRc{};
+            GetClientRect(hwnd, &clientRc);
+            if (inRect(getTopStatusRect(clientRc))) {
+                gApp.activeTab = 2;
+                gApp.audioView.refreshDevices(gApp.audioCtrl.getSettings(), gApp.midiDeviceNameW);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+
+        if (gApp.activeTab == 2) {
+            if (!rightBtn) {
+                auto act = gApp.audioView.onMouseDown(mx, my);
+                applyAudioSettingsAction(act);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         }
 
         if (gApp.activeTab == 1) {
@@ -1211,6 +1384,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         int mx = static_cast<short>(LOWORD(lp));
         int my = static_cast<short>(HIWORD(lp));
+        if (gApp.activeTab == 2) {
+            gApp.audioView.onMouseMove(mx, my);
+            if (gApp.audioView.hasOpenDropdown()) InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         if (gApp.activeTab == 1) {
             auto act = gApp.tabView.onMouseMove(mx, my, gApp.song.get());
             applyTabViewAction(hwnd, act);
@@ -1246,7 +1425,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp & (1 << 30)) return 0; // Ignore key auto-repeat
         if (wp == 'O' && (GetKeyState(VK_CONTROL) & 0x8000)) { openTabDialog(hwnd); return 0; }
         if (wp == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
-            gApp.activeTab = 1 - gApp.activeTab;
+            gApp.activeTab = (gApp.activeTab + 1) % 3;
+            if (gApp.activeTab == 2) gApp.audioView.refreshDevices(gApp.audioCtrl.getSettings(), gApp.midiDeviceNameW);
+            else gApp.audioView.closeDropdown();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (gApp.activeTab == 2 && wp == VK_ESCAPE && gApp.audioView.hasOpenDropdown()) {
+            gApp.audioView.closeDropdown();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -1332,6 +1518,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEWHEEL: {
         POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
         ScreenToClient(hwnd, &pt);
+        if (gApp.activeTab == 2) {
+            gApp.audioView.onMouseWheel(GET_WHEEL_DELTA_WPARAM(wp));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (gApp.activeTab == 1) {
             const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -1363,16 +1554,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
     Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
 
-    // Open first available MIDI input device if connected
-    if (midiInGetNumDevs() > 0) {
-        MIDIINCAPSA caps{};
-        if (midiInGetDevCapsA(0, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
-            if (midiInOpen(&gApp.hMidiIn, 0, reinterpret_cast<DWORD_PTR>(midiInProc), 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR) {
-                midiInStart(gApp.hMidiIn);
-                gApp.midiDeviceName = caps.szPname;
-            }
-        }
-    }
+    // Load saved audio & MIDI preferences
+    const pg::audio::AudioSettings savedAudio = pg::audio::loadAudioSettings();
+    gApp.audioCtrl.init(savedAudio);
+    initMidiFromSavedSetting(savedAudio.midiDeviceName);
+    gApp.audioView.refreshDevices(savedAudio, gApp.midiDeviceNameW);
 
     // Launch real-time WASAPI audio engine thread
     std::thread audioThread(audioThreadMain);
