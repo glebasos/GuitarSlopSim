@@ -6,6 +6,7 @@
 #endif
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <objidl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -48,6 +49,7 @@ using std::min;
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 namespace {
 
@@ -72,7 +74,9 @@ enum class CmdType : uint8_t {
     TabPause,
     TabStop,
     TabSeek,   // x = song seconds
-    TabSpeed   // x = playback speed factor
+    TabSpeed,  // x = playback speed factor
+    TabLoop,   // loop = LoopSettings, a = resetProgress
+    TabResetTrainer
 };
 
 struct AudioCmd {
@@ -82,6 +86,7 @@ struct AudioCmd {
     double x = 0.0;
     double y = 0.0;
     std::array<int, 6> chordFrets{};
+    pg::tab::LoopSettings loop{};
     const void* ptr = nullptr;
 };
 
@@ -169,16 +174,24 @@ struct AppState {
     // published by the audio thread
     std::atomic<double> tabTime{0.0};
     std::atomic<bool> tabPlaying{false};
+    std::atomic<double> tabLiveSpeed{1.0};
+    std::atomic<int> tabLoopPass{0};
     std::atomic<const void*> tabActive{nullptr};
     std::atomic<int> tabFrets[6]{};
-    // lock-free seqlock snapshot for smooth 60fps UI playhead interpolation
+    // lock-free seqlock snapshot for smooth VSync UI playhead PLL
     std::atomic<uint32_t> tabClockSeq{0};
     double tabClockTime = 0.0;
     double tabClockSpeed = 1.0;
     int64_t tabClockNs = 0;
     bool tabClockPlaying = false;
+    uint32_t tabClockGen = 0;
+    bool tabClockLoopOn = false;
+    double tabClockLoopStart = 0.0;
+    double tabClockLoopEnd = 0.0;
     // UI thread only
     double smoothTabTime = 0.0;
+    int64_t smoothLastFrameNs = 0;
+    uint32_t smoothTabGen = 0;
     bool smoothTabValid = false;
     std::unique_ptr<pg::tab::Song> song;
     std::vector<int> playable;            // song track indices offered in the selector
@@ -400,6 +413,8 @@ void audioThreadMain() {
             case CmdType::TabStop: tabPlayer.stop(engine); break;
             case CmdType::TabSeek: tabPlayer.seek(engine, cmd.x); break;
             case CmdType::TabSpeed: tabPlayer.setSpeed(cmd.x); break;
+            case CmdType::TabLoop: tabPlayer.setLoop(engine, cmd.loop, cmd.a != 0); break;
+            case CmdType::TabResetTrainer: tabPlayer.resetTrainerProgress(engine, true); break;
             }
         }
 
@@ -457,14 +472,47 @@ void audioThreadMain() {
         gApp.playModeVis.store(static_cast<int>(perf.playMode()), std::memory_order_relaxed);
         gApp.tabTime.store(tabPlayer.time(), std::memory_order_relaxed);
         gApp.tabPlaying.store(tabPlayer.playing(), std::memory_order_relaxed);
+        gApp.tabLiveSpeed.store(tabPlayer.speed(), std::memory_order_relaxed);
+        gApp.tabLoopPass.store(tabPlayer.loopPass(), std::memory_order_relaxed);
         {
+            // Compensate WASAPI render-ahead buffer padding so visual playhead matches heard audio
+            // without buffer-burst sawtooth jitter
+            UINT32 postPad = padding + toWrite;
+            UINT32 queriedPad = 0;
+            if (SUCCEEDED(pClient->GetCurrentPadding(&queriedPad))) postPad = queriedPad;
+            const double latencySec = static_cast<double>(postPad) / sampleRate;
+            const double spd = tabPlayer.speed();
+            const bool playing = tabPlayer.playing();
+            const bool loopOn = tabPlayer.loopActive();
+            const double ls = tabPlayer.effectiveLoopStart();
+            const double le = tabPlayer.effectiveLoopEnd();
+            double audibleTime = tabPlayer.time();
+            uint32_t effGen = tabPlayer.clockGen();
+            if (playing) {
+                const double back = audibleTime - latencySec * spd;
+                if (loopOn && le > ls + 0.05) {
+                    if (back < ls && tabPlayer.loopTotalPasses() > 0) {
+                        audibleTime = std::clamp(le + (back - ls), ls, le);
+                        effGen = effGen - 1u;
+                    } else {
+                        audibleTime = std::clamp(back, ls, le);
+                    }
+                } else {
+                    audibleTime = std::max(0.0, back);
+                }
+            }
+
             const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             gApp.tabClockSeq.fetch_add(1, std::memory_order_acq_rel);
-            gApp.tabClockTime = tabPlayer.time();
-            gApp.tabClockSpeed = tabPlayer.speed();
+            gApp.tabClockTime = audibleTime;
+            gApp.tabClockSpeed = spd;
             gApp.tabClockNs = nowNs;
-            gApp.tabClockPlaying = tabPlayer.playing();
+            gApp.tabClockPlaying = playing;
+            gApp.tabClockGen = effGen;
+            gApp.tabClockLoopOn = loopOn;
+            gApp.tabClockLoopStart = ls;
+            gApp.tabClockLoopEnd = le;
             gApp.tabClockSeq.fetch_add(1, std::memory_order_release);
         }
         for (int s = 0; s < 6; ++s) gApp.tabFrets[s].store(tabPlayer.playing() ? tabPlayer.stringFret(s) : -1, std::memory_order_relaxed);
@@ -504,9 +552,10 @@ inline RECT getScopeRect() { return {gApp.simOffsetX + 40, kTopBarH + 464, gApp.
 inline RECT getSimTabBannerRect() { return {gApp.simOffsetX + 40, kTopBarH + 616, gApp.simOffsetX + 1020, kTopBarH + 648}; }
 
 double getSmoothTabTime() {
-    double t = 0.0, spd = 1.0;
+    double t = 0.0, spd = 1.0, ls = 0.0, le = 0.0;
     int64_t ns = 0;
-    bool playing = false;
+    bool playing = false, loopOn = false;
+    uint32_t gen = 0;
     for (int tries = 0; tries < 8; ++tries) {
         const uint32_t s1 = gApp.tabClockSeq.load(std::memory_order_acquire);
         if (s1 & 1u) continue;
@@ -514,22 +563,38 @@ double getSmoothTabTime() {
         spd = gApp.tabClockSpeed;
         ns = gApp.tabClockNs;
         playing = gApp.tabClockPlaying;
+        gen = gApp.tabClockGen;
+        loopOn = gApp.tabClockLoopOn;
+        ls = gApp.tabClockLoopStart;
+        le = gApp.tabClockLoopEnd;
         std::atomic_thread_fence(std::memory_order_acquire);
         if (gApp.tabClockSeq.load(std::memory_order_relaxed) == s1) break;
     }
-    double est = t;
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    double target = t;
     if (playing && ns > 0) {
-        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
         const double dt = std::clamp((nowNs - ns) * 1e-9, 0.0, 0.045);
-        est = t + dt * spd;
+        target = t + dt * spd;
+        if (loopOn && le > ls + 0.05) target = std::clamp(target, ls, le);
     }
-    if (!playing || !gApp.smoothTabValid || std::abs(est - gApp.smoothTabTime) > 0.10) {
-        gApp.smoothTabTime = est;
+
+    if (!playing || !gApp.smoothTabValid || gen != gApp.smoothTabGen || std::abs(target - gApp.smoothTabTime) > 0.09) {
+        gApp.smoothTabTime = target;
+        gApp.smoothTabGen = gen;
         gApp.smoothTabValid = true;
-    } else if (est > gApp.smoothTabTime) {
-        gApp.smoothTabTime = 0.30 * gApp.smoothTabTime + 0.70 * est;
+    } else {
+        const double frameDt = (gApp.smoothLastFrameNs > 0)
+            ? std::clamp((nowNs - gApp.smoothLastFrameNs) * 1e-9, 0.0, 0.05)
+            : (1.0 / 60.0);
+        const double step = frameDt * spd;
+        const double pred = gApp.smoothTabTime + step;
+        const double err = target - pred;
+        const double corr = std::clamp(err * std::min(1.0, frameDt * 10.0), -0.35 * step, 0.50 * step);
+        gApp.smoothTabTime = pred + corr;
+        if (loopOn && le > ls + 0.05) gApp.smoothTabTime = std::clamp(gApp.smoothTabTime, ls, le);
     }
+    gApp.smoothLastFrameNs = nowNs;
     return gApp.smoothTabTime;
 }
 
@@ -594,6 +659,13 @@ void sendSelectedTrack(bool autoplay, double startTime) {
     gApp.smoothTabValid = false;
     gApp.tabView.onTabChanged();
     pushCmd(c);
+    if (gApp.tabView.loopCfg.enabled || gApp.tabView.hasSelection) {
+        AudioCmd lc{};
+        lc.type = CmdType::TabLoop;
+        lc.loop = gApp.tabView.buildLoopSettings(gApp.tab.get());
+        lc.a = 0;
+        pushCmd(lc);
+    }
     purgeRetiredTabs();
 }
 
@@ -654,9 +726,15 @@ void tabStop() {
     AudioCmd c{};
     c.type = CmdType::TabStop;
     gApp.tabPlaying.store(false);
-    gApp.tabTime.store(0.0);
-    gApp.smoothTabTime = 0.0;
+    const double target = (gApp.tabView.loopCfg.enabled && gApp.tabView.loopCfg.endSec > gApp.tabView.loopCfg.startSec + 0.05)
+                          ? gApp.tabView.loopCfg.startSec : 0.0;
+    gApp.tabTime.store(target);
+    gApp.smoothTabTime = target;
     gApp.smoothTabValid = false;
+    if (gApp.tabView.loopCfg.progressive) {
+        gApp.tabLiveSpeed.store(gApp.tabView.loopCfg.startSpeed);
+        gApp.tabLoopPass.store(0);
+    }
     pushCmd(c);
 }
 void tabSeek(double t) {
@@ -677,9 +755,49 @@ void tabChangeTrack(int delta) {
 }
 void tabSetSpeed(double speed) {
     gApp.tabSpeed = std::clamp(speed, 0.25, 1.50);
+    gApp.tabView.fixedSpeed = gApp.tabSpeed;
+    gApp.tabView.loopCfg.progressive = false;
+    gApp.tabLiveSpeed.store(gApp.tabSpeed);
+    {
+        AudioCmd lc{};
+        lc.type = CmdType::TabLoop;
+        lc.loop = gApp.tabView.buildLoopSettings(gApp.tab.get());
+        lc.a = 0;
+        pushCmd(lc);
+    }
     AudioCmd c{};
     c.type = CmdType::TabSpeed;
     c.x = gApp.tabSpeed;
+    pushCmd(c);
+}
+void tabSetLoop(const pg::tab::LoopSettings& loop, bool resetProgress) {
+    AudioCmd c{};
+    c.type = CmdType::TabLoop;
+    c.loop = loop;
+    c.a = resetProgress ? 1 : 0;
+    if (loop.progressive && resetProgress) {
+        gApp.tabLiveSpeed.store(loop.startSpeed);
+        gApp.tabLoopPass.store(0);
+    }
+    if (loop.enabled && loop.endSec > loop.startSec + 0.05 && resetProgress) {
+        gApp.tabTime.store(loop.startSec);
+        gApp.smoothTabTime = loop.startSec;
+        gApp.smoothTabValid = false;
+    }
+    pushCmd(c);
+}
+void tabResetTrainer() {
+    AudioCmd c{};
+    c.type = CmdType::TabResetTrainer;
+    if (gApp.tabView.loopCfg.progressive) {
+        gApp.tabLiveSpeed.store(gApp.tabView.loopCfg.startSpeed);
+        gApp.tabLoopPass.store(0);
+    }
+    if (gApp.tabView.loopCfg.enabled && gApp.tabView.loopCfg.endSec > gApp.tabView.loopCfg.startSec + 0.05) {
+        gApp.tabTime.store(gApp.tabView.loopCfg.startSec);
+        gApp.smoothTabTime = gApp.tabView.loopCfg.startSec;
+        gApp.smoothTabValid = false;
+    }
     pushCmd(c);
 }
 
@@ -706,6 +824,8 @@ void applyTabViewAction(HWND hwnd, const pg::ui::TabViewAction& act) {
     case pg::ui::TabViewActionKind::SelectPlayableTrack: tabSelectPlayable(act.index); break;
     case pg::ui::TabViewActionKind::SelectTrackAndSeekMaster: tabSelectPlayable(act.index, act.masterBar); break;
     case pg::ui::TabViewActionKind::SetSpeed: tabSetSpeed(act.value); break;
+    case pg::ui::TabViewActionKind::SetLoop: tabSetLoop(act.loop, act.resetProgress); break;
+    case pg::ui::TabViewActionKind::ResetTrainer: tabResetTrainer(); break;
     }
 }
 
@@ -858,7 +978,8 @@ void paintUI(HWND hwnd) {
                            gApp.fileName,
                            getSmoothTabTime(),
                            gApp.tabPlaying.load(std::memory_order_relaxed),
-                           gApp.tabSpeed,
+                           gApp.tabLiveSpeed.load(std::memory_order_relaxed),
+                           gApp.tabLoopPass.load(std::memory_order_relaxed),
                            gApp.masterPeak.load(std::memory_order_relaxed));
         BitBlt(hdcWin, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
@@ -1139,8 +1260,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (gApp.activeTab == 1) {
-            auto act = gApp.tabView.onMouseDown(mx, my, rightBtn, gApp.song.get(), gApp.tab.get(), gApp.tabSpeed);
-            if (gApp.tabView.draggingSpeed || gApp.tabView.draggingScrollV || gApp.tabView.draggingGridH) {
+            const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            auto act = gApp.tabView.onMouseDown(mx, my, rightBtn, shiftDown, gApp.song.get(), gApp.tab.get(), gApp.tabLiveSpeed.load());
+            if (gApp.tabView.isDragging()) {
                 SetCapture(hwnd);
             }
             applyTabViewAction(hwnd, act);
@@ -1212,8 +1334,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int mx = static_cast<short>(LOWORD(lp));
         int my = static_cast<short>(HIWORD(lp));
         if (gApp.activeTab == 1) {
-            auto act = gApp.tabView.onMouseMove(mx, my, gApp.song.get());
+            const bool needRepaint = gApp.tabView.isDragging() || gApp.tabView.speedMenuOpen;
+            auto act = gApp.tabView.onMouseMove(mx, my, gApp.song.get(), gApp.tab.get());
             applyTabViewAction(hwnd, act);
+            if (needRepaint) InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         if (gApp.draggingSlider >= 0) {
@@ -1232,12 +1356,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP:
-    case WM_RBUTTONUP:
+    case WM_RBUTTONUP: {
         gApp.draggingStrum = false;
         gApp.draggingSlider = -1;
-        gApp.tabView.onMouseUp();
+        if (gApp.activeTab == 1) {
+            auto act = gApp.tabView.onMouseUp(gApp.song.get(), gApp.tab.get());
+            applyTabViewAction(hwnd, act);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         ReleaseCapture();
         return 0;
+    }
     case WM_SYSKEYDOWN:
         // F10 arrives as a system key (menu activation): route it to the technique keys (Dead Note)
         if (wp != VK_F10) break;
@@ -1251,6 +1380,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (gApp.activeTab == 1) {
+            if (wp == VK_ESCAPE) {
+                auto act = gApp.tabView.onKeyEscape(gApp.tab.get());
+                applyTabViewAction(hwnd, act);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == 'L' && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+                auto act = gApp.tabView.toggleLoop(gApp.tab.get());
+                applyTabViewAction(hwnd, act);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (wp == VK_OEM_PLUS || wp == VK_ADD) {
                 gApp.tabView.adjustZoom(+0.10f);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -1401,12 +1542,39 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
             LocalFree(argv);
         }
     }
-    SetTimer(hwnd, 1, 16, nullptr); // ~60 fps smooth tab scrolling & scope refresh
+    SetTimer(hwnd, 1, 50, nullptr); // Backup timer for idle telemetry & modal dialogs
 
+    // VSync-locked animation loop when playing/animating; zero-spin GetMessage when idle
     MSG msg{};
-    while (GetMessageA(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+    bool quit = false;
+    while (!quit) {
+        const bool animate = !IsIconic(hwnd) &&
+            (gApp.tabPlaying.load(std::memory_order_relaxed) ||
+             gApp.masterPeak.load(std::memory_order_relaxed) > 0.002 ||
+             gApp.tabView.isDragging());
+        if (animate) {
+            while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) { quit = true; break; }
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+            if (quit) break;
+            const auto tWait0 = std::chrono::steady_clock::now();
+            const HRESULT hrDwm = DwmFlush();
+            const auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tWait0).count();
+            if (FAILED(hrDwm) || waitUs < 400) {
+                Sleep(8);
+            }
+            purgeRetiredTabs();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            UpdateWindow(hwnd);
+        } else {
+            const BOOL r = GetMessageA(&msg, nullptr, 0, 0);
+            if (r <= 0) break;
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
     }
 
     gApp.running.store(false);

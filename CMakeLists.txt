@@ -40,6 +40,10 @@ target_link_libraries(physguitar_render PRIVATE physguitar_core)
 add_executable(physguitar_tabtool tools/tab_tool.cpp)
 target_link_libraries(physguitar_tabtool PRIVATE physguitar_core)
 
+# Guitar Pro tab player unit tests (looping, progressive speed trainer, clock generation)
+add_executable(physguitar_tab_tests tests/test_tab_player.cpp)
+target_link_libraries(physguitar_tab_tests PRIVATE physguitar_core)
+
 # Milestone 3A: Real-Time CLAP 1.2.2 DAW Instrument Plugin (PhysicalGuitar.clap)
 add_library(PhysicalGuitar_clap SHARED src/plugin/clap_plugin.cpp)
 target_link_libraries(PhysicalGuitar_clap PRIVATE physguitar_core)
@@ -52,7 +56,7 @@ set_target_properties(PhysicalGuitar_clap PROPERTIES
 # Milestone 3B: Real-Time Windows WASAPI + MIDI Standalone Desktop Simulator App
 if(WIN32)
     add_executable(PhysicalGuitarApp WIN32 src/app/standalone_main.cpp)
-    target_link_libraries(PhysicalGuitarApp PRIVATE physguitar_core ole32 winmm gdi32 user32 gdiplus)
+    target_link_libraries(PhysicalGuitarApp PRIVATE physguitar_core ole32 winmm gdi32 user32 gdiplus dwmapi)
 
     add_executable(test_clap_host tests/test_clap_host.cpp)
     target_link_libraries(test_clap_host PRIVATE physguitar_core)
