@@ -52,8 +52,11 @@ set_target_properties(PhysicalGuitar_clap PROPERTIES
 # Milestone 3B: Real-Time Windows WASAPI + MIDI Standalone Desktop Simulator App
 if(WIN32)
     add_executable(PhysicalGuitarApp WIN32 src/app/standalone_main.cpp)
-    target_link_libraries(PhysicalGuitarApp PRIVATE physguitar_core ole32 winmm gdi32 user32 gdiplus)
+    target_link_libraries(PhysicalGuitarApp PRIVATE physguitar_core ole32 winmm gdi32 user32 gdiplus avrt)
 
     add_executable(test_clap_host tests/test_clap_host.cpp)
     target_link_libraries(test_clap_host PRIVATE physguitar_core)
+
+    add_executable(test_audio_output tests/test_audio_output.cpp)
+    target_link_libraries(test_audio_output PRIVATE physguitar_core ole32 winmm avrt)
 endif()
