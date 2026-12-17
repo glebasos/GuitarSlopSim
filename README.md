@@ -71,6 +71,19 @@ Plugin parameters (CLAP, state v2; older 64-byte states still load): Instrument,
 
 ---
 
+## Guitar Pro Tab Player
+
+The standalone app plays Guitar Pro tablature through the physical engine (`src/tab/`, header-only):
+
+- **Formats** (detected from the file's leading bytes, not its extension): GP3 / GP4 / GP5 binary, GP6 `.gpx` (BCFZ bit-packed LZ → BCFS sector filesystem → `score.gpif`), GP7/8 `.gp` (ZIP + built-in DEFLATE → `Content/score.gpif`).
+- **Timing**: repeats with play counts, alternate endings, tempo changes (mix tables / tempo automations), tuplets, dots, grace notes, multiple voices.
+- **Techniques mapped to the engine**: ties (no re-attack), hammer-ons / pull-offs, legato and shift slides, slide in/out, bend and whammy curves, vibrato, palm mute, dead notes, let ring, staccato, natural / artificial / pinch / tapped harmonics, tapping, slap / pop, trills, tremolo picking, strums with pick direction, ghost / accented dynamics.
+- **Tunings**: a 6-string track within −7…+4 semitones of standard retunes the engine's strings (tension recalibrated); capo is applied as a stopped fret. Basses, 7-strings and other layouts are re-placed by pitch onto the 6 strings (bass up an octave).
+- **App controls**: *Open Tab…* / Ctrl+O / drag-and-drop / a file path on the command line; Enter = play/pause, Home = stop, PgUp/PgDn or `<` `>` = track, click the tab staff to jump to a bar, mouse wheel over it to step bars, *Tab Speed* 25–150 %. The instrument, pluck style, pick position and palm-mute controls apply while a tab plays, and the fretboard follows the tab.
+- **`build/physguitar_tabtool.exe`**: `scan <dir>` (parse check of every file), `info <file>` (tracks, tunings, technique counts), `dump <file> [track] [n]` (engine actions), `render <file> <out.wav> [--track N] [--start S] [--seconds S] [--instrument 0-4]` (offline render through the same player), `gpif <file.gpx> <out.xml>` (extract the GP6 score XML).
+
+---
+
 ## Build & Run (Windows MSVC C++20 + CMake + Ninja)
 
 ```powershell
@@ -80,11 +93,12 @@ cmake --build build
 ```
 
 ### Deliverables in `build/`
-- **`build/PhysicalGuitarApp.exe`** — Real-time standalone Windows desktop simulator (low-latency WASAPI stereo audio + WinMM USB MIDI input + interactive 6-string × 15-fret clickable/strummable fretboard, chord pads, live oscilloscope, CPU meter).
+- **`build/PhysicalGuitarApp.exe`** — Real-time standalone Windows desktop simulator (low-latency WASAPI stereo audio + WinMM USB MIDI input + interactive 6-string × 15-fret clickable/strummable fretboard, chord pads, live oscilloscope, CPU meter, Guitar Pro tab player with a scrolling tab staff).
 - **`build/PhysicalGuitar.clap`** — Real-time **CLAP 1.2.2** DAW instrument plugin (copy to `C:\Program Files\Common Files\CLAP\` and scan in REAPER, Bitwig, FL Studio, Studio One, etc.).
 - **`build/physguitar_technique_tests.exe`** — Expressive-technique tests: harmonic selectivity, hammer-on/pull-off pitch against the model's own fretted pitch, bend/vibrato cache and energy behaviour, floating-tremolo droop, choke-out, slide stability and squeak pitch, slap/pop, body tap, the performance layer (legato, harmonic mapping, MPE, keyswitches, all 12 modes) and pickup level under bends.
 - **`build/physguitar_tests.exe`** — Automated physical verification & real-time CPU benchmark suite (energy conservation, FFT pitch/inharmonicity, fret buzz + 4-semitone bend sweep, Christensen–Vistisen SPD & modes, sympathetic resonance, RLC circuit & pickup nonlinearity, multi-chord stability audit).
 - **`build/test_clap_host.exe`** — End-to-end CLAP host loader & audio verification test for `PhysicalGuitar.clap`.
+- **`build/physguitar_tabtool.exe`** — Guitar Pro tab tool: parse scan, track info, action dump and offline WAV render of a tab through the engine.
 - **`build/physguitar_render.exe`** — Offline 24-bit stereo WAV showcase renderer (writes 6 demos into `renders/`; `physguitar_render --expressive` writes the technique demos into `renders/expressive/` instead and leaves the six reference renders untouched).
 
 ### Rendered Audio Demos (`renders/`)

@@ -97,9 +97,12 @@ class GuitarEngine {
 public:
     static constexpr int kNumBridgeCh = kNumStrings * 2;
 
+    // tuning (optional): open-string MIDI notes, low E string first. Each string is retuned by at
+    // most -7..+4 semitones from the instrument's standard set (tension recalibrated, same gauges).
     void init(InstrumentType instrument,
               double hostSampleRate = 48000.0,
-              StringSolverType solver = StringSolverType::ModalSav) {
+              StringSolverType solver = StringSolverType::ModalSav,
+              const std::array<int, kNumStrings>* tuning = nullptr) {
         instrument_ = instrument;
         hostFs_ = hostSampleRate;
         physFs_ = 2.0 * hostSampleRate;
@@ -121,6 +124,16 @@ public:
         // Les Paul: 12" fretboard radius, 3+3 headstock
         if (instrument == InstrumentType::ElectricLesPaulPAF) {
             for (auto& sp : stringParams_) { sp.fretboardRadius = 0.3048; sp.nutToPostLength = 0.08; }
+        }
+        if (tuning) {
+            for (int s = 0; s < kNumStrings; ++s) {
+                auto& sp = stringParams_[s];
+                const int target = std::clamp((*tuning)[s], sp.midiNoteOpen - 7, sp.midiNoteOpen + 4);
+                if (target == sp.midiNoteOpen) continue;
+                sp.midiNoteOpen = target;
+                sp.f0 = midiToHz(target);
+                sp.calibrate();
+            }
         }
         instrumentRadius_ = stringParams_[0].fretboardRadius;
         for (auto& row : latCache_) for (auto& c : row) c = LatCache{};

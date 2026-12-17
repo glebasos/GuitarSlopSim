@@ -36,6 +36,10 @@ target_link_libraries(physguitar_technique_tests PRIVATE physguitar_core)
 add_executable(physguitar_render tools/render_demos.cpp)
 target_link_libraries(physguitar_render PRIVATE physguitar_core)
 
+# Guitar Pro tab tool: parse scan, track info, offline render through the engine
+add_executable(physguitar_tabtool tools/tab_tool.cpp)
+target_link_libraries(physguitar_tabtool PRIVATE physguitar_core)
+
 # Milestone 3A: Real-Time CLAP 1.2.2 DAW Instrument Plugin (PhysicalGuitar.clap)
 add_library(PhysicalGuitar_clap SHARED src/plugin/clap_plugin.cpp)
 target_link_libraries(PhysicalGuitar_clap PRIVATE physguitar_core)
