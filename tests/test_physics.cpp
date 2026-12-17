@@ -11,6 +11,7 @@
 #include <complex>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -101,6 +102,187 @@ std::string fmtSci(double v) {
 bool assertNear(const std::string& label, bool cond, const std::string& detail) {
     std::cout << (cond ? "  [PASS] " : "  [FAIL] ") << label << " -- " << detail << "\n";
     return cond;
+}
+
+bool runPaperCalibrationTests(double hostFs, double fs) {
+    bool allPass = true;
+
+    // =========================================================================
+    // TEST 13: 4-Component Multipole Directivity & Perry (2015) / Wright (1996) Calibration
+    // =========================================================================
+    std::cout << "\n[Test 13] 3D Multipole Radiation Efficiency (Perry 2015) & Signed Residual (Wright 1996)\n";
+    {
+        auto body = std::make_unique<AcousticBody>();
+        body->init(InstrumentType::ClassicalSpruce, fs);
+
+        // 13A: Analytical Perry efficiency curve across frequency bands
+        double etaT21 = 0.0, etaT12 = 0.0;
+        double sum600_2000 = 0.0, sum1500_2000 = 0.0;
+        int n600_2000 = 0, n1500_2000 = 0;
+        for (size_t i = 0; i < body->numModes(); ++i) {
+            const auto& m = body->mode(i);
+            const double eta = body->modeRadiationEfficiency(i);
+            if (std::abs(m.freqHz - 229.9) < 2.0) etaT21 = eta;
+            if (std::abs(m.freqHz - 403.5) < 2.0) etaT12 = eta;
+            if (m.freqHz >= 600.0 && m.freqHz <= 2000.0) { sum600_2000 += eta; ++n600_2000; }
+            if (m.freqHz >= 1500.0 && m.freqHz <= 2000.0) { sum1500_2000 += eta; ++n1500_2000; }
+        }
+        const double mean600 = sum600_2000 / std::max(1, n600_2000);
+        const double mean1500 = sum1500_2000 / std::max(1, n1500_2000);
+        const double resSum = body->monopoleResidualSum();
+        allPass &= assertNear(
+            "Perry eta(f) curve & Wright residual sum match measured classical guitar bounds",
+            etaT21 <= 0.12 && etaT12 >= 0.80 && etaT12 <= 0.96 &&
+            mean600 >= 0.03 && mean600 <= 0.12 &&
+            mean1500 >= 0.015 && mean1500 <= 0.05 &&
+            resSum >= 0.24 && resSum <= 1.08,
+            "etaT21=" + std::to_string(etaT21) + ", etaT12=" + std::to_string(etaT12) +
+            ", mean600_2000=" + std::to_string(mean600) + ", mean1500_2000=" + std::to_string(mean1500) +
+            ", sum(G00/m)=" + std::to_string(resSum));
+
+        // 13B: 3D directivity — T(2,1) sideways (+y) vs on-axis front (+x) & LF front (+x) vs rear (-x)
+        body->setVirtualMics({1.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
+        body->reset();
+        const int nDir = 32768;
+        std::vector<double> pFront(nDir), pSide(nDir);
+        std::array<double, AcousticBody::kNumBridgeCh> fAntisym{};
+        fAntisym[0] = -10.0; fAntisym[5] = 10.0; // excite T(2,1) cross-dipole strongly
+        std::array<double, AcousticBody::kNumBridgeCh> fZero{};
+        for (int n = 0; n < nDir; ++n) {
+            body->prepareFreeVelocities();
+            body->finishStep((n == 0) ? fAntisym : fZero, pFront[n], pSide[n]);
+        }
+        const double t21Front = magAtHz(pFront, fs, 229.9);
+        const double t21Side  = magAtHz(pSide,  fs, 229.9);
+
+        body->setVirtualMics({1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0});
+        body->reset();
+        std::vector<double> pFrontLF(nDir), pRearLF(nDir);
+        std::array<double, AcousticBody::kNumBridgeCh> fSym{};
+        for (int s = 0; s < kNumStrings; ++s) fSym[s] = 5.0;
+        for (int n = 0; n < nDir; ++n) {
+            body->prepareFreeVelocities();
+            body->finishStep((n == 0) ? fSym : fZero, pFrontLF[n], pRearLF[n]);
+        }
+        const double lfFront = magAtHz(pFrontLF, fs, 182.6);
+        const double lfRear  = magAtHz(pRearLF,  fs, 182.6);
+        allPass &= assertNear(
+            "3D directivity: T(2,1) radiates strongly sideways (+y > +x) & LF T(1,1)_2 radiates stronger in front (+x > -x)",
+            t21Side > 2.5 * t21Front && lfFront > 1.25 * lfRear,
+            "T(2,1) side/front=" + std::to_string(t21Side / std::max(1e-15, t21Front)) +
+            ", T(1,1)_2 front/rear=" + std::to_string(lfFront / std::max(1e-15, lfRear)));
+    }
+
+    // =========================================================================
+    // TEST 14: Calibrated Dreadnought LF Triplet (SPD, Anti-Wolf Detuning & Active Back)
+    // =========================================================================
+    std::cout << "\n[Test 14] Calibrated Dreadnought LF Triplet (Meyer 1983 / Nicoletti 2022)\n";
+    {
+        auto dread = std::make_unique<AcousticBody>();
+        dread->init(InstrumentType::AcousticDreadnought, fs);
+        auto lf = dread->lowFreqTriplet();
+        const bool spd = lf.isStiffnessSPD();
+        lf.reset();
+        const int nImp = 65536;
+        std::vector<double> ir(nImp, 0.0);
+        for (int n = 0; n < nImp; ++n) {
+            lf.prepareFree();
+            lf.finishStep((n == 0) ? 100.0 : 0.0);
+            ir[n] = lf.v[0];
+        }
+        const double f1 = findPeakHz(ir, fs, 95.7, 12.0);
+        const double f2 = findPeakHz(ir, fs, 178.0, 15.0);
+        const double f3 = findPeakHz(ir, fs, 213.4, 15.0);
+        auto distCents = [](double fHz) {
+            double midi = 69.0 + 12.0 * std::log2(fHz / 440.0);
+            return std::abs(midi - std::round(midi)) * 100.0;
+        };
+        const double c1 = distCents(f1), c2 = distCents(f2), c3 = distCents(f3);
+        const double st32 = 12.0 * std::log2(f3 / f2);
+        allPass &= assertNear(
+            "Dreadnought triplet SPD, detuned >25c/>20c from semitones, non-octave f2/f1, ~3 st active back",
+            spd && c1 > 25.0 && c2 > 20.0 && c3 > 20.0 &&
+            std::abs(f2 / f1 - 2.0) > 0.08 && st32 >= 2.5 && st32 <= 3.8,
+            "f1=" + std::to_string(f1) + " Hz (" + std::to_string(c1) + "c), f2=" +
+            std::to_string(f2) + " Hz (" + std::to_string(c2) + "c), f3=" +
+            std::to_string(f3) + " Hz (" + std::to_string(c3) + "c, +" + std::to_string(st32) + " st)");
+    }
+
+    // =========================================================================
+    // TEST 15: ElectricPath ZDF Treble Bleed, Amp Hi/Lo Input & Pole Offset (Lahdevaara 2014)
+    // =========================================================================
+    std::cout << "\n[Test 15] ElectricPath ZDF Treble Bleed, Amp Hi/Lo Load & Pole Offset\n";
+    {
+        auto ep = std::make_unique<ElectricPath>();
+        ep->init(InstrumentType::ElectricStrat, fs);
+        ep->setKnobs(0.5, 1.0); // Rolled-back volume -> cable Ccab rolls off 4 kHz
+        const double mNoBleed = ep->circuitMagnitudeAtHz(4000.0);
+        ep->setTrebleBleedPf(680.0);
+        const double mBleed = ep->circuitMagnitudeAtHz(4000.0);
+        const double bleedGainDb = 20.0 * std::log10(mBleed / std::max(1e-15, mNoBleed));
+
+        // Amp Hi (1 MOhm) vs Lo (68 kOhm) resonant peak damping
+        ep->setTrebleBleedPf(0.0);
+        ep->setKnobs(1.0, 1.0);
+        const double mHi = ep->circuitMagnitudeAtHz(3900.0);
+        ep->setAmpInputOhms(68.0e3);
+        const double mLo = ep->circuitMagnitudeAtHz(3900.0);
+        const double loDropDb = 20.0 * std::log10(mHi / std::max(1e-15, mLo));
+
+        // Pole lateral offset breaks horizontal frequency-doubling symmetry
+        const auto& pu = ep->pickup(0);
+        double dwOff = 0.0;
+        const double wOff = ElectricPath::lateralWeight(pu, 1.0e-3, dwOff);
+        const int nSin = 16384;
+        std::vector<double> emfHOff(nSin);
+        for (int n = 0; n < nSin; ++n) {
+            double t = n / fs;
+            double y = 1.0e-3 * std::sin(kTwoPi * 200.0 * t);
+            double v = 1.0e-3 * kTwoPi * 200.0 * std::cos(kTwoPi * 200.0 * t);
+            emfHOff[n] = ElectricPath::computeStringEmfBent(pu, 0.0, 0.0, y, v, wOff, dwOff, 0.0, 1.0);
+        }
+        const double h1Off = magAtHz(emfHOff, fs, 200.0);
+        const double h2Off = magAtHz(emfHOff, fs, 400.0);
+
+        allPass &= assertNear(
+            "Treble bleed restores 4 kHz at vol=0.5 (+3 dB), Lo 68k jack damps peak, 1 mm pole offset restores H f1",
+            bleedGainDb > 3.0 && loDropDb > 2.5 && h1Off > 0.2 * h2Off,
+            "bleedGain@4k=" + std::to_string(bleedGainDb) + " dB, loJackDrop=" +
+            std::to_string(loDropDb) + " dB, H_f1/f2@1mm=" + std::to_string(h1Off / std::max(1e-15, h2Off)));
+    }
+
+    // =========================================================================
+    // TEST 16: Carruth Longitudinal Calibration & Tangmongkollert B3->E2 Sympathetic Test
+    // =========================================================================
+    std::cout << "\n[Test 16] Carruth Longitudinal Pitch Calibration & B3->E2 Sympathetic Resonance\n";
+    {
+        auto cl = makeClassicalNylonSet();
+        auto ac = makeAcousticSteelSet();
+        constexpr double carruthCl[6] = {596.0, 780.0, 1020.0, 1700.0, 1858.0, 2414.0};
+        constexpr double carruthAc[6] = {1425.0, 1540.0, 1825.0, 2290.0, 3860.0, 3823.0};
+        double maxErrPct = 0.0;
+        for (int s = 0; s < 6; ++s) {
+            maxErrPct = std::max(maxErrPct, 100.0 * std::abs(cl[s].longitudinalFundHz() - carruthCl[s]) / carruthCl[s]);
+            maxErrPct = std::max(maxErrPct, 100.0 * std::abs(ac[s].longitudinalFundHz() - carruthAc[s]) / carruthAc[s]);
+        }
+
+        // Tangmongkollert (2025): plucking open B3 (247 Hz, string 4) sympathetically excites
+        // untouched open low E2 (string 0, 3rd harmonic = 247.2 Hz) through the coupled bridge!
+        auto eng = std::make_unique<GuitarEngine>();
+        eng->init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
+        eng->pluckString(4, makePluckPreset(PluckStyle::FingerNail, 0.9, 0.82, true));
+        for (int i = 0; i < static_cast<int>(hostFs * 0.4); ++i) {
+            double l = 0.0, r = 0.0;
+            eng->stepHostSample(l, r);
+        }
+        const double eSympE2 = eng->stringEnergy(0) - 1.0e-4;
+        allPass &= assertNear(
+            "Longitudinal f_L1 within 5% of Carruth measurements & B3 pluck excites E2 3rd-harmonic sympathy",
+            maxErrPct < 5.0 && eSympE2 > 1e-10,
+            "maxLongErr=" + std::to_string(maxErrPct) + "%, E_symp_E2=" + fmtSci(eSympE2) + " J");
+    }
+
+    return allPass;
 }
 
 } // namespace
@@ -705,6 +887,8 @@ int main() {
                               failedCases == 0 && maxPeakAll > 1e-3 && maxPeakAll < 1e5,
                               "failedCases=" + std::to_string(failedCases) + ", maxPeak=" + std::to_string(maxPeakAll));
     }
+
+    allPass &= runPaperCalibrationTests(hostFs, fs);
 
     std::cout << "\n===============================================================\n";
     std::cout << (allPass ? "ALL MILESTONE 1, 2 & 3 PHYSICS TESTS PASSED!\n" : "SOME TESTS FAILED!\n");

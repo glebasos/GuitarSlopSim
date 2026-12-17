@@ -323,12 +323,26 @@ public:
         tap_.active = true;
     }
 
+    // Acoustic 3D virtual microphone placement (Perry coordinates: +x front, +y treble, +z neck)
+    void setVirtualMics(Vec3 leftPos, Vec3 rightPos) {
+        acousticBody_.setVirtualMics(leftPos, rightPos);
+    }
+
     // Electric-specific controls
     void setPickupSelector(ElectricPath::PickupSelector sel) {
         electricPath_.setSelector(sel);
     }
     void setElectricKnobs(double volume01, double tone01) {
         electricPath_.setKnobs(volume01, tone01);
+    }
+    void setElectricTrebleBleedPf(double pf) {
+        electricPath_.setTrebleBleedPf(pf);
+    }
+    void setElectricAmpInputOhms(double ohms) {
+        electricPath_.setAmpInputOhms(ohms);
+    }
+    void setElectricPoleOffsetY(double meters) {
+        electricPath_.setPoleOffsetY(meters);
     }
 
     // Advance one HOST sample (runs 2 internal 96 kHz physics steps + anti-aliased decimation)
@@ -380,13 +394,21 @@ public:
         const auto& G = isElectric_ ? electricPath_.bridgeMobility() : acousticBody_.bridgeMobility();
         vFreeB = isElectric_ ? electricPath_.prepareFreeVelocities() : acousticBody_.prepareFreeVelocities();
 
-        // 3. Saddle break-angle forcing Delta_T sin(psi) on the vertical body channel. It is an
-        //    open-loop body load (no reaction in the string's tension potential), but it is applied
-        //    INSIDE the joint solve so the kinematic constraint still holds exactly.
+        // 3. Saddle break-angle forcing Delta_T sin(psi) on the vertical body channel, PLUS
+        //    longitudinal bridge-rocking torque force Delta_T * (h_saddle / w_bridge) on acoustic
+        //    longitudinal-dipole modes (Carruth String Theory pp. 16-17). Both are gated by
+        //    enableBreakAngle_ so disabling break-angle forcing preserves exact passivity (Test 10).
         std::array<double, kNumBridgeCh> fBreak{};
+        double fRockTotal = 0.0;
         bool bodyLoad = false;
         if (enableBreakAngle_) {
-            for (int s = 0; s < kNumStrings; ++s) fBreak[s] = deltaT[s] * std::sin(stringParams_[s].breakAngleRad);
+            constexpr double kBridgeWidthM = 0.030; // ~30 mm classical/acoustic bridge depth
+            for (int s = 0; s < kNumStrings; ++s) {
+                fBreak[s] = deltaT[s] * std::sin(stringParams_[s].breakAngleRad);
+                if (!isElectric_) {
+                    fRockTotal += deltaT[s] * (stringParams_[s].saddleHeightM / kBridgeWidthM);
+                }
+            }
             bodyLoad = true;
         }
         // Percussive body tap: external open-loop load on the V channels (same path as fBreak)
@@ -471,7 +493,7 @@ public:
 
         // 6. Advance output path
         if (!isElectric_) {
-            acousticBody_.finishStep(fBody, outL, outR);
+            acousticBody_.finishStep(fBody, fRockTotal, outL, outR);
         } else {
             electricPath_.finishBridgeStep(fBody);
             double vEmfTotal = 0.0;
@@ -515,10 +537,10 @@ public:
                     }
                     // Ferromagnetic string core area scaling (wound strings have slightly stronger magnetic signature)
                     double magScale = 0.75 + 0.50 * (stringParams_[s].coreRadius / 0.216e-3);
-                    // Bent string: static lateral offset across the pole row (level dip + broken H symmetry)
+                    // Bent string / static pole misalignment: lateral offset across the pole row
                     const auto& a = art(s);
                     const double xPu = pu.posNorm * stringParams_[s].length;
-                    const double yB = (a.lateralDisplacement() > 0.0) ? a.lateralOffsetAt(xPu) : 0.0;
+                    const double yB = ((a.lateralDisplacement() > 0.0) ? a.lateralOffsetAt(xPu) : 0.0) + pu.poleOffsetY;
                     const double vB = a.lateralOffsetVelAt(xPu);
                     if (yB != 0.0 || vB != 0.0) {
                         // The offset only changes at control rate: re-evaluate the pole-row profile on change

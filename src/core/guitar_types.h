@@ -56,6 +56,7 @@ struct StringParams {
     double nutAction = 0.5e-3;    // Height above nut/first fret (m)
     double fretCrownHeight = 1.1e-3; // Height of fret crown above fretboard wood (m)
     double breakAngleRad = 0.45;  // Saddle break angle psi (rad) (~26 deg)
+    double saddleHeightM = 0.010; // String height above top plate at saddle (m) — bridge-rocking lever arm (Carruth)
     double maxBendSemitones = 4.0; // CFL sizing headroom
 
     // Expressive-technique geometry (docs/expressive_techniques_research.md). Hand-set model
@@ -103,6 +104,7 @@ struct StringParams {
     }
 
     double waveSpeed() const { return std::sqrt(tension / linearDensity); }
+    double longitudinalFundHz() const { return std::sqrt(axialStiffness / linearDensity) / (2.0 * length); }
     double maxTension() const {
         return tension * std::pow(2.0, maxBendSemitones / 6.0);
     }
@@ -227,6 +229,10 @@ inline std::array<StringParams, kNumStrings> makeAcousticSteelSet() {
         s.actionAt12th = 2.6e-3 - 0.12e-3 * i;
         s.nutAction = 0.55e-3;
         s.breakAngleRad = 0.56; // ~32 deg acoustic saddle
+        s.saddleHeightM = 0.011; // ~11 mm dreadnought saddle height above soundboard
+        // Wound bronze wrap adds ~20-30% axial stiffness over bare core (Carruth measured f_L1 = 1425..2290 Hz)
+        constexpr double woundEa[4] = {38520.0, 28490.0, 23560.0, 20770.0};
+        if (specs[i].wound && i < 4) s.axialStiffness = woundEa[i];
         s.windingPitch = specs[i].wound ? 0.5 * (outerInch[i] * 25.4e-3 - 1.0e-3 * specs[i].coreDiaMm) : 0.0;
         s.nutToPostLength = 0.08;
         s.tailLength = 0.03;           // saddle to bridge pin
@@ -241,13 +247,15 @@ inline std::array<StringParams, kNumStrings> makeClassicalNylonSet() {
     struct Spec {
         const char* name; int midi; double mu; double diaMm; double ea; double ei; bool wound;
     };
+    // EA calibrated to Carruth's rosined-rag longitudinal pitch measurements (D'Addario Pro-Arte:
+    // 596, 780, 1020, 1700, 1858, 2414 Hz — capturing nylon's stress-stiffened modulus "dogleg").
     constexpr Spec specs[6] = {
-        {"E2 (Nylon Wound)", 40, 6.26e-3, 1.12, 3200.0, 8.5e-5, true},
-        {"A2 (Nylon Wound)", 45, 3.55e-3, 0.91, 2800.0, 5.5e-5, true},
-        {"D3 (Nylon Wound)", 50, 2.08e-3, 0.76, 2400.0, 4.0e-5, true},
-        {"G3 (Nylon Plain)", 55, 0.93e-3, 1.02, 3680.0, 2.39e-4, false},
-        {"B3 (Nylon Plain)", 59, 0.59e-3, 0.81, 2320.0, 9.51e-5, false},
-        {"E4 (Nylon Plain)", 64, 0.45e-3, 0.71, 1780.0, 5.61e-5, false},
+        {"E2 (Nylon Wound)", 40, 6.26e-3, 1.12, 3758.0, 8.5e-5, true},
+        {"A2 (Nylon Wound)", 45, 3.55e-3, 0.91, 3650.0, 5.5e-5, true},
+        {"D3 (Nylon Wound)", 50, 2.08e-3, 0.76, 3657.0, 4.0e-5, true},
+        {"G3 (Nylon Plain)", 55, 0.93e-3, 1.02, 4542.0, 2.39e-4, false},
+        {"B3 (Nylon Plain)", 59, 0.59e-3, 0.81, 3442.0, 9.51e-5, false},
+        {"E4 (Nylon Plain)", 64, 0.45e-3, 0.71, 4432.0, 5.61e-5, false},
     };
     std::array<StringParams, kNumStrings> set{};
     for (int i = 0; i < kNumStrings; ++i) {

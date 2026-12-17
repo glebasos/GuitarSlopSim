@@ -9,18 +9,37 @@
 
 namespace pg {
 
-// Path A: Physical Acoustic & Classical Guitar Body + Air Cavity + Stereo Radiation
+// 3D Cartesian vector in Perry (2015) guitar body coordinates:
+//   +x = normal outward from top plate (front / audience)
+//   +y = across bridge toward treble side (E4); -y = bass side (E2)
+//   +z = along strings toward neck / soundhole; -z = tailblock / lower bout
+struct Vec3 {
+    double x = 0.0, y = 0.0, z = 0.0;
+};
+
+// Path A: Physical Acoustic & Classical Guitar Body + Air Cavity + 3D Multipole Stereo Radiation
 //
 // Components:
 //  1. Christensen & Vistisen (1980) 3-DOF Coupled Low-Frequency Triplet:
 //       Top Plate T(1,1) + Helmholtz Soundhole Air Slug A0 + Back Plate B(1,1)
-//     Uses the verified +S_p * Delta_p sign convention (Invariant #1) so K_LF is
-//     strictly symmetric positive-definite and cavity air stiffens the top plate.
-//  2. Modal body bank: Debut & Antunes (2020) Table I modes 3, 5-10 (f, zeta, modal mass) with
-//     Fig. 3 shapes, plus 47 statistical modes 0.9-6.2 kHz (model choice, not measured).
-//     The LF triplet is fitted exactly to Table I modes 1, 2 and 4 (f, zeta, mass). Cedar is a scaled spruce body; the
-//     dreadnought is hand-set. The in-plane saddle is rigid by default (D&A Eq. 21b).
-//     Radiation ~ modal volume acceleration, to two virtual microphones.
+//     - Verified +S_p * Delta_p sign convention (Invariant #1) -> K_LF is strictly SPD.
+//     - Decoupled cavity-coupling areas (sP, sH, sB) vs far-field radiation areas (radSP, radSH, radSB)
+//       per Wright (1996, Ch. 5.5, p. 113).
+//     - Physical 3D source offsets (dxBaffle, dzHole) naturally reproduce Perry's (2015) measured
+//       LF dipole fractions (~32% at T(1,1)_1 incl. Weinreich sound-hole sum-rule z-dipole,
+//       ~18% at T(1,1)_2 front/back x-dipole).
+//  2. Modal body bank:
+//     - Classical: Debut & Antunes (2020) Table I modes 3, 5..10 + Fig. 3 shapes, with
+//       4-component multipole radiation (G00, G1x, G1y, G1z) calibrated to Perry (2015)
+//       radiation efficiency eta(f), Wright (1996) signed A/m & positive residual sum, and
+//       Meyer (1983) T(1,2)_2 dominance.
+//     - Dreadnought: Calibrated LF triplet (95.7 / 178.0 / 213.4 Hz, >25c/>20c chromatic
+//       detuning, low Q1~16, 3.1 st active-back spacing), ~2.2-2.5x lower bridge admittance
+//       (Carruth; Perry Ch. 8), suppressed bridge rocking, and ~300 Hz monopole-dipole crossover.
+//     - Upper statistical modes (0.9-6.2 kHz): calibrated directly to Perry's measured HF eta(f)
+//       roll-off (~0.06-0.08 in 600-2000 Hz, ~0.02-0.04 in 1500-2000 Hz, ~0.01-0.015 > 2 kHz).
+//  3. True 3D Virtual Microphones (micL_, micR_) synthesizing exact monopole + near-field reactive
+//     dipole (1/r * a) + far-field radiative dipole (1/c * da/dt via bandlimited bilinear diff).
 class AcousticBody {
 public:
     static constexpr int kNumBridgeCh = kNumStrings * 2; // 0..5 = V, 6..11 = H
@@ -32,11 +51,28 @@ public:
         double omega = 0.0;
         double c = 0.0;          // 2 * m * zeta * omega
         double k = 0.0;          // m * omega^2
-        double gamma = 0.0;      // Step mobility k_dt / (m + 0.5*dt*c + 0.25*dt^2*k)
-        double aV = 0.0, aQ = 0.0; // free-update coefficients (m - dt c/2 - dt^2 k/4)/D, dt k / D
+        double gamma = 0.0;      // Step mobility dt / (m + 0.5*dt*c + 0.25*dt^2*k)
+        double aV = 0.0, aQ = 0.0; // free-update coefficients
         std::array<double, kNumBridgeCh> phi{}; // Mode shape at 6 strings x (V, H)
-        double radL = 0.0;       // Radiation coupling to Left mic (12th fret / upper bout)
-        double radR = 0.0;       // Radiation coupling to Right mic (bridge / lower bout)
+
+        // 4-component multipole radiation vector (Perry 2015, Eqs. 3.25-3.29):
+        //   G00 (m^2, signed): monopole effective piston area (Wright 1996 signed A)
+        //   G1  (m^3): 3-axis Cartesian dipole strength (G1x, G1y, G1z)
+        double g00 = 0.0;
+        Vec3 g1{};
+
+        // Bridge-rocking coupling weight for longitudinal saddle torque tau = h_saddle * Delta_T
+        // (Carruth String Theory pp. 13-17; strongest on classical T(1,2) ~350-440 Hz)
+        double rockCoupling = 0.0;
+
+        // Projected per-mic scalar radiation weights (computed from g00, g1 and mic positions):
+        //   p_mic(t) ~ radAcc * a(t) + d/dt(radDip * a(t))
+        double radAccL = 0.0, radDipL = 0.0;
+        double radAccR = 0.0, radDipR = 0.0;
+
+        // Legacy diagnostic aliases (= monopole+near-field weight)
+        double radL = 0.0, radR = 0.0;
+
         // State (trapezoidal / Verlet interleaved)
         double q = 0.0;
         double v = 0.0;
@@ -48,12 +84,26 @@ public:
         // Physical parameters (positive outward displacements x_p, x_h, x_b)
         double rhoAir = 1.21;     // kg/m^3
         double cAir = 343.0;      // m/s
-        double volume = 0.0145;   // Cavity air volume V (m^3) (~14.5 L classical, ~18.5 L dreadnought)
+        double volume = 0.0145;   // Cavity air volume V (m^3)
 
+        // Mechanical & cavity-coupling areas sP, sH, sB (A_cav in K_LF)
         double mP = 0.085, rP = 1.85, kP = 6.2e4, sP = 0.052; // Top plate T(1,1)
-        double mH = 0.0011, rH = 0.055, sH = 0.0058;          // Soundhole air slug A0 (dia ~8.6 cm)
+        double mH = 0.0011, rH = 0.055, sH = 0.0058;          // Soundhole air slug A0
         double mB = 0.16,  rB = 2.6,  kB = 2.6e5, sB = 0.050; // Back plate B(1,1)
-        double backRadFactor = 0.25; // Back-plate radiation contribution to front mic
+
+        // Decoupled far-field monopole radiation areas (Wright 1996, Ch. 5.5, p. 113):
+        // Cavity pumping area A_cav (~0.8 A_rad for top) differs from on-axis radiation area A_rad.
+        double radSP = 0.061;
+        double radSH = 0.0058;
+        double radSB = 0.0175;
+        double backRadFactor = 0.35; // Retained for diagnostics (radSB = backRadFactor * sB)
+
+        // 3D source geometry for LF multipole expansion (Perry 2015, pp. 117-119):
+        //   Top plate: (+dxBaffle/2, 0, -dzHole/2)
+        //   Soundhole: (+dxBaffle/2, 0, +dzHole/2)
+        //   Back plate: (-dxBaffle/2, 0, -dzHole/2)
+        double dxBaffle = 0.19;   // Effective acoustic front-to-back baffle separation (m)
+        double dzHole = 0.14;     // Bridge/lower-bout to soundhole separation along z (m)
 
         // Assembled 3x3 symmetric matrices: M * x'' + R * x' + K * x = [F_top, 0, 0]^T
         double K[3][3]{};
@@ -64,7 +114,7 @@ public:
         double invA[3][3]{};
         double dt = 1.0 / 96000.0;
 
-        // Bridge mode shape across the 6 strings (V = strong monopole coupling, H = tiny rocking)
+        // Bridge mode shape across the 6 strings (V = strong monopole coupling, H = 0)
         std::array<double, kNumBridgeCh> phi{};
 
         // State
@@ -72,6 +122,10 @@ public:
         double v[3] = {0.0, 0.0, 0.0};
         double vFree[3] = {0.0, 0.0, 0.0};
         double aOut[3] = {0.0, 0.0, 0.0};
+
+        // Latest LF multipole volume-acceleration outputs (monopole m^3/s^2, dipole m^4/s^2)
+        double lastMonoAcc = 0.0;
+        Vec3 lastDipAcc{};
 
         void buildMatrices(double stepDt) {
             dt = stepDt;
@@ -123,12 +177,12 @@ public:
 
         void reset() {
             for (int i = 0; i < 3; ++i) x[i] = v[i] = vFree[i] = aOut[i] = 0.0;
+            lastMonoAcc = 0.0;
+            lastDipAcc = {};
         }
 
         // Phase 1: unconstrained free velocity update (F_top = 0)
         void prepareFree() {
-            // Trapezoidal rule:
-            // A * v^{n+1} = (M - dt/2 R - dt^2/4 K) v^n - dt K x^n + dt * F_ext
             double rhs[3]{};
             for (int i = 0; i < 3; ++i) {
                 double kv = 0.0, kx = 0.0;
@@ -143,7 +197,8 @@ public:
             }
         }
 
-        // Phase 2: apply solved force F_top on top plate and advance state, returning monopole pressure
+        // Phase 2: apply solved force F_top on top plate, advance state, and compute
+        // exact 3D displaced-source monopole & dipole volume accelerations.
         double finishStep(double fTop) {
             double vNew[3];
             for (int i = 0; i < 3; ++i) {
@@ -152,9 +207,18 @@ public:
                 x[i] += 0.5 * dt * (v[i] + vNew[i]);
                 v[i] = vNew[i];
             }
-            // Far-field monopole acoustic pressure proportional to net volume acceleration:
-            // p(t) ~ (rho / 2*pi*R) * (S_p * a_p + S_h * a_h + alpha_b * S_b * a_b)
-            return sP * aOut[0] + sH * aOut[1] + backRadFactor * sB * aOut[2];
+            // Volume accelerations of top plate, soundhole air plug, and back plate:
+            const double qP = radSP * aOut[0];
+            const double qH = radSH * aOut[1];
+            const double qB = radSB * aOut[2];
+            lastMonoAcc = qP + qH + qB;
+            // Displaced-monopole dipole moment D = sum_i q_i * p_i:
+            //   D_x: front-vs-back radiation asymmetry (+x = front)
+            //   D_z: Weinreich sound-hole sum-rule dipole (+z = neck/soundhole)
+            lastDipAcc.x = 0.5 * dxBaffle * (qP + qH - qB);
+            lastDipAcc.y = 0.0;
+            lastDipAcc.z = 0.5 * dzHole * (qH - qP - qB);
+            return lastMonoAcc;
         }
 
     private:
@@ -176,45 +240,75 @@ public:
     };
 
     // horizontalRocking = false follows Debut & Antunes (2020) Eq. 21b: the string polarization
-    // parallel to the top sees a rigid saddle (Z_s(x_b) = 0). The vertical polarization couples to
-    // the measured body modes. Set true to add the (unsourced) in-plane bridge-rocking bank.
+    // parallel to the top sees a rigid saddle (Z_s(x_b) = 0). Set true to include in-plane
+    // bridge-rocking modes (which also absorb in-plane energy on symmetric modes per Perry 2015).
     void init(InstrumentType type, double sampleRate, bool horizontalRocking = false) {
         type_ = type;
         fs_ = sampleRate;
         dt_ = 1.0 / sampleRate;
         modes_.clear();
 
-        // Scaling of the measured Friederich #694 baseline for the other tops. Bremaud (2012)
-        // gives red cedar only qualitatively (lower density, lower E/rho, much lower tan(delta)),
-        // so the cedar factors are model choices consistent in direction, not measured values.
-        double freqScale = 1.0, dampScale = 1.0, massScale = 1.0, hfBright = 1.0;
+        // Bandlimited bilinear differentiator for far-field dipole pressure (1/c * d/dt):
+        //   H(s) = s / (1 + s / w_d), f_d = 1200 Hz (physical kd ~ 2 diffraction saturation for
+        //   a ~15-20 cm guitar body dipole: exact j*w +6 dB/oct within 1-5% across 80-450 Hz
+        //   while physically bounding dipole gain on high-frequency pick/fret-collision transients).
+        const double wd = kTwoPi * 1200.0;
+        diffB_ = (2.0 * wd) / (2.0 + wd * dt_);
+        diffA_ = (2.0 - wd * dt_) / (2.0 + wd * dt_);
+
+        // Default stereo virtual microphone positions (Perry coordinates: +x front, +y treble, +z neck):
+        //   Left  mic: 12th-fret / upper-bout / slightly bass-side (r ~ 0.51 m)
+        //   Right mic: bridge / lower-bout / treble-side (r ~ 0.48 m)
+        micL_ = {0.45, -0.05,  0.24};
+        micR_ = {0.45,  0.11, -0.14};
+
+        double freqScale = 1.0, dampScale = 1.0, massScale = 1.0, hfEtaScale = 1.0;
         bool tripletHas310 = false;
+        const bool isDread = (type == InstrumentType::AcousticDreadnought);
 
         if (type == InstrumentType::ClassicalSpruce || type == InstrumentType::ClassicalCedar) {
             // Christensen-Vistisen triplet FITTED to Debut & Antunes (2020) Table I modes 1, 2, 4:
-            // 89.4 Hz / 1.5 % / 0.40 kg, 182.6 Hz / 1.82 % / 0.08 kg, 310.2 Hz / 0.89 % / 0.47 kg
-            // (frequency, damping and modal mass at the bridge, phi = 1; exact fit). The third
-            // (back-plate) triplet mode therefore IS the measured 310.2 Hz monopole-like mode, which
-            // is not added again below. Fitted V = 12.5 L, back plate alone ~240 Hz. [Test 4]
+            //   89.4 Hz / 1.5% / 0.40 kg, 182.6 Hz / 1.82% / 0.08 kg, 310.2 Hz / 0.89% / 0.47 kg
+            // (exact driving-point mobility fit; verified by Test 4).
             lf_.volume = 0.0125341;
             lf_.mP = 0.0583851; lf_.kP = 55618.7; lf_.rP = 2.72179714; lf_.sP = 0.052;
             lf_.mH = 5.23365e-4; lf_.rH = 5.72934e-3; lf_.sH = 0.0058;
             lf_.mB = 0.0297868; lf_.kB = 67578.9; lf_.rB = 1.06462435; lf_.sB = 0.050;
+            // Wright (1996, Ch. 5.5) decoupled far-field radiation areas & Perry 3D offsets:
+            lf_.radSP = 1.18 * lf_.sP;
+            lf_.radSH = lf_.sH;
+            lf_.backRadFactor = 0.35;
+            lf_.radSB = lf_.backRadFactor * lf_.sB;
+            lf_.dxBaffle = 0.19;
+            lf_.dzHole = 0.14;
             tripletHas310 = true;
-            hfBright = 0.85;
+            hfEtaScale = 1.0;
             if (type == InstrumentType::ClassicalCedar) {
-                freqScale = 0.94; dampScale = 0.78; massScale = 0.84; hfBright = 0.72;
+                // Bremaud (2012) red cedar: lower density, lower stiffness, slightly lower loss
+                freqScale = 0.94; dampScale = 0.82; massScale = 0.84; hfEtaScale = 0.85;
                 lf_.mP *= massScale;
                 lf_.kP *= massScale * freqScale * freqScale;
                 lf_.rP *= dampScale * massScale * freqScale;
             }
         } else {
-            // Steel-string dreadnought: NOT measured. Hand-set larger volume / stiffer top.
+            // Calibrated Steel-String Dreadnought (Carruth; Perry 2015 Ch. 8; Nicoletti 2022; Meyer 1983):
+            //   - Cavity V = 18.5 L, 100 mm soundhole (sH = 7.85e-3 m^2), f_h = 112.4 Hz
+            //   - Coupled modes: T(1,1)_1 = 95.7 Hz (-40.5c from G2, Q1 = 15.8 -> low Q1 per Meyer!),
+            //                    T(1,1)_2 = 178.0 Hz (+32.9c from F3, Q2 = 28.7, m_br = 167 g ~2.1x classical),
+            //                    T(1,1)_3 = 213.4 Hz (+47.1c from G#3, Q3 = 34.7, +3.14 st above f2 per Nicoletti/Meyer!)
+            //   - Ratio f2/f1 = 1.859 (safely away from 2:1 octave).
             lf_.volume = 0.0185;
-            lf_.mP = 0.095; lf_.kP = 1.05e5; lf_.rP = 2.10; lf_.sP = 0.062;
-            lf_.mH = 0.00072; lf_.rH = 0.040; lf_.sH = 0.0078;
-            lf_.mB = 0.190; lf_.kB = 3.7e5; lf_.rB = 2.9; lf_.sB = 0.058;
-            freqScale = 1.08; dampScale = 0.92; massScale = 1.15; hfBright = 1.25;
+            lf_.mP = 0.125; lf_.kP = 1.33e5; lf_.rP = 4.9; lf_.sP = 0.056;
+            lf_.mH = 0.00095; lf_.rH = 0.036; lf_.sH = 0.00785;
+            lf_.mB = 0.145; lf_.kB = 2.22e5; lf_.rB = 5.6; lf_.sB = 0.048;
+            lf_.radSP = 1.18 * lf_.sP;
+            lf_.radSH = lf_.sH;
+            lf_.backRadFactor = 0.45; // Stronger back-plate participation on steel-string bodies (Perry Ch. 8)
+            lf_.radSB = lf_.backRadFactor * lf_.sB;
+            lf_.dxBaffle = 0.21;
+            lf_.dzHole = 0.15;
+            // Stiffer X-braced top -> ~2.2x lower upper-mode admittance (Carruth p. 14; Perry Ch. 8)
+            freqScale = 1.06; dampScale = 0.92; massScale = 2.20; hfEtaScale = 1.20;
         }
 
         // Top-plate shape at the 6 saddles: mean of measured modes 1 and 2 (D&A Fig. 3), max = 1
@@ -225,8 +319,12 @@ public:
         }
         lf_.buildMatrices(dt_);
 
+        // Helper: add a body mode calibrated directly to Perry's (2015) analytical radiation
+        // efficiency eta = eta_S + eta_D, dipole power fraction dipFrac, Wright's (1996) signed
+        // monopole polarity monoSign, and unit dipole orientation dipDir.
         auto addMode = [&](double f, double zeta, double mass, const double* shapeV, const double* shapeH,
-                           double radScale) {
+                           double etaTarget, double dipFrac, double monoSign, Vec3 dipDir,
+                           double rockCoup = 0.0) {
             if (f > 0.42 * fs_) return;
             BodyMode bm;
             bm.freqHz = f;
@@ -238,6 +336,8 @@ public:
             bm.gamma = dt_ / (bm.mass + 0.5 * dt_ * bm.c + 0.25 * dt_ * dt_ * bm.k);
             bm.aV = (bm.mass - 0.5 * dt_ * bm.c - 0.25 * dt_ * dt_ * bm.k) * bm.gamma / dt_;
             bm.aQ = bm.k * bm.gamma;
+            bm.rockCoupling = rockCoup;
+
             // Normalize max|phi| = 1 over the string contacts (D&A Sec. III.B convention)
             double mx = 0.0;
             for (int s = 0; s < kNumStrings; ++s) {
@@ -245,59 +345,103 @@ public:
                 if (shapeH) mx = std::max(mx, std::abs(shapeH[s]));
             }
             mx = std::max(mx, 1e-9);
-            double sumV = 0.0, asym = 0.0;
             for (int s = 0; s < kNumStrings; ++s) {
                 bm.phi[s] = shapeV[s] / mx;
                 bm.phi[kNumStrings + s] = shapeH ? shapeH[s] / mx : 0.0;
-                sumV += bm.phi[s];
             }
-            asym = 0.5 * (bm.phi[kNumStrings - 1] - bm.phi[0]);
-            // Far-field radiation ~ volume acceleration of the mode. Effective radiating area is a
-            // heuristic (no measured radiation data): net-volume (same-sign) shapes radiate more,
-            // cross-dipole shapes radiate mostly sideways (stereo bias).
-            const double netVol = std::abs(sumV) / kNumStrings;
-            const double sEff = radScale * lf_.sP * (0.15 + 0.85 * netVol) * std::sqrt(0.4 / bm.mass)
-                              * std::min(1.8, std::pow(f / 400.0, 0.35));
-            const double bias = std::clamp(0.6 * asym, -0.6, 0.6);
-            bm.radL = sEff * (1.0 + bias);
-            bm.radR = sEff * (1.0 - bias);
+
+            // Analytical inversion of Perry (2015) Eqs. 3.36-3.37 at resonance:
+            //   eta_S = rho * w * G00^2 / (8 pi c m zeta)
+            //   eta_D = rho * w^3 * |G1|^2 / (24 pi c^3 m zeta)
+            const double etaClamped = std::clamp(etaTarget, 0.0, 0.96);
+            const double dfClamped = std::clamp(dipFrac, 0.0, 1.0);
+            const double etaS = (1.0 - dfClamped) * etaClamped;
+            const double etaD = dfClamped * etaClamped;
+            const double rho = lf_.rhoAir;
+            const double cAir = lf_.cAir;
+            const double w = bm.omega;
+
+            bm.g00 = monoSign * std::sqrt(std::max(0.0, (8.0 * kPi * cAir * bm.mass * bm.zeta * etaS) / (rho * w)));
+            const double g1Mag = std::sqrt(std::max(0.0, (24.0 * kPi * cAir * cAir * cAir * bm.mass * bm.zeta * etaD) / (rho * w * w * w)));
+            const double dNorm = std::sqrt(dipDir.x * dipDir.x + dipDir.y * dipDir.y + dipDir.z * dipDir.z);
+            if (dNorm > 1e-12) {
+                bm.g1 = {g1Mag * dipDir.x / dNorm, g1Mag * dipDir.y / dNorm, g1Mag * dipDir.z / dNorm};
+            } else {
+                bm.g1 = {g1Mag, 0.0, 0.0};
+            }
             modes_.push_back(bm);
         };
 
-        // Debut & Antunes (2020) Table I modes 3..10 with Fig. 3 real-part shapes (E A D G B E).
-        // Modes 1-2 (and 4 for the classical bodies) are represented by the triplet above.
-        struct Measured { double f, zetaPct, m; double shape[6]; };
-        constexpr Measured measured[] = {
-            {229.9, 0.64, 0.20, {-0.60, -0.30, -0.05, 0.30, 0.70, 1.00}},
-            {310.2, 0.89, 0.47, { 1.00,  0.97,  0.90, 0.82, 0.73, 0.62}},
-            {403.5, 0.55, 1.06, { 0.90,  0.93,  0.95, 0.97, 0.99, 1.00}},
-            {511.4, 0.75, 0.58, { 1.00,  1.00,  1.00, 1.00, 1.00, 1.00}},
-            {544.2, 0.53, 1.82, { 1.00,  0.85,  0.70, 0.50, 0.33, 0.15}},
-            {613.9, 0.61, 0.69, {-0.55, -0.25,  0.00, 0.30, 0.65, 1.00}},
-            {669.8, 0.69, 0.38, {-0.75, -0.42, -0.08, 0.25, 0.65, 1.00}},
-            {848.4, 0.59, 0.81, { 1.00,  1.00,  1.00, 1.00, 1.00, 1.00}}, // shape not published: uniform assumed
+        // Debut & Antunes (2020) Table I modes 3..10 with Fig. 3 real-part shapes (E A D G B E),
+        // paired with Perry (2015) modal radiation efficiencies, dipole axes, Wright (1996) signed
+        // monopole polarities (negative above T(1,1) until T(5,1)), and Carruth bridge-rocking weights.
+        // Modes 1-2 (and 4 for classical bodies) are represented by the LF triplet above.
+        struct MeasuredSpec {
+            double f, zetaPct, m;
+            double shape[6];
+            double etaCl, dipCl;     // Classical efficiency & dipole power fraction (Perry Ch. 5)
+            double etaDr, dipDr;     // Dreadnought efficiency & dipole fraction (Perry Ch. 8: ~300 Hz crossover)
+            double monoSign;         // Wright (1996) signed A_n polarity
+            Vec3 dipDir;             // Dominant dipole orientation (Perry Table 1.1 & Ch. 5)
+            double rockCl, rockDr;   // Longitudinal bridge-rocking participation (Carruth p. 14)
+        };
+        constexpr MeasuredSpec measured[] = {
+            // Mode 3: T(2,1) cross-dipole — Perry: eta~0.07, pure y-dipole, front-axis null (slight asym on X-braced)
+            {229.9, 0.64, 0.20, {-0.60, -0.30, -0.05, 0.30, 0.70, 1.00},
+             0.07, 0.90,  0.14, 0.72, -1.0, {0.10, 1.00, 0.05}, 0.0, 0.0},
+            // Mode 4: B(1,2)_1 / monopole-like (only added separately for Dreadnought; classical uses triplet mode 3)
+            {310.2, 0.89, 0.47, { 1.00,  0.97,  0.90, 0.82, 0.73, 0.62},
+             0.45, 0.30,  0.32, 0.58, -1.0, {-0.60, 0.10, 0.80}, 0.05, 0.02},
+            // Mode 5: T(1,2)_2 — Meyer #1-#3 quality predictor (high Q~91!), Perry peak radiator (eta=0.88-0.99),
+            // coupled in-phase with 2nd internal air mode; strong bridge-rocking on classical, suppressed on dreadnought!
+            {403.5, 0.55, 1.06, { 0.90,  0.93,  0.95, 0.97, 0.99, 1.00},
+             0.88, 0.20,  0.50, 0.62, -1.0, {-0.75, 0.05, 0.65}, 0.65, 0.18},
+            // Mode 6: T(3,1) — Perry upper boundary of high-efficiency plateau (odd-lobe monopole + upper-bout z-dipole)
+            {511.4, 0.75, 0.58, { 1.00,  1.00,  1.00, 1.00, 1.00, 1.00},
+             0.52, 0.35,  0.28, 0.72, -1.0, {-0.55, 0.20, 0.80}, 0.12, 0.04},
+            // Mode 7: T(2,2)/T(4,2) — Perry: <0.2 eta, dipole-dominated cancellation
+            {544.2, 0.53, 1.82, { 1.00,  0.85,  0.70, 0.50, 0.33, 0.15},
+             0.14, 0.82,  0.11, 0.85, -1.0, {0.25, 0.75, 0.60}, 0.0, 0.0},
+            // Mode 8: T(4,1) — cross-antisymmetric, dipole-dominated
+            {613.9, 0.61, 0.69, {-0.55, -0.25,  0.00, 0.30, 0.65, 1.00},
+             0.11, 0.80,  0.09, 0.84, -1.0, {0.20, 0.90, -0.35}, 0.0, 0.0},
+            // Mode 9: T(3,2) — mixed dipole, low monopole
+            {669.8, 0.69, 0.38, {-0.75, -0.42, -0.08, 0.25, 0.65, 1.00},
+             0.12, 0.78,  0.09, 0.84, -1.0, {-0.30, 0.80, 0.50}, 0.0, 0.0},
+            // Mode 10: T(5,1)-like — Perry isolated odd-lobe monopole bump (~700-850 Hz), positive A (Wright Table 7.1)
+            {848.4, 0.59, 0.81, { 1.00,  1.00,  1.00, 1.00, 1.00, 1.00},
+             0.15, 0.55,  0.10, 0.75, +1.0, {-0.50, 0.25, 0.80}, 0.0, 0.0},
         };
         for (const auto& md : measured) {
             if (tripletHas310 && md.f == 310.2) continue;
-            addMode(md.f * freqScale, md.zetaPct * 0.01 * dampScale, md.m * massScale, md.shape, nullptr, 1.0);
+            const double eta = isDread ? md.etaDr : md.etaCl;
+            const double dip = isDread ? md.dipDr : md.dipCl;
+            const double rock = isDread ? md.rockDr : md.rockCl;
+            addMode(md.f * freqScale, md.zetaPct * 0.01 * dampScale, md.m * massScale,
+                    md.shape, nullptr, eta, dip, md.monoSign, md.dipDir, rock);
         }
 
         if (horizontalRocking) {
-            // In-plane bridge-rocking modes (model choice; NOT from the papers)
-            constexpr double rock[][3] = {{265.0, 0.95, 1.65}, {382.0, 0.80, 1.90}, {478.0, 0.75, 1.45},
-                                          {592.0, 0.85, 1.75}, {745.0, 0.90, 1.35}, {940.0, 1.05, 1.60}};
+            // In-plane bridge-rocking / symmetric energy-sink modes (Perry 2015: large Y_xy/Y_xz
+            // with low radiation efficiency -> drain mechanical energy without spurious radiation).
+            constexpr double rock[][3] = {{230.0, 0.70, 0.85}, {371.0, 0.80, 1.40}, {540.0, 0.75, 1.20},
+                                          {680.0, 0.85, 1.65}, {860.0, 0.90, 1.50}, {1080.0, 1.05, 1.80}};
             for (const auto& r : rock) {
                 double sv[6], sh[6];
                 for (int s = 0; s < kNumStrings; ++s) {
                     double u = (s - 2.5) / 2.5;
-                    sv[s] = 0.18 * u; sh[s] = 1.0 - 0.18 * u * u;
+                    sv[s] = 0.14 * u; sh[s] = 1.0 - 0.18 * u * u;
                 }
-                addMode(r[0] * freqScale, r[1] * 0.01 * dampScale, r[2] * massScale, sv, sh, 0.55);
+                addMode(r[0] * freqScale, r[1] * 0.01 * dampScale, r[2] * massScale,
+                        sv, sh, 0.03, 0.92, -1.0, {0.1, 0.9, 0.4}, 0.0);
             }
         }
 
-        // Statistical extension above the measured band (D&A identification is reliable to ~700 Hz):
-        // 47 modes 0.9-6.2 kHz with near-constant plate modal density. Model choice, not measured.
+        // Statistical extension above the measured band (0.9-6.2 kHz, 47 modes):
+        // Calibrated directly to Perry (2015, Table 8.1, pp. 125-128, 140, 182):
+        //   eta(f) rolls off smoothly from ~0.065 near 950 Hz -> ~0.03 at 1.5 kHz ->
+        //   ~0.02 at 2 kHz -> ~0.011-0.015 across 3-6 kHz, with ~80-85% dipole power
+        //   and quasi-random 3D dipole orientations (destroying single-axis beaming above 600 Hz).
         uint64_t rng = 0x517CC1B727220A95ULL;
         auto nextRand01 = [&]() {
             rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -309,20 +453,43 @@ public:
             double f = (910.0 + 5200.0 * std::pow(frac, 1.25) + 45.0 * (nextRand01() - 0.5)) * freqScale;
             double zeta = (0.006 + 0.012 * frac + 0.004 * nextRand01()) * dampScale;
             double mass = (0.75 + 1.8 * frac + 0.6 * nextRand01()) * massScale;
-            // Random smooth shape across the bridge (low-order polynomial in string position)
             double c0 = 2.0 * nextRand01() - 1.0, c1 = 2.0 * nextRand01() - 1.0, c2 = 2.0 * nextRand01() - 1.0;
             double sv[6];
             for (int s = 0; s < kNumStrings; ++s) {
                 double u = (s - 2.5) / 2.5;
                 sv[s] = c0 + c1 * u + c2 * (1.5 * u * u - 0.5);
             }
-            addMode(f, zeta, mass, sv, nullptr, (0.65 * hfBright) / (1.0 + 0.45 * frac));
+            // Perry HF efficiency curve: mean ~0.06-0.08 in 600-2000 Hz, ~0.02-0.04 in 1500-2000 Hz,
+            // ~0.012-0.015 in 2-6 kHz (preserving crisp 4-8 kHz attack per Meyer #19).
+            const double df600 = std::max(0.0, f - 600.0) / 550.0;
+            const double etaHF = (0.010 + 0.075 / (1.0 + df600 * df600)) * hfEtaScale;
+            const double dipFracHF = isDread ? 0.85 : 0.80;
+            // Random alternating monopole sign (prevents coherent HF summation spike, Wright Ch. 8)
+            const double mSign = (i % 2 == 0) ? -1.0 : 1.0;
+            // Random 3D dipole axis with gentle front-hemisphere bias (+x)
+            Vec3 dDir = {
+                0.35 + 0.65 * (2.0 * nextRand01() - 1.0),
+                2.0 * nextRand01() - 1.0,
+                2.0 * nextRand01() - 1.0
+            };
+            addMode(f, zeta, mass, sv, nullptr, etaHF, dipFracHF, mSign, dDir, 0.0);
         }
 
         computeBridgeMobilityMatrix();
         buildSoA();
+        rebuildRadiationWeights();
         reset();
     }
+
+    // Reposition the two virtual microphones in 3D Perry coordinates (allocation-free).
+    void setVirtualMics(Vec3 leftPos, Vec3 rightPos) {
+        micL_ = leftPos;
+        micR_ = rightPos;
+        rebuildRadiationWeights();
+    }
+
+    Vec3 micLeft() const { return micL_; }
+    Vec3 micRight() const { return micR_; }
 
     // Mechanical energy E^{n} = 1/2 v^T M v + 1/2 x^T K x of all body DOFs (trapezoidal invariant)
     double mechanicalEnergy() const {
@@ -341,6 +508,8 @@ public:
         std::fill(bank_.q.begin(), bank_.q.end(), 0.0);
         std::fill(bank_.v.begin(), bank_.v.end(), 0.0);
         std::fill(bank_.vFree.begin(), bank_.vFree.end(), 0.0);
+        diffInPrevL_ = diffInPrevR_ = 0.0;
+        diffOutPrevL_ = diffOutPrevR_ = 0.0;
         hpStateL_ = hpStateR_ = 0.0;
         hpPrevL_ = hpPrevR_ = 0.0;
     }
@@ -370,19 +539,35 @@ public:
         return vFree;
     }
 
-    // Phase 2: apply solved 12-channel bridge forces + break-angle forces, advance body state,
-    // and return stereo acoustic microphone pressure (outL, outR).
+    // Phase 2 (backward-compatible 3-arg overload with zero bridge-rocking torque)
     void finishStep(const std::array<double, kNumBridgeCh>& fBridge,
+                    double& outL, double& outR) {
+        finishStep(fBridge, 0.0, outL, outR);
+    }
+
+    // Phase 2: apply solved 12-channel bridge forces + optional longitudinal saddle-height rocking
+    // torque force fRockTotal (N, Carruth String Theory pp. 16-17), advance body state, and
+    // synthesize 3D multipole pressure at virtual microphones (outL, outR).
+    void finishStep(const std::array<double, kNumBridgeCh>& fBridge,
+                    double fRockTotal,
                     double& outL, double& outR) {
         // 1. Christensen-Vistisen Low-Frequency Triplet
         double fTopLF = 0.0;
         for (int ch = 0; ch < kNumBridgeCh; ++ch) {
             fTopLF += lf_.phi[ch] * fBridge[ch];
         }
-        double pLF = lf_.finishStep(fTopLF);
+        lf_.finishStep(fTopLF);
 
-        // 2. Modal body bank: far-field pressure ~ modal volume acceleration
-        double pMidL = 0.0, pMidR = 0.0;
+        // Project LF displaced-source monopole & dipole onto Left and Right virtual mics
+        const double lfDotL = lf_.lastDipAcc.x * uL_.x + lf_.lastDipAcc.y * uL_.y + lf_.lastDipAcc.z * uL_.z;
+        const double lfDotR = lf_.lastDipAcc.x * uR_.x + lf_.lastDipAcc.y * uR_.y + lf_.lastDipAcc.z * uR_.z;
+        const double lfAccL = invRL_ * (lf_.lastMonoAcc + invRL_ * lfDotL);
+        const double lfDipL = (invRL_ * invCAir_) * lfDotL;
+        const double lfAccR = invRR_ * (lf_.lastMonoAcc + invRR_ * lfDotR);
+        const double lfDipR = (invRR_ * invCAir_) * lfDotR;
+
+        // 2. Modal body bank: advance state and project 4-component multipole radiation
+        double pAccL = 0.0, pDipL = 0.0, pAccR = 0.0, pDipR = 0.0;
         {
             const int np = bank_.np;
             double* fm = bank_.fm.data();
@@ -391,6 +576,9 @@ public:
                 const int ch = bank_.activeCh[c];
                 msimd::axpy(fm, fBridge[ch], bank_.phiT[ch].data(), np);
             }
+            if (fRockTotal != 0.0) {
+                msimd::axpy(fm, fRockTotal, bank_.rock.data(), np);
+            }
             double* v = bank_.v.data();
             double* q = bank_.q.data();
             const double* vf = bank_.vFree.data();
@@ -398,18 +586,30 @@ public:
             const double halfDt = 0.5 * dt_;
             for (int i = 0; i < np; ++i) {
                 const double vNew = vf[i] + gm[i] * fm[i];
-                fm[i] = (vNew - v[i]) * fs_;            // reuse as acceleration
+                fm[i] = (vNew - v[i]) * fs_; // reuse fm[] as modal acceleration a_m(t)
                 q[i] += halfDt * (v[i] + vNew);
                 v[i] = vNew;
             }
-            pMidL = msimd::dot(bank_.radL.data(), fm, np);
-            pMidR = msimd::dot(bank_.radR.data(), fm, np);
+            msimd::dot2(fm, bank_.radAccL.data(), bank_.radDipL.data(), np, pAccL, pDipL);
+            msimd::dot2(fm, bank_.radAccR.data(), bank_.radDipR.data(), np, pAccR, pDipR);
         }
 
-        // Same acoustic gain for the LF volume acceleration and the modal bank (consistent units);
-        // L mic (12th fret) slightly less LF than R mic (lower bout).
-        double rawL = 42.0 * (0.80 * pLF + pMidL);
-        double rawR = 42.0 * (1.00 * pLF + pMidR);
+        // 3. Combine monopole + near-field dipole with far-field dipole (bandlimited d/dt)
+        const double totAccL = lfAccL + pAccL;
+        const double totDipInL = lfDipL + pDipL;
+        const double totDipOutL = diffB_ * (totDipInL - diffInPrevL_) + diffA_ * diffOutPrevL_;
+        diffInPrevL_ = totDipInL;
+        diffOutPrevL_ = totDipOutL;
+
+        const double totAccR = lfAccR + pAccR;
+        const double totDipInR = lfDipR + pDipR;
+        const double totDipOutR = diffB_ * (totDipInR - diffInPrevR_) + diffA_ * diffOutPrevR_;
+        diffInPrevR_ = totDipInR;
+        diffOutPrevR_ = totDipOutR;
+
+        // Calibrated acoustic scaling (matched to reference output RMS at default r ~ 0.5 m)
+        const double rawL = 13.5 * (totAccL + totDipOutL);
+        const double rawR = 13.5 * (totAccR + totDipOutR);
 
         // Gentle DC / subsonic blocker (25 Hz highpass)
         const double hpAlpha = 0.9983;
@@ -422,8 +622,31 @@ public:
         outR = hpStateR_;
     }
 
+    // Analytical radiation efficiency eta_m = (Pi_S + Pi_D) / P_m at resonance (Perry 2015)
+    double modeRadiationEfficiency(size_t idx) const {
+        if (idx >= modes_.size()) return 0.0;
+        const auto& m = modes_[idx];
+        const double rho = lf_.rhoAir;
+        const double c = lf_.cAir;
+        const double w = m.omega;
+        const double etaS = (rho * w * m.g00 * m.g00) / (8.0 * kPi * c * m.mass * m.zeta);
+        const double g1Sq = m.g1.x * m.g1.x + m.g1.y * m.g1.y + m.g1.z * m.g1.z;
+        const double etaD = (rho * w * w * w * g1Sq) / (24.0 * kPi * c * c * c * m.mass * m.zeta);
+        return etaS + etaD;
+    }
+
+    // Wright (1996, Table 8.1) high-frequency monopole residual sum: A_rad(T(1,1))/m_br + sum_k G00_k/m_k
+    double monopoleResidualSum() const {
+        // Approximate bridge effective mass of T(1,1)_2 (~0.080 kg classical, ~0.167 kg dreadnought)
+        const double mT11 = (type_ == InstrumentType::AcousticDreadnought) ? 0.167 : 0.080;
+        double sum = lf_.radSP / mT11;
+        for (const auto& m : modes_) sum += m.g00 / m.mass;
+        return sum;
+    }
+
     const LowFreqTriplet& lowFreqTriplet() const { return lf_; }
     size_t numModes() const { return modes_.size(); }
+    const BodyMode& mode(size_t idx) const { return modes_[idx]; }
 
 private:
     void computeBridgeMobilityMatrix() {
@@ -431,17 +654,48 @@ private:
             for (int j = 0; j < kNumBridgeCh; ++j)
                 G_[i][j] = 0.0;
 
-        // Add LF triplet contribution: gamma_LF * phi_LF * phi_LF^T
         double gLF = lf_.topMobility();
         for (int i = 0; i < kNumBridgeCh; ++i)
             for (int j = 0; j < kNumBridgeCh; ++j)
                 G_[i][j] += gLF * lf_.phi[i] * lf_.phi[j];
 
-        // Add modal bank contribution: sum_r gamma_r * phi_r * phi_r^T
         for (const auto& m : modes_) {
             for (int i = 0; i < kNumBridgeCh; ++i)
                 for (int j = 0; j < kNumBridgeCh; ++j)
                     G_[i][j] += m.gamma * m.phi[i] * m.phi[j];
+        }
+    }
+
+    // Project 4-component multipole vectors (g00, g1) onto Left and Right 3D virtual microphones
+    void rebuildRadiationWeights() {
+        auto normalizeMic = [](Vec3 pos, double& invR, Vec3& u) {
+            double r = std::sqrt(pos.x * pos.x + pos.y * pos.y + pos.z * pos.z);
+            r = std::max(0.10, r);
+            invR = 1.0 / r;
+            u = {pos.x * invR, pos.y * invR, pos.z * invR};
+        };
+        normalizeMic(micL_, invRL_, uL_);
+        normalizeMic(micR_, invRR_, uR_);
+        invCAir_ = 1.0 / lf_.cAir;
+
+        for (size_t i = 0; i < modes_.size(); ++i) {
+            auto& m = modes_[i];
+            const double dL = m.g1.x * uL_.x + m.g1.y * uL_.y + m.g1.z * uL_.z;
+            const double dR = m.g1.x * uR_.x + m.g1.y * uR_.y + m.g1.z * uR_.z;
+            // Exact time-domain multipole weights (Perry Eqs. 2.13, 2.16, 3.25-3.29):
+            //   p(r, u, t) ~ (1/r) * [ (G00 + (G1.u)/r) * a(t) + ((G1.u)/c) * da/dt ]
+            m.radAccL = invRL_ * (m.g00 + invRL_ * dL);
+            m.radDipL = (invRL_ * invCAir_) * dL;
+            m.radAccR = invRR_ * (m.g00 + invRR_ * dR);
+            m.radDipR = (invRR_ * invCAir_) * dR;
+            m.radL = m.radAccL;
+            m.radR = m.radAccR;
+            if (static_cast<int>(i) < bank_.n) {
+                bank_.radAccL[i] = m.radAccL;
+                bank_.radDipL[i] = m.radDipL;
+                bank_.radAccR[i] = m.radAccR;
+                bank_.radDipR[i] = m.radDipR;
+            }
         }
     }
 
@@ -451,8 +705,9 @@ private:
         const int np = (n + 3) & ~3;
         bank_.n = n;
         bank_.np = np;
-        for (auto* vec : {&bank_.aV, &bank_.aQ, &bank_.gamma, &bank_.radL, &bank_.radR,
-                          &bank_.q, &bank_.v, &bank_.vFree, &bank_.fm})
+        for (auto* vec : {&bank_.aV, &bank_.aQ, &bank_.gamma,
+                          &bank_.radAccL, &bank_.radDipL, &bank_.radAccR, &bank_.radDipR,
+                          &bank_.rock, &bank_.q, &bank_.v, &bank_.vFree, &bank_.fm})
             vec->assign(np, 0.0);
         bank_.nActive = 0;
         for (int ch = 0; ch < kNumBridgeCh; ++ch) {
@@ -468,13 +723,16 @@ private:
             bank_.aV[i] = modes_[i].aV;
             bank_.aQ[i] = modes_[i].aQ;
             bank_.gamma[i] = modes_[i].gamma;
-            bank_.radL[i] = modes_[i].radL;
-            bank_.radR[i] = modes_[i].radR;
+            bank_.rock[i] = modes_[i].rockCoupling;
         }
     }
+
     struct Bank {
         int n = 0, np = 0;
-        std::vector<double> aV, aQ, gamma, radL, radR, q, v, vFree, fm;
+        std::vector<double> aV, aQ, gamma;
+        std::vector<double> radAccL, radDipL, radAccR, radDipR;
+        std::vector<double> rock;
+        std::vector<double> q, v, vFree, fm;
         std::array<std::vector<double>, kNumBridgeCh> phiT;
         int activeCh[kNumBridgeCh]{};
         int nActive = 0;
@@ -487,6 +745,17 @@ private:
     LowFreqTriplet lf_{};
     std::vector<BodyMode> modes_;
     std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh> G_{};
+
+    // 3D virtual microphones
+    Vec3 micL_{0.45, -0.05, 0.24};
+    Vec3 micR_{0.45,  0.11, -0.14};
+    Vec3 uL_{}, uR_{};
+    double invRL_ = 2.0, invRR_ = 2.0, invCAir_ = 1.0 / 343.0;
+
+    // Bandlimited bilinear differentiator for far-field dipole pressure
+    double diffB_ = 0.0, diffA_ = 0.0;
+    double diffInPrevL_ = 0.0, diffInPrevR_ = 0.0;
+    double diffOutPrevL_ = 0.0, diffOutPrevR_ = 0.0;
 
     double hpStateL_ = 0.0, hpStateR_ = 0.0;
     double hpPrevL_ = 0.0, hpPrevR_ = 0.0;

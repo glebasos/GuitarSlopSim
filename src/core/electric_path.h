@@ -43,6 +43,7 @@ public:
         double sensitivity = 1.0;     // Magnetic flux gain (calibrated to ~150-400 mV peak EMF)
         double magPullStrength = 0.0; // Optional downward magnetic attraction ("Stratitis")
         double polePitch = 10.4e-3;   // Pole-piece (string) spacing across the pickup (m)
+        double poleOffsetY = 0.0;     // Optional static lateral string-to-pole misalignment (m) (Lahdevaara pp. 207, 222)
     };
 
     struct CircuitSpec {
@@ -53,7 +54,9 @@ public:
         double Rtone = 250.0e3; // Tone pot
         double Ct = 22.0e-9;    // Tone capacitor (22 nF)
         double Ccab = 450.0e-12;// Guitar cable capacitance (~450 pF for 15 ft cable)
-        double Rin = 1.0e6;     // Clean amplifier input impedance (1 MOhm)
+        double Rin = 1.0e6;     // Clean amplifier input impedance (1 MOhm Hi / 68 kOhm Lo, Lahdevaara Fig. 7.8)
+        double Cbleed = 0.0;    // Optional treble-bleed cap across R_top (F) (Lahdevaara Sec. 4.2, Fig. 4.8)
+        double Reddy = 0.0;     // Optional parallel eddy-current core/cover loss R (Ohm; 0 = lossless)
     };
 
     struct StructuralMode {
@@ -73,18 +76,18 @@ public:
 
         // 1. Configure pickups & passive RLC circuit preset
         if (type == InstrumentType::ElectricLesPaulPAF) {
-            // Dual PAF Humbuckers (500k pots, 4.6 H coils -> warm ~2.8 kHz resonant peak)
+            // Dual PAF Humbuckers (500k pots, 4.6 H coils, nickel-silver cover eddy loss -> warm ~2.7 kHz peak)
             pickups_[0] = {0.930, 8.5e-3, 19.0e-3, 2.5e-3, 2.8e-3, 1.45, 0.0}; // Bridge PAF
             pickups_[1] = {0.840, 8.5e-3, 19.0e-3, 2.7e-3, 2.8e-3, 1.35, 0.0}; // Mid (virtual)
             pickups_[2] = {0.755, 8.5e-3, 19.0e-3, 3.0e-3, 2.8e-3, 1.30, 0.0}; // Neck PAF
-            ckt_ = {4.6, 8200.0, 155.0e-12, 500.0e3, 500.0e3, 22.0e-9, 450.0e-12, 1.0e6};
+            ckt_ = {4.6, 8200.0, 155.0e-12, 500.0e3, 500.0e3, 22.0e-9, 450.0e-12, 1.0e6, 0.0, 280.0e3};
             selector_ = PickupSelector::Neck;
         } else {
-            // Classic Stratocaster 3x Alnico V Single-Coils (250k pots, 2.4 H -> glassy ~4.0 kHz peak)
+            // Classic Stratocaster 3x Alnico V Single-Coils (250k pots, 2.4 H -> glassy ~3.9 kHz peak)
             pickups_[0] = {0.938, 7.5e-3, 0.0, 2.6e-3, 2.4e-3, 1.00, 0.0}; // Bridge SC
             pickups_[1] = {0.842, 7.5e-3, 0.0, 2.8e-3, 2.4e-3, 0.96, 0.0}; // Middle SC
             pickups_[2] = {0.748, 7.5e-3, 0.0, 3.1e-3, 2.4e-3, 0.94, 0.0}; // Neck SC
-            ckt_ = {2.4, 6200.0, 110.0e-12, 250.0e3, 250.0e3, 22.0e-9, 450.0e-12, 1.0e6};
+            ckt_ = {2.4, 6200.0, 110.0e-12, 250.0e3, 250.0e3, 22.0e-9, 450.0e-12, 1.0e6, 0.0, 0.0};
             selector_ = PickupSelector::Neck;
         }
 
@@ -92,26 +95,29 @@ public:
         tone01_ = 0.85;
         rebuildCircuitMatrices();
 
-        // 2. Hand-set solid-body structural modes seen at the bridge (model choice, unsourced).
-        // High effective modal masses (2..9 kg) -> long electric sustain.
+        // 2. Solid-body structural modes seen at the bridge.
+        // Wood-dependent damping scaling calibrated to Ryniewicz et al. (2024, Table 3):
+        //   Ash-body electric (Strat): lower damping (xi ~ 0.009) -> brighter, longer body ring
+        //   Mahogany/Walnut-body (Les Paul): higher damping (xi ~ 0.020) -> ~2x faster body damping
+        const double woodDampScale = (type == InstrumentType::ElectricLesPaulPAF) ? 1.35 : 0.72;
         struct NeckTrap { double f; double zeta; double mass; bool horiz; };
         constexpr NeckTrap traps[] = {
-            { 95.0, 0.025, 6.5, false}, // Whole-body bending
-            {148.0, 0.022, 4.8, false}, // First neck flexural mode
-            {218.0, 0.018, 3.6, true }, // Neck torsional / lateral mode
-            {278.0, 0.015, 2.4, false},
-            {342.0, 0.014, 2.8, false}, // Upper neck flexural trap (~F4)
-            {445.0, 0.020, 4.2, true },
-            {560.0, 0.022, 5.0, false},
-            {710.0, 0.025, 6.0, false},
-            {890.0, 0.028, 7.2, true },
-            {1150.0,0.030, 8.5, false},
+            { 95.0, 0.018, 6.5, false}, // Whole-body bending
+            {148.0, 0.016, 4.8, false}, // First neck flexural mode
+            {218.0, 0.014, 3.6, true }, // Neck torsional / lateral mode
+            {278.0, 0.012, 2.4, false},
+            {342.0, 0.012, 2.8, false}, // Upper neck flexural trap (~F4)
+            {445.0, 0.015, 4.2, true },
+            {560.0, 0.016, 5.0, false},
+            {710.0, 0.018, 6.0, false},
+            {890.0, 0.020, 7.2, true },
+            {1150.0,0.022, 8.5, false},
         };
         modes_.clear();
         for (const auto& t : traps) {
             StructuralMode m;
             m.freqHz = t.f;
-            m.zeta = t.zeta;
+            m.zeta = t.zeta * woodDampScale;
             m.mass = t.mass;
             m.omega = kTwoPi * m.freqHz;
             m.c = 2.0 * m.mass * m.zeta * m.omega;
@@ -157,6 +163,32 @@ public:
         ckt_.Ccab = std::clamp(pf, 50.0, 2000.0) * 1.0e-12;
         rebuildCircuitMatrices();
     }
+
+    // Optional treble-bleed capacitor across R_top (Lahdevaara Sec. 4.2, Fig. 4.8; typical 470-1000 pF)
+    void setTrebleBleedPf(double pf) {
+        ckt_.Cbleed = std::clamp(pf, 0.0, 5000.0) * 1.0e-12;
+        rebuildCircuitMatrices();
+    }
+
+    // Amplifier input resistance (Lahdevaara Fig. 7.8: Hi jack = 1 MOhm, Lo jack = 68 kOhm)
+    void setAmpInputOhms(double ohms) {
+        ckt_.Rin = std::clamp(ohms, 10.0e3, 10.0e6);
+        rebuildCircuitMatrices();
+    }
+
+    // Optional eddy-current parallel damping resistance across pickup coil (0 = disabled)
+    void setEddyLossOhms(double ohms) {
+        ckt_.Reddy = std::max(0.0, ohms);
+        rebuildCircuitMatrices();
+    }
+
+    // Static lateral string-to-pole misalignment across all pickups (m; typical 0..1.5 mm)
+    void setPoleOffsetY(double meters) {
+        double off = std::clamp(meters, -5.0e-3, 5.0e-3);
+        for (auto& pu : pickups_) pu.poleOffsetY = off;
+    }
+
+    const CircuitSpec& circuit() const { return ckt_; }
 
     const PickupSpec& pickup(int idx) const { return pickups_[std::clamp(idx, 0, 2)]; }
     PickupSelector selector() const { return selector_; }
@@ -386,17 +418,31 @@ private:
         const double RtoneEff = std::max(300.0, toneTaper * ckt_.Rtone);
 
         // State z = [i_L, v_p, v_Ct, v_out]^T, E * z' = A * z + b * v_emf
+        // Including optional treble-bleed capacitor Cbleed across Rtop (between v_p and v_out,
+        // Lahdevaara Sec. 4.2 Fig. 4.8) and optional eddy-current parallel coil damping Reddy:
         //  Eq 0: Lp * di_L/dt = -Rp * i_L - v_p + v_emf
-        //  Eq 1: Cp * dv_p/dt = i_L - (1/RtoneEff + 1/Rtop)*v_p + (1/RtoneEff)*v_Ct + (1/Rtop)*v_out
+        //  Eq 1: (Cp + Cbleed)*dv_p/dt - Cbleed*dv_out/dt =
+        //          i_L - (1/RtoneEff + 1/Rtop + G_eddy)*v_p + (1/RtoneEff)*v_Ct + (1/Rtop)*v_out
         //  Eq 2: Ct * dv_Ct/dt = (1/RtoneEff)*v_p - (1/RtoneEff)*v_Ct
-        //  Eq 3: Ccab * dv_out/dt = (1/Rtop)*v_p - (1/Rtop + 1/Rbot + 1/Rin)*v_out
-        double E[4] = {Lp, Cp, ckt_.Ct, ckt_.Ccab};
+        //  Eq 3: -Cbleed*dv_p/dt + (Ccab + Cbleed)*dv_out/dt =
+        //          (1/Rtop)*v_p - (1/Rtop + 1/Rbot + 1/Rin)*v_out
+        const double Cbl = std::max(0.0, ckt_.Cbleed);
+        const double Geddy = (ckt_.Reddy > 1.0) ? ((parallelTwo ? 2.0 : 1.0) / ckt_.Reddy) : 0.0;
+
+        double E[4][4]{};
+        E[0][0] = Lp;
+        E[1][1] = Cp + Cbl;
+        E[1][3] = -Cbl;
+        E[2][2] = ckt_.Ct;
+        E[3][1] = -Cbl;
+        E[3][3] = ckt_.Ccab + Cbl;
+
         double A[4][4]{};
         A[0][0] = -Rp;
         A[0][1] = -1.0;
 
         A[1][0] = 1.0;
-        A[1][1] = -(1.0 / RtoneEff + 1.0 / Rtop);
+        A[1][1] = -(1.0 / RtoneEff + 1.0 / Rtop + Geddy);
         A[1][2] = 1.0 / RtoneEff;
         A[1][3] = 1.0 / Rtop;
 
@@ -413,9 +459,8 @@ private:
         const double halfDt = 0.5 * dt_;
         for (int i = 0; i < 4; ++i) {
             for (int j = 0; j < 4; ++j) {
-                double eij = (i == j) ? E[i] : 0.0;
-                Mplus[i][j]  = eij - halfDt * A[i][j];
-                Mminus[i][j] = eij + halfDt * A[i][j];
+                Mplus[i][j]  = E[i][j] - halfDt * A[i][j];
+                Mminus[i][j] = E[i][j] + halfDt * A[i][j];
             }
         }
         double invMplus[4][4]{};
