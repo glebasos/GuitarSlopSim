@@ -41,6 +41,7 @@ public:
 
     bool playing() const { return playing_; }
     double time() const { return time_; }
+    double speed() const { return speed_; }
     int stringFret(int s) const { return GuitarEngine::validString(s) ? fret_[s] : -1; }
 
     // Call once per host sample, before engine.stepHostSample()

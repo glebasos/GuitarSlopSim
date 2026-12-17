@@ -59,17 +59,54 @@ struct CurvePoint { double t; float semis; };
 struct BendCurve { int first = 0, count = 0; };
 
 // ---- display model (tab staff) ----
-enum DispFlags : uint16_t {
-    DF_Tie = 1, DF_Dead = 2, DF_Ghost = 4, DF_Harmonic = 8, DF_Legato = 16, DF_SlideIn = 32,
-    DF_SlideOut = 64, DF_Bend = 128, DF_Vibrato = 256, DF_Palm = 512, DF_Tap = 1024, DF_LetRing = 2048,
-    DF_Grace = 4096, DF_Unplayable = 8192
+enum DispFlags : uint32_t {
+    DF_Tie            = 1u << 0,
+    DF_Dead           = 1u << 1,
+    DF_Ghost          = 1u << 2,
+    DF_Harmonic       = 1u << 3,
+    DF_Legato         = 1u << 4,
+    DF_SlideIn        = 1u << 5,
+    DF_SlideOut       = 1u << 6,
+    DF_Bend           = 1u << 7,
+    DF_Vibrato        = 1u << 8,
+    DF_Palm           = 1u << 9,
+    DF_Tap            = 1u << 10,
+    DF_LetRing        = 1u << 11,
+    DF_Grace          = 1u << 12,
+    DF_Unplayable     = 1u << 13,
+    DF_WideVibrato    = 1u << 14,
+    DF_SlideInAbove   = 1u << 15,
+    DF_SlideOutUp     = 1u << 16,
+    DF_SlideLinkedOut = 1u << 17,
+    DF_Accent         = 1u << 18,
+    DF_Staccato       = 1u << 19,
+    DF_Trill          = 1u << 20,
+    DF_TremoloPick    = 1u << 21
 };
-struct DispNote { int8_t row = 0; int16_t fret = 0; uint16_t flags = 0; float bendSemis = 0.0f; };
-struct DispBeat { double tick = 0, t0 = 0, t1 = 0; int firstNote = 0, nNotes = 0; };
+enum class DispLinkKind : uint8_t { None = 0, Hammer, PullOff, Tie, SlideLegato, SlideShift };
+struct DispNote {
+    int8_t row = 0;
+    int16_t fret = 0;
+    uint32_t flags = 0;
+    float bendSemis = 0.0f;
+    DispLinkKind linkFrom = DispLinkKind::None;
+    double prevTick = 0.0;
+    double endTick = 0.0;
+    int16_t prevFret = -1;
+    int16_t trillFret = -1;
+    HarmonicKind harmonicKind = HarmonicKind::None;
+};
+struct DispBeat {
+    double tick = 0, endTick = 0, t0 = 0, t1 = 0;
+    int firstNote = 0, nNotes = 0;
+    int8_t stroke = 0;
+};
 struct DispBar {
     double tick0 = 0, tick1 = 0, t0 = 0, t1 = 0;
     int master = 0, num = 4, den = 4;
     bool showSig = false;
+    bool repeatStart = false;
+    int repeatCount = 0;
     std::string marker;
     int firstBeat = 0, nBeats = 0;
 };
@@ -237,6 +274,10 @@ private:
         double strum = 0.0;
         bool down = true;
         int disp = -1;
+        double dispTick = 0.0;
+        int lastDisp = -1;
+        double lastDispTick = 0.0;
+        int lastDispFret = -1;
         bool merged = false;              // absorbed into a previous instance (tie)
         // resolved
         enum class Attack : uint8_t { Pluck, Hammer, SlideLegato, SlideShift } attack = Attack::Pluck;
@@ -371,6 +412,8 @@ private:
             db.num = mb.num;
             db.den = mb.den;
             db.showSig = (mb.num != lastNum || mb.den != lastDen);
+            db.repeatStart = mb.repeatStart;
+            db.repeatCount = mb.repeatCount;
             db.marker = mb.marker;
             db.firstBeat = static_cast<int>(out_.beats.size());
             lastNum = mb.num;
@@ -420,8 +463,10 @@ private:
     void addBeat(const Beat& b, double t0, double t1, double dispTick, int /*tickInBar*/, double bpm) {
         DispBeat dbt;
         dbt.tick = dispTick;
+        dbt.endTick = dispTick + (b.graceBeat ? 0.18 * kTicksPerQuarter : std::max(0, b.durationTicks));
         dbt.t0 = t0;
         dbt.t1 = t1;
+        dbt.stroke = b.stroke;
         dbt.firstNote = static_cast<int>(out_.notes.size());
         const double len = std::max(0.0, t1 - t0);
         const bool down = (b.pickStroke != 0) ? (b.pickStroke > 0) : (b.stroke != 0) ? (b.stroke > 0) : autoDown(b);
@@ -430,19 +475,36 @@ private:
             DispNote dn;
             dn.row = static_cast<int8_t>(std::clamp(n.string - 1, 0, 9));
             dn.fret = static_cast<int16_t>(n.fret);
-            uint16_t f = 0;
+            dn.endTick = dbt.endTick;
+            dn.harmonicKind = n.harmonic;
+            dn.trillFret = static_cast<int16_t>(n.trillFret);
+            uint32_t f = 0;
             if (n.tie) f |= DF_Tie;
             if (n.dead) f |= DF_Dead;
             if (n.ghost) f |= DF_Ghost;
             if (n.harmonic != HarmonicKind::None && n.harmonic != HarmonicKind::Semi) f |= DF_Harmonic;
-            if (n.slideIn != SlideIn::None) f |= DF_SlideIn;
-            if (n.slideOut != SlideOut::None) f |= DF_SlideOut;
+            if (n.slideIn != SlideIn::None) {
+                f |= DF_SlideIn;
+                if (n.slideIn == SlideIn::FromAbove) f |= DF_SlideInAbove;
+            }
+            if (n.slideOut != SlideOut::None) {
+                f |= DF_SlideOut;
+                if (n.slideOut == SlideOut::OutUp) f |= DF_SlideOutUp;
+            }
             if (!n.bend.empty() || !b.whammy.empty()) f |= DF_Bend;
-            if (n.vibrato) f |= DF_Vibrato;
+            const uint8_t vib = n.vibrato ? n.vibrato : b.vibrato;
+            if (vib) {
+                f |= DF_Vibrato;
+                if (vib >= 2) f |= DF_WideVibrato;
+            }
             if (n.palmMute) f |= DF_Palm;
             if (n.tapped || b.tap) f |= DF_Tap;
             if (n.letRing) f |= DF_LetRing;
             if (b.graceBeat) f |= DF_Grace;
+            if (n.accent || n.heavyAccent) f |= DF_Accent;
+            if (n.staccato) f |= DF_Staccato;
+            if (n.trillFret >= 0 && n.trillTicks > 0) f |= DF_Trill;
+            if (n.tremoloPickTicks > 0 || b.tremoloPickTicks > 0) f |= DF_TremoloPick;
             float maxBend = 0.0f;
             for (const auto& p : n.bend) maxBend = std::max(maxBend, p.semis);
             dn.bendSemis = maxBend;
@@ -494,8 +556,12 @@ private:
             in.vel = velocityOf(n);
             in.down = down;
             in.disp = dispIdx;
+            in.dispTick = dispTick;
+            in.lastDisp = dispIdx;
+            in.lastDispTick = dispTick;
+            in.lastDispFret = n.fret;
             in.letRing = n.letRing;
-            in.vibrato = n.vibrato;
+            in.vibrato = vib;
             in.hammerOut = n.hammer;
             in.slideOut = n.slideOut;
             const int tp = n.tremoloPickTicks ? n.tremoloPickTicks : b.tremoloPickTicks;
@@ -529,6 +595,17 @@ private:
             const bool tieReach = prev && (cur.t0 - (prev->t0 + prev->len)) < 0.08 && (cur.t0 - prev->t0) > 1e-4;
             if (cur.n->tie && prev && (tieReach || prev->letRing)) {
                 // tie: extend the sounding note, keep its attack
+                if (cur.disp >= 0 && prev->lastDisp >= 0 && prev->tabRow == cur.tabRow) {
+                    DispNote& dn = out_.notes[cur.disp];
+                    dn.linkFrom = DispLinkKind::Tie;
+                    dn.prevTick = prev->lastDispTick;
+                    dn.prevFret = static_cast<int16_t>(prev->lastDispFret);
+                }
+                if (cur.disp >= 0) {
+                    prev->lastDisp = cur.disp;
+                    prev->lastDispTick = cur.dispTick;
+                    prev->lastDispFret = cur.tabFret;
+                }
                 prev->t1 = std::max(prev->t1, cur.t1);
                 prev->len = std::max(prev->len, cur.t0 + cur.len - prev->t0);
                 for (const auto& p : cur.bend) prev->bend.push_back(p);
@@ -551,7 +628,23 @@ private:
                 }
             }
             if (prev && prev->t1 > cur.t0) prev->t1 = cur.t0; // one note per string
-            if (cur.disp >= 0 && cur.attack != Inst::Attack::Pluck) out_.notes[cur.disp].flags |= DF_Legato;
+            if (cur.disp >= 0 && cur.attack != Inst::Attack::Pluck) {
+                DispNote& dn = out_.notes[cur.disp];
+                dn.flags |= DF_Legato;
+                if (prev && prev->lastDisp >= 0 && prev->tabRow == cur.tabRow) {
+                    dn.prevTick = prev->lastDispTick;
+                    dn.prevFret = static_cast<int16_t>(prev->lastDispFret);
+                    if (cur.attack == Inst::Attack::Hammer) {
+                        dn.linkFrom = (cur.tabFret >= prev->lastDispFret) ? DispLinkKind::Hammer : DispLinkKind::PullOff;
+                    } else if (cur.attack == Inst::Attack::SlideLegato) {
+                        dn.linkFrom = DispLinkKind::SlideLegato;
+                        out_.notes[prev->lastDisp].flags |= DF_SlideLinkedOut;
+                    } else if (cur.attack == Inst::Attack::SlideShift) {
+                        dn.linkFrom = DispLinkKind::SlideShift;
+                        out_.notes[prev->lastDisp].flags |= DF_SlideLinkedOut;
+                    }
+                }
+            }
             last[cur.s] = i;
         }
 

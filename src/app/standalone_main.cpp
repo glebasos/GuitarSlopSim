@@ -6,6 +6,7 @@
 #endif
 
 #include <windows.h>
+#include <objidl.h>
 #include <commdlg.h>
 #include <shellapi.h>
 #include <audioclient.h>
@@ -13,13 +14,19 @@
 #include <mmsystem.h>
 #include <avrt.h>
 
+#include <algorithm>
+namespace Gdiplus {
+using std::max;
+using std::min;
+}
+#include <gdiplus.h>
+
 #include "core/guitar_engine.h"
 #include "core/performance_layer.h"
 #include "tab/gp_reader.h"
 #include "tab/tab_compiler.h"
 #include "tab/tab_player.h"
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -39,6 +46,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 namespace {
 
@@ -162,7 +170,15 @@ struct AppState {
     std::atomic<bool> tabPlaying{false};
     std::atomic<const void*> tabActive{nullptr};
     std::atomic<int> tabFrets[6]{};
+    // lock-free seqlock snapshot for smooth 60fps UI playhead interpolation
+    std::atomic<uint32_t> tabClockSeq{0};
+    double tabClockTime = 0.0;
+    double tabClockSpeed = 1.0;
+    int64_t tabClockNs = 0;
+    bool tabClockPlaying = false;
     // UI thread only
+    double smoothTabTime = 0.0;
+    bool smoothTabValid = false;
     std::unique_ptr<pg::tab::Song> song;
     std::vector<int> playable;            // song track indices offered in the selector
     int trackSel = 0;                     // index into playable
@@ -435,6 +451,16 @@ void audioThreadMain() {
         gApp.playModeVis.store(static_cast<int>(perf.playMode()), std::memory_order_relaxed);
         gApp.tabTime.store(tabPlayer.time(), std::memory_order_relaxed);
         gApp.tabPlaying.store(tabPlayer.playing(), std::memory_order_relaxed);
+        {
+            const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            gApp.tabClockSeq.fetch_add(1, std::memory_order_acq_rel);
+            gApp.tabClockTime = tabPlayer.time();
+            gApp.tabClockSpeed = tabPlayer.speed();
+            gApp.tabClockNs = nowNs;
+            gApp.tabClockPlaying = tabPlayer.playing();
+            gApp.tabClockSeq.fetch_add(1, std::memory_order_release);
+        }
         for (int s = 0; s < 6; ++s) gApp.tabFrets[s].store(tabPlayer.playing() ? tabPlayer.stringFret(s) : -1, std::memory_order_relaxed);
         for (int s = 0; s < 6; ++s) {
             double e = std::max(0.0, engine.stringEnergy(s) - 1.0e-4);
@@ -466,8 +492,44 @@ constexpr RECT kTabNextRect = {710, 648, 738, 676};
 constexpr RECT kTabSpeedRect = {746, 648, 1020, 676};
 constexpr RECT kTabInfoRect = {40, 680, 1020, 700};
 constexpr RECT kTabViewRect = {40, 704, 1020, 904};
+constexpr double kTabClefW = 34.0;
 constexpr double kTabPxPerTick = 0.115; // a quarter note ~ 110 px
 constexpr double kSpeedMin = 0.25, kSpeedMax = 1.5;
+
+inline double tabPlayX() {
+    const double left = kTabViewRect.left + kTabClefW;
+    return left + (kTabViewRect.right - left) * 0.23;
+}
+
+double getSmoothTabTime() {
+    double t = 0.0, spd = 1.0;
+    int64_t ns = 0;
+    bool playing = false;
+    for (int tries = 0; tries < 8; ++tries) {
+        const uint32_t s1 = gApp.tabClockSeq.load(std::memory_order_acquire);
+        if (s1 & 1u) continue;
+        t = gApp.tabClockTime;
+        spd = gApp.tabClockSpeed;
+        ns = gApp.tabClockNs;
+        playing = gApp.tabClockPlaying;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (gApp.tabClockSeq.load(std::memory_order_relaxed) == s1) break;
+    }
+    double est = t;
+    if (playing && ns > 0) {
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double dt = std::clamp((nowNs - ns) * 1e-9, 0.0, 0.045);
+        est = t + dt * spd;
+    }
+    if (!playing || !gApp.smoothTabValid || std::abs(est - gApp.smoothTabTime) > 0.10) {
+        gApp.smoothTabTime = est;
+        gApp.smoothTabValid = true;
+    } else if (est > gApp.smoothTabTime) {
+        gApp.smoothTabTime = 0.30 * gApp.smoothTabTime + 0.70 * est;
+    }
+    return gApp.smoothTabTime;
+}
 
 struct UiButton {
     RECT r;
@@ -537,6 +599,8 @@ void sendSelectedTrack(bool autoplay, double startTime) {
                   L"  (" + widen(gApp.tab->tuningText, false) +
                   (gApp.song->tracks[static_cast<size_t>(track)].capo ? L", capo " + std::to_wstring(gApp.song->tracks[static_cast<size_t>(track)].capo) : L"") + L")";
     gApp.tabTime.store(c.x);
+    gApp.smoothTabTime = c.x;
+    gApp.smoothTabValid = false;
     pushCmd(c);
     purgeRetiredTabs();
 }
@@ -597,6 +661,8 @@ void tabStop() {
     c.type = CmdType::TabStop;
     gApp.tabPlaying.store(false);
     gApp.tabTime.store(0.0);
+    gApp.smoothTabTime = 0.0;
+    gApp.smoothTabValid = false;
     pushCmd(c);
 }
 void tabSeek(double t) {
@@ -605,6 +671,8 @@ void tabSeek(double t) {
     c.type = CmdType::TabSeek;
     c.x = std::clamp(t, 0.0, gApp.tab->duration);
     gApp.tabTime.store(c.x);
+    gApp.smoothTabTime = c.x;
+    gApp.smoothTabValid = false;
     pushCmd(c);
 }
 void tabChangeTrack(int delta) {
@@ -636,11 +704,93 @@ void drawTextW(HDC hdc, RECT r, const std::wstring& txt, COLORREF col, UINT fmt)
     DrawTextW(hdc, txt.c_str(), static_cast<int>(txt.size()), &r, fmt);
 }
 
-void paintTabPanel(HDC hdc, HFONT fontUi, HFONT fontSmall, HFONT fontTab, HFONT fontTiny) {
+struct UiCache {
+    HDC memDc = nullptr;
+    HBITMAP memBmp = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    int bmpW = 0, bmpH = 0;
+
+    HFONT fontTitle = nullptr;
+    HFONT fontUi = nullptr;
+    HFONT fontSmall = nullptr;
+    HFONT fontTab = nullptr;
+    HFONT fontTiny = nullptr;
+
+    std::unique_ptr<Gdiplus::Font> gpFret;
+    std::unique_ptr<Gdiplus::Font> gpFretGrace;
+    std::unique_ptr<Gdiplus::Font> gpClef;
+    std::unique_ptr<Gdiplus::Font> gpBarNum;
+    std::unique_ptr<Gdiplus::Font> gpMarker;
+    std::unique_ptr<Gdiplus::Font> gpTech;
+    std::unique_ptr<Gdiplus::Font> gpTechItalic;
+    std::unique_ptr<Gdiplus::Font> gpSmallTech;
+
+    void ensureFonts() {
+        if (!fontTitle) {
+            fontTitle = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+            fontUi    = CreateFontA(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+            fontSmall = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+            fontTab   = CreateFontA(15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Consolas");
+            fontTiny  = CreateFontA(12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+        }
+        if (!gpFret) {
+            gpFret       = std::make_unique<Gdiplus::Font>(L"Segoe UI", 13.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            gpFretGrace  = std::make_unique<Gdiplus::Font>(L"Segoe UI", 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            gpClef       = std::make_unique<Gdiplus::Font>(L"Segoe UI", 15.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            gpBarNum     = std::make_unique<Gdiplus::Font>(L"Segoe UI", 11.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            gpMarker     = std::make_unique<Gdiplus::Font>(L"Segoe UI", 11.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            gpTech       = std::make_unique<Gdiplus::Font>(L"Georgia",  12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            gpTechItalic = std::make_unique<Gdiplus::Font>(L"Georgia",  11.5f, Gdiplus::FontStyleItalic, Gdiplus::UnitPixel);
+            gpSmallTech  = std::make_unique<Gdiplus::Font>(L"Segoe UI", 10.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        }
+    }
+
+    HDC ensureBackbuffer(HDC hdcWin, int w, int h) {
+        if (w <= 0 || h <= 0) return nullptr;
+        if (!memDc) memDc = CreateCompatibleDC(hdcWin);
+        if (!memBmp || bmpW != w || bmpH != h) {
+            if (memBmp) {
+                SelectObject(memDc, oldBmp);
+                DeleteObject(memBmp);
+            }
+            memBmp = CreateCompatibleBitmap(hdcWin, w, h);
+            oldBmp = SelectObject(memDc, memBmp);
+            bmpW = w;
+            bmpH = h;
+        }
+        return memDc;
+    }
+
+    void destroy() {
+        gpFret.reset();
+        gpFretGrace.reset();
+        gpClef.reset();
+        gpBarNum.reset();
+        gpMarker.reset();
+        gpTech.reset();
+        gpTechItalic.reset();
+        gpSmallTech.reset();
+        if (memBmp) {
+            SelectObject(memDc, oldBmp);
+            DeleteObject(memBmp);
+            memBmp = nullptr;
+        }
+        if (memDc) { DeleteDC(memDc); memDc = nullptr; }
+        if (fontTitle) { DeleteObject(fontTitle); fontTitle = nullptr; }
+        if (fontUi)    { DeleteObject(fontUi);    fontUi = nullptr; }
+        if (fontSmall) { DeleteObject(fontSmall); fontSmall = nullptr; }
+        if (fontTab)   { DeleteObject(fontTab);   fontTab = nullptr; }
+        if (fontTiny)  { DeleteObject(fontTiny);  fontTiny = nullptr; }
+    }
+};
+
+static UiCache gUi;
+
+void paintTabPanel(HDC hdc, HFONT fontUi, HFONT fontSmall) {
     using namespace pg::tab;
     const CompiledTab* tab = gApp.tab.get();
     const bool playing = gApp.tabPlaying.load(std::memory_order_relaxed);
-    const double now = gApp.tabTime.load(std::memory_order_relaxed);
+    const double now = getSmoothTabTime();
 
     // Toolbar
     SelectObject(hdc, fontUi);
@@ -696,154 +846,571 @@ void paintTabPanel(HDC hdc, HFONT fontUi, HFONT fontSmall, HFONT fontTab, HFONT 
                   RGB(120, 126, 138), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    // Tab staff
+    // Tab staff container
     const RECT v = kTabViewRect;
-    const COLORREF bgCol = RGB(16, 18, 22);
-    drawRoundedRect(hdc, v, bgCol, RGB(50, 56, 68), 6);
+    const COLORREF bgCol = RGB(16, 18, 23);
+    drawRoundedRect(hdc, v, bgCol, RGB(52, 58, 72), 6);
     if (!tab || tab->bars.empty()) return;
 
+    // Anti-aliased, sub-pixel GDI+ tab staff renderer
+    Gdiplus::Graphics g(hdc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+    const float clefRight = static_cast<float>(v.left) + static_cast<float>(kTabClefW);
+    const float playX = static_cast<float>(tabPlayX());
     const int rows = std::clamp(tab->stringRows, 1, 10);
-    const int topY = v.top + 40;
-    const int rowH = std::min<int>(24, (v.bottom - 16 - topY) / std::max(1, rows - 1));
-    const int playX = v.left + (v.right - v.left) / 4;
+    const float topY = static_cast<float>(v.top) + 56.0f;
+    const float rowH = std::min(22.0f, static_cast<float>(v.bottom - 24 - (v.top + 56)) / std::max(1, rows - 1));
+    const float yTop = topY;
+    const float yBot = topY + static_cast<float>(rows - 1) * rowH;
+
     const double cur = tab->tickAt(now);
-    auto xOf = [&](double tick) { return playX + static_cast<int>(std::lround((tick - cur) * kTabPxPerTick)); };
-    const double tickMin = cur - (playX - v.left) / kTabPxPerTick;
-    const double tickMax = cur + (v.right - playX) / kTabPxPerTick;
+    auto xOf = [&](double tick) -> float {
+        return static_cast<float>(playX + (tick - cur) * kTabPxPerTick);
+    };
+    const double tickMin = cur - (playX - clefRight) / kTabPxPerTick;
+    const double tickMax = cur + (static_cast<double>(v.right) - playX) / kTabPxPerTick;
 
-    const int saved = SaveDC(hdc);
-    IntersectClipRect(hdc, v.left + 2, v.top + 2, v.right - 2, v.bottom - 2);
+    // GDI+ string formats
+    Gdiplus::StringFormat fmtCenter(Gdiplus::StringFormat::GenericTypographic());
+    fmtCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmtCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    fmtCenter.SetFormatFlags(fmtCenter.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
 
-    HPEN linePen = CreatePen(PS_SOLID, 1, RGB(72, 78, 92));
-    HGDIOBJ oldPen = SelectObject(hdc, linePen);
-    for (int r = 0; r < rows; ++r) {
-        const int y = topY + r * rowH;
-        MoveToEx(hdc, v.left + 4, y, nullptr);
-        LineTo(hdc, v.right - 4, y);
-    }
-    HPEN barPen = CreatePen(PS_SOLID, 1, RGB(140, 146, 160));
-    HBRUSH bgBrush = CreateSolidBrush(bgCol);
-    HBRUSH activeBrush = CreateSolidBrush(RGB(42, 52, 70));
-    const int yTop = topY, yBot = topY + (rows - 1) * rowH;
+    Gdiplus::StringFormat fmtLeft(Gdiplus::StringFormat::GenericTypographic());
+    fmtLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+    fmtLeft.SetLineAlignment(Gdiplus::StringAlignmentNear);
+    fmtLeft.SetFormatFlags(fmtLeft.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
 
-    int prevFret[10];
-    for (int& f : prevFret) f = -1;
-    for (int bi = tab->barAtTick(tickMin); bi < static_cast<int>(tab->bars.size()); ++bi) {
-        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
-        if (b.tick0 > tickMax) break;
-        const int bx = xOf(b.tick0) - 14; // bar line sits just before the bar's first beat
-        SelectObject(hdc, barPen);
-        MoveToEx(hdc, bx, yTop, nullptr);
-        LineTo(hdc, bx, yBot + 1);
-        SelectObject(hdc, fontTiny);
-        RECT nr = {bx + 3, v.top + 4, bx + 300, v.top + 18};
-        std::wstring head = std::to_wstring(b.master + 1);
-        if (b.showSig) head += L"   " + std::to_wstring(b.num) + L"/" + std::to_wstring(b.den);
-        drawTextW(hdc, nr, head, RGB(130, 136, 150), DT_LEFT | DT_TOP | DT_SINGLELINE);
-        if (!b.marker.empty()) {
-            RECT mr = {bx + 3, v.top + 17, bx + 400, v.top + 31};
-            drawTextW(hdc, mr, widen(b.marker, tab->legacyEncoding), RGB(255, 205, 120), DT_LEFT | DT_TOP | DT_SINGLELINE);
+    Gdiplus::StringFormat fmtTopCenter(Gdiplus::StringFormat::GenericTypographic());
+    fmtTopCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmtTopCenter.SetLineAlignment(Gdiplus::StringAlignmentNear);
+    fmtTopCenter.SetFormatFlags(fmtTopCenter.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
+
+    // Drawing helpers
+    auto drawSlurArc = [&](float x1, float x2, float y, bool above, float arcH, float thick, const Gdiplus::Color& col) {
+        const float dx = x2 - x1;
+        if (dx < 3.0f) return;
+        const float dir = above ? -1.0f : 1.0f;
+        const float h = dir * arcH;
+        const float hi = dir * std::max(1.2f, arcH - thick);
+        Gdiplus::GraphicsPath path;
+        path.AddBezier(x1, y, x1 + dx * 0.25f, y + h, x2 - dx * 0.25f, y + h, x2, y);
+        path.AddBezier(x2, y, x2 - dx * 0.25f, y + hi, x1 + dx * 0.25f, y + hi, x1, y);
+        path.CloseFigure();
+        Gdiplus::SolidBrush br(col);
+        g.FillPath(&br, &path);
+    };
+
+    auto drawVibratoWave = [&](float x1, float x2, float y, bool wide, const Gdiplus::Color& col) {
+        const float span = x2 - x1;
+        if (span < 6.0f) return;
+        const float step = wide ? 4.4f : 3.4f;
+        const float amp = wide ? 3.1f : 2.1f;
+        const int n = std::clamp(static_cast<int>(span / step) + 1, 3, 256);
+        std::vector<Gdiplus::PointF> pts;
+        pts.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const float px = x1 + static_cast<float>(i) * (span / static_cast<float>(n - 1));
+            const float py = y + ((i & 1) ? -amp : amp);
+            pts.push_back(Gdiplus::PointF(px, py));
         }
+        Gdiplus::Pen pen(col, wide ? 1.8f : 1.4f);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLines(&pen, pts.data(), n);
+    };
+
+    auto drawBendArrow = [&](float x0, float y0, float bendSemis, const Gdiplus::Color& col) {
+        const float x1 = x0 + 15.0f;
+        const float y1 = y0 - 15.0f;
+        Gdiplus::Pen pen(col, 1.45f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        g.DrawBezier(&pen, x0, y0, x0 + 11.5f, y0, x1, y0 - 4.0f, x1, y1 + 1.5f);
+        Gdiplus::PointF tri[3] = {
+            Gdiplus::PointF(x1, y1 - 3.0f),
+            Gdiplus::PointF(x1 - 3.2f, y1 + 2.6f),
+            Gdiplus::PointF(x1 + 3.2f, y1 + 2.6f)
+        };
+        Gdiplus::SolidBrush br(col);
+        g.FillPolygon(&br, tri, 3);
+        std::wstring lbl;
+        if (bendSemis >= 3.5f) lbl = L"2";
+        else if (bendSemis >= 2.75f) lbl = L"1\u00BD";
+        else if (bendSemis >= 1.75f) lbl = L"full";
+        else if (bendSemis >= 0.75f) lbl = L"\u00BD";
+        else if (bendSemis > 0.1f) lbl = L"\u00BC";
+        else lbl = L"b";
+        g.DrawString(lbl.c_str(), -1, gUi.gpSmallTech.get(), Gdiplus::PointF(x1, y1 - 14.5f), &fmtTopCenter, &br);
+    };
+
+    // Clip scrolling content to staff interior (right of the pinned TAB clef)
+    g.SetClip(Gdiplus::RectF(clefRight, static_cast<float>(v.top + 2),
+                             static_cast<float>(v.right - 2) - clefRight,
+                             static_cast<float>(v.bottom - v.top - 4)));
+
+    // String lines across the scrolling area
+    {
+        Gdiplus::Pen strPen(Gdiplus::Color(255, 68, 75, 90), 1.0f);
+        for (int r = 0; r < rows; ++r) {
+            const float y = topY + static_cast<float>(r) * rowH;
+            g.DrawLine(&strPen, clefRight, y, static_cast<float>(v.right - 4), y);
+        }
+    }
+
+    const int firstBar = std::max(0, tab->barAtTick(tickMin) - 1);
+    int lastBar = firstBar;
+    for (int bi = firstBar; bi < static_cast<int>(tab->bars.size()); ++bi) {
+        if (tab->bars[static_cast<size_t>(bi)].tick0 > tickMax + 960.0) break;
+        lastBar = bi;
+    }
+
+    // Collect contiguous Palm Mute and Let Ring spans across visible bars
+    struct Span { double tick0 = 0, tick1 = 0; };
+    std::vector<Span> pmSpans, lrSpans;
+    auto pushSpan = [](std::vector<Span>& vec, double t0, double t1) {
+        if (!vec.empty() && t0 <= vec.back().tick1 + 240.0) {
+            vec.back().tick1 = std::max(vec.back().tick1, t1);
+        } else {
+            vec.push_back({t0, t1});
+        }
+    };
+    for (int bi = firstBar; bi <= lastBar; ++bi) {
+        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
         for (int k = 0; k < b.nBeats; ++k) {
             const DispBeat& beat = tab->beats[static_cast<size_t>(b.firstBeat + k)];
-            const int x = xOf(beat.tick);
+            bool hasPm = false, hasLr = false;
+            for (int n = 0; n < beat.nNotes; ++n) {
+                const uint32_t fl = tab->notes[static_cast<size_t>(beat.firstNote + n)].flags;
+                if (fl & DF_Palm) hasPm = true;
+                if (fl & DF_LetRing) hasLr = true;
+            }
+            if (hasPm) pushSpan(pmSpans, beat.tick, beat.endTick);
+            if (hasLr) pushSpan(lrSpans, beat.tick, beat.endTick);
+        }
+    }
+
+    // Draw Palm Mute ("P.M. - - - -|") and Let Ring ("let ring - - -|") spans in top margin
+    {
+        const float pmY = static_cast<float>(v.top) + 18.0f;
+        const float lrY = static_cast<float>(v.top) + 18.0f;
+        Gdiplus::SolidBrush pmBr(Gdiplus::Color(255, 182, 162, 232));
+        Gdiplus::Pen pmDash(Gdiplus::Color(200, 182, 162, 232), 1.1f);
+        pmDash.SetDashStyle(Gdiplus::DashStyleDash);
+        for (const auto& sp : pmSpans) {
+            const float x0 = xOf(sp.tick0) - 8.0f;
+            const float x1 = xOf(sp.tick1) - 6.0f;
+            if (x1 < clefRight - 20.0f || x0 > static_cast<float>(v.right) + 20.0f) continue;
+            g.DrawString(L"P.M.", -1, gUi.gpTech.get(), Gdiplus::PointF(x0, pmY), &fmtLeft, &pmBr);
+            if (x1 > x0 + 34.0f) {
+                const float ly = pmY + 7.5f;
+                g.DrawLine(&pmDash, x0 + 30.0f, ly, x1, ly);
+                Gdiplus::Pen tickPen(Gdiplus::Color(200, 182, 162, 232), 1.1f);
+                g.DrawLine(&tickPen, x1, ly, x1, ly + 4.5f);
+            }
+        }
+        Gdiplus::SolidBrush lrBr(Gdiplus::Color(255, 145, 205, 245));
+        Gdiplus::Pen lrDash(Gdiplus::Color(175, 145, 205, 245), 1.0f);
+        lrDash.SetDashStyle(Gdiplus::DashStyleDot);
+        for (const auto& sp : lrSpans) {
+            const float x0 = xOf(sp.tick0) - 8.0f;
+            const float x1 = xOf(sp.tick1) - 6.0f;
+            if (x1 < clefRight - 20.0f || x0 > static_cast<float>(v.right) + 20.0f) continue;
+            // Offset slightly down if a PM span overlaps the same start x
+            float y = lrY;
+            for (const auto& pm : pmSpans) {
+                if (sp.tick0 < pm.tick1 && sp.tick1 > pm.tick0) { y = pmY + 12.0f; break; }
+            }
+            g.DrawString(L"let ring", -1, gUi.gpTechItalic.get(), Gdiplus::PointF(x0, y), &fmtLeft, &lrBr);
+            if (x1 > x0 + 48.0f) {
+                const float ly = y + 7.0f;
+                g.DrawLine(&lrDash, x0 + 44.0f, ly, x1, ly);
+                Gdiplus::Pen tickPen(Gdiplus::Color(175, 145, 205, 245), 1.0f);
+                g.DrawLine(&tickPen, x1, ly, x1, ly + 4.0f);
+            }
+        }
+    }
+
+    // Bar lines, repeat signs, bar numbers, time signatures, markers
+    Gdiplus::Pen barPen(Gdiplus::Color(255, 138, 146, 164), 1.15f);
+    Gdiplus::Pen thickBarPen(Gdiplus::Color(255, 168, 176, 194), 3.0f);
+    Gdiplus::SolidBrush barDotBr(Gdiplus::Color(255, 175, 182, 200));
+    Gdiplus::SolidBrush barNumBr(Gdiplus::Color(255, 132, 140, 158));
+    Gdiplus::SolidBrush markerBr(Gdiplus::Color(255, 255, 205, 120));
+
+    for (int bi = firstBar; bi <= lastBar; ++bi) {
+        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
+        const float bx = xOf(b.tick0) - 14.0f;
+        if (bx >= clefRight - 20.0f && bx <= static_cast<float>(v.right) + 20.0f) {
+            if (b.repeatStart) {
+                g.DrawLine(&thickBarPen, bx, yTop, bx, yBot);
+                g.DrawLine(&barPen, bx + 4.0f, yTop, bx + 4.0f, yBot);
+                const float dy1 = yTop + (yBot - yTop) * 0.34f;
+                const float dy2 = yTop + (yBot - yTop) * 0.66f;
+                g.FillEllipse(&barDotBr, bx + 6.5f, dy1 - 2.0f, 4.0f, 4.0f);
+                g.FillEllipse(&barDotBr, bx + 6.5f, dy2 - 2.0f, 4.0f, 4.0f);
+            } else {
+                g.DrawLine(&barPen, bx, yTop, bx, yBot);
+            }
+            std::wstring head = std::to_wstring(b.master + 1);
+            if (b.showSig) head += L"  " + std::to_wstring(b.num) + L"/" + std::to_wstring(b.den);
+            g.DrawString(head.c_str(), -1, gUi.gpBarNum.get(),
+                         Gdiplus::PointF(bx + 3.0f, static_cast<float>(v.top) + 3.5f), &fmtLeft, &barNumBr);
+            if (!b.marker.empty()) {
+                std::wstring mk = widen(b.marker, tab->legacyEncoding);
+                Gdiplus::RectF hb;
+                g.MeasureString(head.c_str(), -1, gUi.gpBarNum.get(), Gdiplus::PointF(0, 0), &fmtLeft, &hb);
+                g.DrawString(mk.c_str(), -1, gUi.gpMarker.get(),
+                             Gdiplus::PointF(bx + 10.0f + hb.Width, static_cast<float>(v.top) + 3.0f), &fmtLeft, &markerBr);
+            }
+        }
+        if (b.repeatCount > 0) {
+            const float ex = xOf(b.tick1) - 14.0f;
+            if (ex >= clefRight - 20.0f && ex <= static_cast<float>(v.right) + 20.0f) {
+                g.DrawLine(&barPen, ex - 4.0f, yTop, ex - 4.0f, yBot);
+                g.DrawLine(&thickBarPen, ex, yTop, ex, yBot);
+                const float dy1 = yTop + (yBot - yTop) * 0.34f;
+                const float dy2 = yTop + (yBot - yTop) * 0.66f;
+                g.FillEllipse(&barDotBr, ex - 10.5f, dy1 - 2.0f, 4.0f, 4.0f);
+                g.FillEllipse(&barDotBr, ex - 10.5f, dy2 - 2.0f, 4.0f, 4.0f);
+                if (b.repeatCount > 2) {
+                    std::wstring rc = L"x" + std::to_wstring(b.repeatCount);
+                    g.DrawString(rc.c_str(), -1, gUi.gpBarNum.get(),
+                                 Gdiplus::PointF(ex - 16.0f, static_cast<float>(v.top) + 3.5f), &fmtLeft, &barNumBr);
+                }
+            }
+        }
+    }
+
+    // Closing double bar line of the last bar
+    {
+        const DispBar& last = tab->bars.back();
+        const float ex = xOf(last.tick1) - 14.0f;
+        if (ex >= clefRight - 10.0f && ex <= static_cast<float>(v.right) + 10.0f) {
+            g.DrawLine(&barPen, ex - 4.0f, yTop, ex - 4.0f, yBot);
+            g.DrawLine(&thickBarPen, ex, yTop, ex, yBot);
+        }
+    }
+
+    // Colors
+    const Gdiplus::Color colBg(255, 16, 18, 23);
+    const Gdiplus::Color colActiveBand(64, 65, 118, 195);
+    const Gdiplus::Color colActivePill(255, 28, 42, 64);
+    const Gdiplus::Color colNote(255, 232, 236, 244);
+    const Gdiplus::Color colNoteActive(255, 255, 218, 112);
+    const Gdiplus::Color colNoteSoft(255, 152, 160, 178);
+    const Gdiplus::Color colNoteSoftActive(255, 224, 195, 122);
+    const Gdiplus::Color colHarmonic(255, 145, 225, 255);
+    const Gdiplus::Color colUnplayable(255, 235, 92, 92);
+    const Gdiplus::Color colSlur(255, 130, 206, 255);
+    const Gdiplus::Color colTie(205, 155, 170, 196);
+    const Gdiplus::Color colSlide(255, 145, 212, 255);
+    const Gdiplus::Color colBend(255, 255, 172, 92);
+    const Gdiplus::Color colVib(255, 255, 185, 95);
+    const Gdiplus::Color colAccent(255, 215, 220, 232);
+
+    Gdiplus::SolidBrush bgBr(colBg);
+    Gdiplus::SolidBrush activeBandBr(colActiveBand);
+    Gdiplus::SolidBrush activePillBr(colActivePill);
+
+    // ---- Pass 1: Active beat highlight, connecting slide lines, fret pills & fret numbers ----
+    for (int bi = firstBar; bi <= lastBar; ++bi) {
+        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
+        for (int k = 0; k < b.nBeats; ++k) {
+            const DispBeat& beat = tab->beats[static_cast<size_t>(b.firstBeat + k)];
+            const float x = xOf(beat.tick);
             const bool active = now >= beat.t0 && now < std::max(beat.t1, beat.t0 + 0.08);
-            if (x < v.left - 40 || x > v.right + 40) {
+
+            // Check if beat or any of its incoming links touches the visible viewport
+            bool beatVisible = (x >= clefRight - 40.0f && x <= static_cast<float>(v.right) + 40.0f);
+            bool anyLinkVisible = beatVisible;
+            if (!anyLinkVisible) {
                 for (int n = 0; n < beat.nNotes; ++n) {
                     const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
-                    if (dn.row >= 0 && dn.row < 10) prevFret[dn.row] = dn.fret;
+                    if (dn.linkFrom != DispLinkKind::None) {
+                        const float px = xOf(dn.prevTick);
+                        if (px <= static_cast<float>(v.right) + 20.0f && x >= clefRight - 20.0f) {
+                            anyLinkVisible = true;
+                            break;
+                        }
+                    }
                 }
-                continue;
             }
-            if (active) {
-                RECT ar = {x - 13, yTop - 12, x + 13, yBot + 12};
-                FillRect(hdc, &ar, activeBrush);
+            if (!anyLinkVisible) continue;
+
+            if (active && beatVisible) {
+                g.FillRectangle(&activeBandBr, x - 13.0f, yTop - 10.0f, 26.0f, (yBot - yTop) + 20.0f);
             }
-            bool palm = false;
+
+            // Strum / brush arrow next to chords
+            if (beat.stroke != 0 && beat.nNotes >= 2 && beatVisible) {
+                int minR = rows, maxR = -1;
+                for (int n = 0; n < beat.nNotes; ++n) {
+                    const int r = tab->notes[static_cast<size_t>(beat.firstNote + n)].row;
+                    if (r >= 0 && r < rows) { minR = std::min(minR, r); maxR = std::max(maxR, r); }
+                }
+                if (maxR > minR) {
+                    const float ax = x - 13.0f;
+                    const float ay1 = topY + static_cast<float>(minR) * rowH;
+                    const float ay2 = topY + static_cast<float>(maxR) * rowH;
+                    Gdiplus::Pen sPen(Gdiplus::Color(180, 165, 178, 200), 1.2f);
+                    g.DrawLine(&sPen, ax, ay1, ax, ay2);
+                    const float tipY = (beat.stroke > 0) ? ay1 : ay2;
+                    const float dir = (beat.stroke > 0) ? 1.0f : -1.0f;
+                    Gdiplus::PointF tri[3] = {
+                        Gdiplus::PointF(ax, tipY - dir * 2.0f),
+                        Gdiplus::PointF(ax - 2.6f, tipY + dir * 3.5f),
+                        Gdiplus::PointF(ax + 2.6f, tipY + dir * 3.5f)
+                    };
+                    Gdiplus::SolidBrush sBr(Gdiplus::Color(180, 165, 178, 200));
+                    g.FillPolygon(&sBr, tri, 3);
+                }
+            }
+
+            // Connecting diagonal slide lines (drawn before fret pills so they tuck neatly under digits)
             for (int n = 0; n < beat.nNotes; ++n) {
                 const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
                 if (dn.row < 0 || dn.row >= rows) continue;
-                const int y = topY + dn.row * rowH;
-                std::wstring lbl = (dn.flags & DF_Dead) ? L"x" : std::to_wstring(dn.fret);
+                const float y = topY + static_cast<float>(dn.row) * rowH;
+
+                if (dn.linkFrom == DispLinkKind::SlideLegato || dn.linkFrom == DispLinkKind::SlideShift) {
+                    const float px = xOf(dn.prevTick);
+                    if (x - px > 12.0f) {
+                        const bool up = (dn.prevFret < 0) || (dn.fret >= dn.prevFret);
+                        const float y1 = up ? (y + 4.2f) : (y - 4.2f);
+                        const float y2 = up ? (y - 4.2f) : (y + 4.2f);
+                        Gdiplus::Pen slPen(colSlide, 1.55f);
+                        slPen.SetStartCap(Gdiplus::LineCapRound);
+                        slPen.SetEndCap(Gdiplus::LineCapRound);
+                        g.DrawLine(&slPen, px + 8.0f, y1, x - 8.0f, y2);
+                    }
+                }
+            }
+
+            if (!beatVisible) continue;
+
+            // Fret pills, fret text, and standalone slide-in / slide-out strokes
+            for (int n = 0; n < beat.nNotes; ++n) {
+                const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
+                if (dn.row < 0 || dn.row >= rows) continue;
+                const float y = topY + static_cast<float>(dn.row) * rowH;
+                const bool isGrace = (dn.flags & DF_Grace) != 0;
+                const Gdiplus::Font* fnt = isGrace ? gUi.gpFretGrace.get() : gUi.gpFret.get();
+
+                std::wstring lbl = (dn.flags & DF_Dead) ? L"X" : std::to_wstring(dn.fret);
                 if (dn.flags & DF_Harmonic) lbl = L"<" + lbl + L">";
                 else if (dn.flags & (DF_Ghost | DF_Tie)) lbl = L"(" + lbl + L")";
-                SelectObject(hdc, fontTab);
-                SIZE sz{};
-                GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-                RECT lr = {x - sz.cx / 2 - 2, y - 8, x + (sz.cx + 1) / 2 + 2, y + 9};
-                FillRect(hdc, &lr, active ? activeBrush : bgBrush);
-                COLORREF col = active ? RGB(255, 214, 110) : RGB(226, 229, 236);
-                if (dn.flags & DF_Grace) col = active ? RGB(255, 214, 110) : RGB(170, 176, 190);
-                if (dn.flags & (DF_Ghost | DF_Tie)) col = active ? RGB(220, 190, 120) : RGB(140, 146, 160);
-                if (dn.flags & DF_Unplayable) col = RGB(235, 90, 90);
-                drawTextW(hdc, lr, lbl, col, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
 
-                SelectObject(hdc, fontTiny);
-                const COLORREF fx = RGB(110, 200, 255);
-                if (dn.flags & DF_Legato) {
-                    const bool up = prevFret[dn.row] < 0 || dn.fret >= prevFret[dn.row];
-                    RECT hr = {x - 16, y - 20, x - 2, y - 8};
-                    drawTextW(hdc, hr, up ? L"h" : L"p", fx, DT_CENTER | DT_SINGLELINE | DT_NOCLIP);
-                }
+                Gdiplus::RectF bounds;
+                g.MeasureString(lbl.c_str(), -1, fnt, Gdiplus::PointF(0, 0), &fmtCenter, &bounds);
+                const float halfW = std::max(5.5f, bounds.Width * 0.5f + 2.5f);
+                const float halfH = isGrace ? 6.0f : 7.5f;
+
+                // Clean cutout behind fret number so string line doesn't strike through it
+                g.FillRectangle(active ? &activePillBr : &bgBr, x - halfW, y - halfH, halfW * 2.0f, halfH * 2.0f);
+
+                Gdiplus::Color col = active ? colNoteActive : colNote;
+                if (dn.flags & DF_Harmonic) col = active ? colNoteActive : colHarmonic;
+                else if (dn.flags & (DF_Ghost | DF_Tie)) col = active ? colNoteSoftActive : colNoteSoft;
+                else if (isGrace) col = active ? colNoteActive : Gdiplus::Color(255, 185, 192, 208);
+                if (dn.flags & DF_Unplayable) col = colUnplayable;
+
+                Gdiplus::SolidBrush txtBr(col);
+                g.DrawString(lbl.c_str(), -1, fnt, Gdiplus::PointF(x, y + 0.5f), &fmtCenter, &txtBr);
+
+                // Standalone Slide-In stroke (/ from below, \ from above)
                 if (dn.flags & DF_SlideIn) {
-                    RECT sr = {lr.left - 10, y - 8, lr.left, y + 8};
-                    drawTextW(hdc, sr, L"/", fx, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+                    const bool fromAbove = (dn.flags & DF_SlideInAbove) != 0;
+                    Gdiplus::Pen slPen(colSlide, 1.5f);
+                    slPen.SetStartCap(Gdiplus::LineCapRound);
+                    slPen.SetEndCap(Gdiplus::LineCapRound);
+                    g.DrawLine(&slPen, x - halfW - 11.0f, fromAbove ? (y - 4.5f) : (y + 4.5f),
+                               x - halfW - 1.5f, fromAbove ? (y + 3.5f) : (y - 3.5f));
                 }
-                if (dn.flags & DF_SlideOut) {
-                    RECT sr = {lr.right, y - 8, lr.right + 10, y + 8};
-                    drawTextW(hdc, sr, L"\\", fx, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+                // Standalone Slide-Out stroke (only if not already linked to next note)
+                if ((dn.flags & DF_SlideOut) && !(dn.flags & DF_SlideLinkedOut)) {
+                    const bool outUp = (dn.flags & DF_SlideOutUp) != 0;
+                    Gdiplus::Pen slPen(colSlide, 1.5f);
+                    slPen.SetStartCap(Gdiplus::LineCapRound);
+                    slPen.SetEndCap(Gdiplus::LineCapRound);
+                    g.DrawLine(&slPen, x + halfW + 1.5f, outUp ? (y + 3.5f) : (y - 3.5f),
+                               x + halfW + 11.0f, outUp ? (y - 4.5f) : (y + 4.5f));
                 }
-                int rx = lr.right + ((dn.flags & DF_SlideOut) ? 10 : 1);
+
+                // Bend curved upward arrow + fraction
                 if (dn.flags & DF_Bend) {
-                    std::wstring b2 = L"b";
-                    const float st = dn.bendSemis;
-                    if (st >= 1.75f) b2 += (st >= 3.5f) ? L"2" : (st >= 2.75f) ? L"1\u00BD" : L"full";
-                    else if (st >= 0.75f) b2 += L"\u00BD";
-                    else if (st > 0.1f) b2 += L"\u00BC";
-                    RECT br = {rx, y - 18, rx + 60, y - 6};
-                    drawTextW(hdc, br, b2, RGB(255, 160, 90), DT_LEFT | DT_SINGLELINE | DT_NOCLIP);
+                    drawBendArrow(x + halfW + 2.0f, y + 1.0f, dn.bendSemis, colBend);
                 }
-                if (dn.flags & DF_Vibrato) {
-                    RECT vr = {rx, y - 6, rx + 20, y + 8};
-                    drawTextW(hdc, vr, L"~", RGB(255, 160, 90), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
-                }
+
+                // Tap "T" / Staccato dot / Accent ">"
                 if (dn.flags & DF_Tap) {
-                    RECT tr2 = {x - 6, y + 7, x + 6, y + 19};
-                    drawTextW(hdc, tr2, L"T", fx, DT_CENTER | DT_SINGLELINE | DT_NOCLIP);
+                    Gdiplus::SolidBrush tBr(colSlur);
+                    g.DrawString(L"T", -1, gUi.gpSmallTech.get(), Gdiplus::PointF(x, y - 16.0f), &fmtTopCenter, &tBr);
                 }
-                if (dn.flags & DF_Palm) palm = true;
-                prevFret[dn.row] = dn.fret;
-            }
-            if (palm) {
-                SelectObject(hdc, fontTiny);
-                RECT pr = {x - 12, yTop - 22, x + 12, yTop - 10};
-                drawTextW(hdc, pr, L"PM", RGB(170, 150, 220), DT_CENTER | DT_SINGLELINE | DT_NOCLIP);
+                if (dn.flags & DF_Staccato) {
+                    Gdiplus::SolidBrush dBr(colAccent);
+                    g.FillEllipse(&dBr, x - 1.8f, y + halfH + 2.0f, 3.6f, 3.6f);
+                }
+                if (dn.flags & DF_Accent) {
+                    Gdiplus::Pen aPen(colAccent, 1.3f);
+                    const float ay = y + halfH + ((dn.flags & DF_Staccato) ? 9.5f : 5.5f);
+                    g.DrawLine(&aPen, x - 4.0f, ay - 2.2f, x + 4.0f, ay);
+                    g.DrawLine(&aPen, x - 4.0f, ay + 2.2f, x + 4.0f, ay);
+                }
             }
         }
     }
-    // closing bar line of the last bar
-    const DispBar& last = tab->bars.back();
-    if (last.tick1 <= tickMax) {
-        SelectObject(hdc, barPen);
-        const int ex = xOf(last.tick1) - 14;
-        MoveToEx(hdc, ex, yTop, nullptr);
-        LineTo(hdc, ex, yBot + 1);
-        MoveToEx(hdc, ex + 3, yTop, nullptr);
-        LineTo(hdc, ex + 3, yBot + 1);
-    }
-    // play head
-    HPEN headPen = CreatePen(PS_SOLID, 2, playing ? RGB(255, 120, 90) : RGB(200, 110, 90));
-    SelectObject(hdc, headPen);
-    MoveToEx(hdc, playX, v.top + 4, nullptr);
-    LineTo(hdc, playX, v.bottom - 4);
 
-    SelectObject(hdc, oldPen);
-    DeleteObject(headPen);
-    DeleteObject(linePen);
-    DeleteObject(barPen);
-    DeleteObject(bgBrush);
-    DeleteObject(activeBrush);
-    RestoreDC(hdc, saved);
+    // ---- Pass 2: Guitar Pro Slurs (H/p/Legato Slide), Tie Arcs, Vibrato Waves, Harmonics, Trills ----
+    const float slurLabelY = static_cast<float>(v.top) + 33.5f;
+    const float vibLaneY   = static_cast<float>(v.top) + 41.5f;
+    float lastVibEndX = -1e9f;
+
+    for (int bi = firstBar; bi <= lastBar; ++bi) {
+        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
+        for (int k = 0; k < b.nBeats; ++k) {
+            const DispBeat& beat = tab->beats[static_cast<size_t>(b.firstBeat + k)];
+            const float x = xOf(beat.tick);
+
+            bool drewSlideLabel = false;
+            bool drewHarmLabel = false;
+            float beatVibEndX = -1e9f;
+            bool beatVibWide = false;
+            float beatTrillEndX = -1e9f;
+
+            // Track top-most legato slide row so chords draw one clean slur arc above the top note
+            int topSlideLegatoRow = 99;
+            float topSlidePrevX = 0.0f;
+            for (int n = 0; n < beat.nNotes; ++n) {
+                const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
+                if (dn.linkFrom == DispLinkKind::SlideLegato && dn.row < topSlideLegatoRow) {
+                    topSlideLegatoRow = dn.row;
+                    topSlidePrevX = xOf(dn.prevTick);
+                }
+            }
+
+            for (int n = 0; n < beat.nNotes; ++n) {
+                const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
+                if (dn.row < 0 || dn.row >= rows) continue;
+                const float y = topY + static_cast<float>(dn.row) * rowH;
+
+                // Linked Hammer-On / Pull-Off / Tie / Slide
+                if (dn.linkFrom != DispLinkKind::None) {
+                    const float px = xOf(dn.prevTick);
+                    const float span = x - px;
+                    if (span > 4.0f && px <= static_cast<float>(v.right) + 20.0f && x >= clefRight - 20.0f) {
+                        const float midX = 0.5f * (px + x);
+                        if (dn.linkFrom == DispLinkKind::Hammer || dn.linkFrom == DispLinkKind::PullOff) {
+                            const float arcH = std::clamp(span * 0.24f, 7.5f, 14.0f);
+                            drawSlurArc(px + 2.0f, x - 2.0f, y - 7.5f, true, arcH, 2.2f, colSlur);
+                            Gdiplus::SolidBrush hpBr(colSlur);
+                            const wchar_t* sym = (dn.linkFrom == DispLinkKind::Hammer) ? L"H" : L"p";
+                            g.DrawString(sym, -1, gUi.gpTech.get(), Gdiplus::PointF(midX, slurLabelY), &fmtTopCenter, &hpBr);
+                        } else if (dn.linkFrom == DispLinkKind::Tie) {
+                            const float arcH = std::clamp(span * 0.18f, 6.0f, 11.0f);
+                            drawSlurArc(px + 4.0f, x - 5.0f, y + 6.5f, false, arcH, 1.7f, colTie);
+                        } else if (dn.linkFrom == DispLinkKind::SlideLegato || dn.linkFrom == DispLinkKind::SlideShift) {
+                            if (dn.linkFrom == DispLinkKind::SlideLegato && dn.row == topSlideLegatoRow) {
+                                const float arcH = std::clamp(span * 0.22f, 7.0f, 13.0f);
+                                drawSlurArc(topSlidePrevX + 2.0f, x - 2.0f, y - 7.5f, true, arcH, 2.0f, colSlide);
+                            }
+                            if (!drewSlideLabel) {
+                                drewSlideLabel = true;
+                                Gdiplus::SolidBrush slBr(colSlide);
+                                g.DrawString(L"sl.", -1, gUi.gpTechItalic.get(), Gdiplus::PointF(midX, slurLabelY), &fmtTopCenter, &slBr);
+                            }
+                        }
+                    }
+                }
+
+                // Vibrato & Trill span collection (deduplicated per beat)
+                if (dn.flags & DF_Vibrato) {
+                    beatVibEndX = std::max(beatVibEndX, std::max(x + 18.0f, xOf(dn.endTick) - 6.0f));
+                    if (dn.flags & DF_WideVibrato) beatVibWide = true;
+                }
+                if (dn.flags & DF_Trill) {
+                    beatTrillEndX = std::max(beatTrillEndX, std::max(x + 22.0f, xOf(dn.endTick) - 6.0f));
+                }
+
+                // Harmonic kind label (N.H. / A.H. / P.H. / T.H.) above staff
+                if ((dn.flags & DF_Harmonic) && !drewHarmLabel && x >= clefRight - 20.0f && x <= static_cast<float>(v.right) + 20.0f) {
+                    drewHarmLabel = true;
+                    const wchar_t* hLbl = L"N.H.";
+                    if (dn.harmonicKind == HarmonicKind::Artificial) hLbl = L"A.H.";
+                    else if (dn.harmonicKind == HarmonicKind::Pinch) hLbl = L"P.H.";
+                    else if (dn.harmonicKind == HarmonicKind::Tapped) hLbl = L"T.H.";
+                    Gdiplus::SolidBrush hBr(colHarmonic);
+                    g.DrawString(hLbl, -1, gUi.gpSmallTech.get(), Gdiplus::PointF(x, slurLabelY), &fmtTopCenter, &hBr);
+                }
+            }
+
+            if (beatTrillEndX > x && beatTrillEndX >= clefRight - 10.0f && x <= static_cast<float>(v.right) + 20.0f) {
+                Gdiplus::SolidBrush trBr(colVib);
+                g.DrawString(L"tr", -1, gUi.gpTechItalic.get(), Gdiplus::PointF(x - 6.0f, vibLaneY - 7.5f), &fmtLeft, &trBr);
+                if (beatTrillEndX > x + 14.0f) {
+                    drawVibratoWave(x + 11.0f, beatTrillEndX, vibLaneY, false, colVib);
+                }
+                lastVibEndX = std::max(lastVibEndX, beatTrillEndX);
+            } else if (beatVibEndX > x && beatVibEndX >= clefRight - 10.0f && x <= static_cast<float>(v.right) + 20.0f) {
+                const float vx0 = std::max(x - 2.0f, lastVibEndX + 4.0f);
+                if (beatVibEndX > vx0 + 6.0f) {
+                    drawVibratoWave(vx0, beatVibEndX, vibLaneY, beatVibWide, colVib);
+                    lastVibEndX = beatVibEndX;
+                }
+            }
+        }
+    }
+
+    // Playhead line + top chevron indicator
+    {
+        const Gdiplus::Color headCol = playing ? Gdiplus::Color(255, 255, 118, 88) : Gdiplus::Color(220, 200, 110, 90);
+        Gdiplus::Pen headPen(headCol, 1.8f);
+        g.DrawLine(&headPen, playX, static_cast<float>(v.top + 6), playX, static_cast<float>(v.bottom - 5));
+        Gdiplus::PointF chev[3] = {
+            Gdiplus::PointF(playX - 4.5f, static_cast<float>(v.top + 3)),
+            Gdiplus::PointF(playX + 4.5f, static_cast<float>(v.top + 3)),
+            Gdiplus::PointF(playX,        static_cast<float>(v.top + 9.5f))
+        };
+        Gdiplus::SolidBrush headBr(headCol);
+        g.FillPolygon(&headBr, chev, 3);
+    }
+
+    // ---- Fixed Left "TAB" Clef Header ----
+    g.SetClip(Gdiplus::RectF(static_cast<float>(v.left + 2), static_cast<float>(v.top + 2),
+                             static_cast<float>(v.right - v.left - 4),
+                             static_cast<float>(v.bottom - v.top - 4)));
+    {
+        Gdiplus::SolidBrush clefBg(Gdiplus::Color(255, 19, 22, 28));
+        g.FillRectangle(&clefBg, static_cast<float>(v.left + 2), static_cast<float>(v.top + 2),
+                        static_cast<float>(kTabClefW - 2.0), static_cast<float>(v.bottom - v.top - 4));
+
+        // Extend string lines across the clef area
+        Gdiplus::Pen strPen(Gdiplus::Color(255, 68, 75, 90), 1.0f);
+        for (int r = 0; r < rows; ++r) {
+            const float y = topY + static_cast<float>(r) * rowH;
+            g.DrawLine(&strPen, static_cast<float>(v.left + 6), y, clefRight, y);
+        }
+
+        // Vertical staff start line & subtle divider at clefRight
+        g.DrawLine(&barPen, static_cast<float>(v.left + 6), yTop, static_cast<float>(v.left + 6), yBot);
+        Gdiplus::Pen divPen(Gdiplus::Color(255, 48, 54, 68), 1.0f);
+        g.DrawLine(&divPen, clefRight, static_cast<float>(v.top + 2), clefRight, static_cast<float>(v.bottom - 2));
+
+        // Stacked "T A B" clef letters with clean backing behind them
+        const float midStaffY = 0.5f * (yTop + yBot);
+        const float letterGap = std::clamp((yBot - yTop) * 0.27f, 16.0f, 30.0f);
+        const float cx = static_cast<float>(v.left) + static_cast<float>(kTabClefW) * 0.54f;
+        const wchar_t* letters[3] = {L"T", L"A", L"B"};
+        Gdiplus::SolidBrush clefTxt(Gdiplus::Color(255, 178, 186, 204));
+        for (int i = 0; i < 3; ++i) {
+            const float ly = midStaffY + static_cast<float>(i - 1) * letterGap;
+            g.FillRectangle(&clefBg, cx - 7.0f, ly - 8.0f, 14.0f, 16.0f);
+            g.DrawString(letters[i], -1, gUi.gpClef.get(), Gdiplus::PointF(cx, ly), &fmtCenter, &clefTxt);
+        }
+    }
 }
 
 void paintUI(HWND hwnd) {
@@ -852,15 +1419,13 @@ void paintUI(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
 
-    HDC hdc = CreateCompatibleDC(hdcWin);
-    HBITMAP bmp = CreateCompatibleBitmap(hdcWin, rc.right, rc.bottom);
-    HGDIOBJ oldBmp = SelectObject(hdc, bmp);
+    gUi.ensureFonts();
+    HDC hdc = gUi.ensureBackbuffer(hdcWin, rc.right, rc.bottom);
+    if (!hdc) { EndPaint(hwnd, &ps); return; }
 
-    HFONT fontTitle = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
-    HFONT fontUi = CreateFontA(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
-    HFONT fontSmall = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
-    HFONT fontTab = CreateFontA(15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Consolas");
-    HFONT fontTiny = CreateFontA(12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+    HFONT fontTitle = gUi.fontTitle;
+    HFONT fontUi    = gUi.fontUi;
+    HFONT fontSmall = gUi.fontSmall;
 
     // Dark studio background
     HBRUSH bg = CreateSolidBrush(RGB(20, 22, 27));
@@ -1047,17 +1612,9 @@ void paintUI(HWND hwnd) {
         "Click fretboard to play | Drag to STRUM | L/R-click chord pads | Z-M & Q-I notes, Space=Strum, 1-5=Guitar, Up/Down=Bend, F1-F12=Technique | Ctrl+O tab";
     TextOutA(hdc, 40, 622, legend, static_cast<int>(std::strlen(legend)));
 
-    paintTabPanel(hdc, fontUi, fontSmall, fontTab, fontTiny);
+    paintTabPanel(hdc, fontUi, fontSmall);
 
     BitBlt(hdcWin, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
-    SelectObject(hdc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(hdc);
-    DeleteObject(fontTitle);
-    DeleteObject(fontUi);
-    DeleteObject(fontSmall);
-    DeleteObject(fontTab);
-    DeleteObject(fontTiny);
     EndPaint(hwnd, &ps);
 }
 
@@ -1113,6 +1670,8 @@ int vkToMidi(WPARAM vk) {
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
     case WM_TIMER:
         purgeRetiredTabs();
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1139,8 +1698,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (inRect(kTabViewRect) && gApp.tab && !gApp.tab->bars.empty()) {
-            const RECT v = kTabViewRect;
-            const int playX = v.left + (v.right - v.left) / 4;
+            const double playX = tabPlayX();
             const double tick = gApp.tab->tickAt(gApp.tabTime.load()) + (mx - playX) / kTabPxPerTick;
             tabSeek(gApp.tab->bars[static_cast<size_t>(gApp.tab->barAtTick(tick))].t0);
             return 0;
@@ -1322,6 +1880,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
+    timeBeginPeriod(1);
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
     // Open first available MIDI input device if connected
     if (midiInGetNumDevs() > 0) {
         MIDIINCAPSA caps{};
@@ -1360,7 +1923,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
             LocalFree(argv);
         }
     }
-    SetTimer(hwnd, 1, 33, nullptr); // ~30 fps scope & string glow refresh
+    SetTimer(hwnd, 1, 16, nullptr); // ~60 fps smooth tab scrolling & scope refresh
 
     MSG msg{};
     while (GetMessageA(&msg, nullptr, 0, 0)) {
@@ -1374,5 +1937,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         midiInStop(gApp.hMidiIn);
         midiInClose(gApp.hMidiIn);
     }
+    gUi.destroy();
+    Gdiplus::GdiplusShutdown(gdiplusToken);
+    timeEndPeriod(1);
     return 0;
 }
