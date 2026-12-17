@@ -26,6 +26,7 @@ using std::min;
 #include "tab/gp_reader.h"
 #include "tab/tab_compiler.h"
 #include "tab/tab_player.h"
+#include "app/tab_view.h"
 
 #include <array>
 #include <atomic>
@@ -187,6 +188,11 @@ struct AppState {
     std::wstring fileName, titleW, artistW, trackW;
     std::array<int, 6> engineTuning{40, 45, 50, 55, 59, 64};
     double tabSpeed = 1.0;
+
+    // ---- Top-level navigation & TabView ----
+    int activeTab = 0;        // 0 = Guitar Simulator, 1 = Tab Player
+    int simOffsetX = 0;       // Horizontal centering offset for Guitar Simulator tab
+    pg::ui::TabView tabView;
 };
 
 static AppState gApp;
@@ -478,28 +484,24 @@ void audioThreadMain() {
 }
 
 // ---- GUI Layout Constants ----
-constexpr int kWinW = 1060;
-constexpr int kWinH = 916;
-constexpr RECT kFretRect = {40, 190, 1020, 410};
+constexpr int kWinW = 1280;
+constexpr int kWinH = 860;
+constexpr int kMinWinW = 1060;
+constexpr int kMinWinH = 700;
+constexpr int kTopBarH = 44;
 
-// ---- Tab player panel ----
-constexpr RECT kTabOpenRect = {40, 648, 146, 676};
-constexpr RECT kTabPlayRect = {152, 648, 236, 676};
-constexpr RECT kTabStopRect = {242, 648, 306, 676};
-constexpr RECT kTabPrevRect = {312, 648, 340, 676};
-constexpr RECT kTabTrackRect = {342, 648, 708, 676};
-constexpr RECT kTabNextRect = {710, 648, 738, 676};
-constexpr RECT kTabSpeedRect = {746, 648, 1020, 676};
-constexpr RECT kTabInfoRect = {40, 680, 1020, 700};
-constexpr RECT kTabViewRect = {40, 704, 1020, 904};
-constexpr double kTabClefW = 34.0;
-constexpr double kTabPxPerTick = 0.115; // a quarter note ~ 110 px
-constexpr double kSpeedMin = 0.25, kSpeedMax = 1.5;
-
-inline double tabPlayX() {
-    const double left = kTabViewRect.left + kTabClefW;
-    return left + (kTabViewRect.right - left) * 0.23;
+inline RECT getTopTabBtnRect(int idx) {
+    return {245 + idx * 148, 8, 245 + idx * 148 + 140, 36};
 }
+
+inline RECT getFretRect() { return {gApp.simOffsetX + 40, kTopBarH + 158, gApp.simOffsetX + 1020, kTopBarH + 378}; }
+inline RECT getInstBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 198, kTopBarH + 20, gApp.simOffsetX + 40 + i * 198 + 188, kTopBarH + 54}; }
+inline RECT getPickupBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 102, kTopBarH + 68, gApp.simOffsetX + 40 + i * 102 + 94, kTopBarH + 98}; }
+inline RECT getPluckBtnRect(int i) { return {gApp.simOffsetX + 580 + i * 74, kTopBarH + 68, gApp.simOffsetX + 580 + i * 74 + 68, kTopBarH + 98}; }
+inline RECT getSliderRect(int i) { return {gApp.simOffsetX + 40 + i * 248, kTopBarH + 114, gApp.simOffsetX + 40 + i * 248 + 230, kTopBarH + 142}; }
+inline RECT getChordBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 124, kTopBarH + 402, gApp.simOffsetX + 40 + i * 124 + 114, kTopBarH + 446}; }
+inline RECT getScopeRect() { return {gApp.simOffsetX + 40, kTopBarH + 464, gApp.simOffsetX + 1020, kTopBarH + 584}; }
+inline RECT getSimTabBannerRect() { return {gApp.simOffsetX + 40, kTopBarH + 616, gApp.simOffsetX + 1020, kTopBarH + 648}; }
 
 double getSmoothTabTime() {
     double t = 0.0, spd = 1.0;
@@ -531,11 +533,6 @@ double getSmoothTabTime() {
     return gApp.smoothTabTime;
 }
 
-struct UiButton {
-    RECT r;
-    const char* label;
-};
-
 void drawRoundedRect(HDC hdc, RECT r, COLORREF fill, COLORREF border, int rad = 6) {
     HBRUSH br = CreateSolidBrush(fill);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
@@ -553,12 +550,6 @@ void drawTextCentered(HDC hdc, RECT r, const char* txt, COLORREF col) {
     SetBkMode(hdc, TRANSPARENT);
     DrawTextA(hdc, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
-
-RECT getInstBtnRect(int i) { return {40 + i * 198, 52, 40 + i * 198 + 188, 86}; }
-RECT getPickupBtnRect(int i) { return {40 + i * 102, 100, 40 + i * 102 + 94, 130}; }
-RECT getPluckBtnRect(int i) { return {580 + i * 74, 100, 580 + i * 74 + 68, 130}; }
-RECT getSliderRect(int i) { return {40 + i * 248, 146, 40 + i * 248 + 230, 174}; }
-RECT getChordBtnRect(int i) { return {40 + i * 124, 434, 40 + i * 124 + 114, 478}; }
 
 std::wstring widen(const std::string& s, bool legacy) {
     if (s.empty()) return {};
@@ -601,6 +592,7 @@ void sendSelectedTrack(bool autoplay, double startTime) {
     gApp.tabTime.store(c.x);
     gApp.smoothTabTime = c.x;
     gApp.smoothTabValid = false;
+    gApp.tabView.onTabChanged();
     pushCmd(c);
     purgeRetiredTabs();
 }
@@ -632,7 +624,9 @@ bool loadTabFile(HWND hwnd, const std::wstring& path) {
     gApp.fileName = std::filesystem::path(path).filename().wstring();
     gApp.titleW = widen(gApp.song->title, gApp.song->legacyEncoding);
     gApp.artistW = widen(gApp.song->artist, gApp.song->legacyEncoding);
+    gApp.tabView.onSongChanged(gApp.song.get(), gApp.playable);
     sendSelectedTrack(false, 0.0);
+    gApp.activeTab = 1; // Switch directly to Tab Player tab
     return true;
 }
 
@@ -681,14 +675,38 @@ void tabChangeTrack(int delta) {
     gApp.trackSel = ((gApp.trackSel + delta) % n + n) % n;
     sendSelectedTrack(gApp.tabPlaying.load(), gApp.tabTime.load());
 }
-void tabSetSpeedFromMouse(int mx) {
-    const RECT r = kTabSpeedRect;
-    const double v = std::clamp(static_cast<double>(mx - r.left) / std::max(1, static_cast<int>(r.right - r.left)), 0.0, 1.0);
-    gApp.tabSpeed = std::round((kSpeedMin + v * (kSpeedMax - kSpeedMin)) * 20.0) / 20.0;
+void tabSetSpeed(double speed) {
+    gApp.tabSpeed = std::clamp(speed, 0.25, 1.50);
     AudioCmd c{};
     c.type = CmdType::TabSpeed;
     c.x = gApp.tabSpeed;
     pushCmd(c);
+}
+
+void tabSelectPlayable(int idx, int seekMasterBar = -1) {
+    if (!gApp.song || gApp.playable.empty()) return;
+    gApp.trackSel = std::clamp(idx, 0, static_cast<int>(gApp.playable.size()) - 1);
+    const bool wasPlaying = gApp.tabPlaying.load();
+    double startT = gApp.tabTime.load();
+    sendSelectedTrack(false, startT);
+    if (seekMasterBar >= 0 && gApp.tab) {
+        startT = pg::ui::TabView::timeForMasterBar(gApp.tab.get(), seekMasterBar);
+        tabSeek(startT);
+    }
+    if (wasPlaying) tabTogglePlay();
+}
+
+void applyTabViewAction(HWND hwnd, const pg::ui::TabViewAction& act) {
+    switch (act.kind) {
+    case pg::ui::TabViewActionKind::None: break;
+    case pg::ui::TabViewActionKind::OpenDialog: openTabDialog(hwnd); break;
+    case pg::ui::TabViewActionKind::TogglePlay: tabTogglePlay(); break;
+    case pg::ui::TabViewActionKind::Stop: tabStop(); break;
+    case pg::ui::TabViewActionKind::SeekTime: tabSeek(act.value); break;
+    case pg::ui::TabViewActionKind::SelectPlayableTrack: tabSelectPlayable(act.index); break;
+    case pg::ui::TabViewActionKind::SelectTrackAndSeekMaster: tabSelectPlayable(act.index, act.masterBar); break;
+    case pg::ui::TabViewActionKind::SetSpeed: tabSetSpeed(act.value); break;
+    }
 }
 
 std::wstring fmtTime(double sec) {
@@ -716,32 +734,13 @@ struct UiCache {
     HFONT fontTab = nullptr;
     HFONT fontTiny = nullptr;
 
-    std::unique_ptr<Gdiplus::Font> gpFret;
-    std::unique_ptr<Gdiplus::Font> gpFretGrace;
-    std::unique_ptr<Gdiplus::Font> gpClef;
-    std::unique_ptr<Gdiplus::Font> gpBarNum;
-    std::unique_ptr<Gdiplus::Font> gpMarker;
-    std::unique_ptr<Gdiplus::Font> gpTech;
-    std::unique_ptr<Gdiplus::Font> gpTechItalic;
-    std::unique_ptr<Gdiplus::Font> gpSmallTech;
-
     void ensureFonts() {
         if (!fontTitle) {
-            fontTitle = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+            fontTitle = CreateFontA(20, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
             fontUi    = CreateFontA(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
             fontSmall = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
             fontTab   = CreateFontA(15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Consolas");
             fontTiny  = CreateFontA(12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
-        }
-        if (!gpFret) {
-            gpFret       = std::make_unique<Gdiplus::Font>(L"Segoe UI", 13.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            gpFretGrace  = std::make_unique<Gdiplus::Font>(L"Segoe UI", 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            gpClef       = std::make_unique<Gdiplus::Font>(L"Segoe UI", 15.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            gpBarNum     = std::make_unique<Gdiplus::Font>(L"Segoe UI", 11.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            gpMarker     = std::make_unique<Gdiplus::Font>(L"Segoe UI", 11.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            gpTech       = std::make_unique<Gdiplus::Font>(L"Georgia",  12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            gpTechItalic = std::make_unique<Gdiplus::Font>(L"Georgia",  11.5f, Gdiplus::FontStyleItalic, Gdiplus::UnitPixel);
-            gpSmallTech  = std::make_unique<Gdiplus::Font>(L"Segoe UI", 10.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         }
     }
 
@@ -762,14 +761,6 @@ struct UiCache {
     }
 
     void destroy() {
-        gpFret.reset();
-        gpFretGrace.reset();
-        gpClef.reset();
-        gpBarNum.reset();
-        gpMarker.reset();
-        gpTech.reset();
-        gpTechItalic.reset();
-        gpSmallTech.reset();
         if (memBmp) {
             SelectObject(memDc, oldBmp);
             DeleteObject(memBmp);
@@ -786,631 +777,52 @@ struct UiCache {
 
 static UiCache gUi;
 
-void paintTabPanel(HDC hdc, HFONT fontUi, HFONT fontSmall) {
-    using namespace pg::tab;
-    const CompiledTab* tab = gApp.tab.get();
-    const bool playing = gApp.tabPlaying.load(std::memory_order_relaxed);
-    const double now = getSmoothTabTime();
+void paintTopNavBar(HDC hdc, RECT rc, HFONT fontTitle, HFONT fontUi, HFONT fontSmall) {
+    RECT rBar = {0, 0, rc.right, kTopBarH};
+    HBRUSH barBg = CreateSolidBrush(RGB(26, 29, 36));
+    FillRect(hdc, &rBar, barBg);
+    DeleteObject(barBg);
 
-    // Toolbar
+    HPEN sep = CreatePen(PS_SOLID, 1, RGB(50, 55, 68));
+    HGDIOBJ oldP = SelectObject(hdc, sep);
+    MoveToEx(hdc, 0, kTopBarH - 1, nullptr);
+    LineTo(hdc, rc.right, kTopBarH - 1);
+    SelectObject(hdc, oldP);
+    DeleteObject(sep);
+
+    SelectObject(hdc, fontTitle);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(238, 240, 248));
+    TextOutA(hdc, 18, 12, "PhysicalGuitar", 14);
+
+    // Navigation Tabs
+    static const char* kTabLabels[2] = {"Guitar Simulator", "Tab Player"};
     SelectObject(hdc, fontUi);
-    drawRoundedRect(hdc, kTabOpenRect, RGB(34, 38, 46), RGB(62, 68, 80));
-    drawTextCentered(hdc, kTabOpenRect, "Open Tab...", RGB(225, 230, 240));
-    const COLORREF playFill = playing ? RGB(48, 145, 105) : RGB(34, 38, 46);
-    drawRoundedRect(hdc, kTabPlayRect, tab ? playFill : RGB(28, 30, 36), playing ? RGB(95, 215, 160) : RGB(62, 68, 80));
-    drawTextCentered(hdc, kTabPlayRect, playing ? "Pause" : "Play", tab ? RGB(240, 242, 248) : RGB(95, 100, 110));
-    drawRoundedRect(hdc, kTabStopRect, RGB(34, 38, 46), RGB(62, 68, 80));
-    drawTextCentered(hdc, kTabStopRect, "Stop", tab ? RGB(225, 230, 240) : RGB(95, 100, 110));
-    const bool multi = gApp.playable.size() > 1;
-    drawRoundedRect(hdc, kTabPrevRect, RGB(34, 38, 46), RGB(62, 68, 80));
-    drawTextCentered(hdc, kTabPrevRect, "<", multi ? RGB(225, 230, 240) : RGB(95, 100, 110));
-    drawRoundedRect(hdc, kTabNextRect, RGB(34, 38, 46), RGB(62, 68, 80));
-    drawTextCentered(hdc, kTabNextRect, ">", multi ? RGB(225, 230, 240) : RGB(95, 100, 110));
-    drawRoundedRect(hdc, kTabTrackRect, RGB(26, 29, 35), RGB(52, 56, 66));
+    for (int i = 0; i < 2; ++i) {
+        const bool sel = (gApp.activeTab == i);
+        RECT tr = getTopTabBtnRect(i);
+        drawRoundedRect(hdc, tr,
+                        sel ? RGB(45, 118, 210) : RGB(34, 38, 46),
+                        sel ? RGB(100, 175, 255) : RGB(58, 64, 78), 6);
+        drawTextCentered(hdc, tr, kTabLabels[i], sel ? RGB(255, 255, 255) : RGB(178, 185, 200));
+        // Live playing indicator dot on Tab Player tab
+        if (i == 1 && gApp.tabPlaying.load(std::memory_order_relaxed)) {
+            HBRUSH dot = CreateSolidBrush(RGB(86, 232, 152));
+            HGDIOBJ oldB = SelectObject(hdc, dot);
+            Ellipse(hdc, tr.right - 16, tr.top + 10, tr.right - 8, tr.top + 18);
+            SelectObject(hdc, oldB);
+            DeleteObject(dot);
+        }
+    }
+
+    // Right status telemetry
     SelectObject(hdc, fontSmall);
-    RECT tr = kTabTrackRect;
-    tr.left += 8; tr.right -= 8;
-    drawTextW(hdc, tr, tab ? gApp.trackW : std::wstring(L"No tab loaded"), tab ? RGB(225, 230, 240) : RGB(120, 126, 138),
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    {
-        const RECT sr = kTabSpeedRect;
-        drawRoundedRect(hdc, sr, RGB(28, 31, 38), RGB(58, 63, 74), 4);
-        RECT fillR = sr;
-        fillR.left += 2; fillR.top += 2; fillR.bottom -= 2;
-        const double v = (gApp.tabSpeed - kSpeedMin) / (kSpeedMax - kSpeedMin);
-        fillR.right = fillR.left + static_cast<int>((sr.right - sr.left - 4) * std::clamp(v, 0.0, 1.0));
-        drawRoundedRect(hdc, fillR, RGB(120, 90, 170), RGB(160, 130, 215), 3);
-        char lbl[48];
-        std::snprintf(lbl, sizeof(lbl), "Tab Speed: %.0f%%", gApp.tabSpeed * 100.0);
-        SelectObject(hdc, fontUi);
-        drawTextCentered(hdc, sr, lbl, RGB(240, 242, 248));
-    }
-
-    // Info line
-    SelectObject(hdc, fontSmall);
-    if (tab) {
-        std::wstring info = gApp.titleW.empty() ? gApp.fileName : gApp.titleW;
-        if (!gApp.artistW.empty()) info += L"  \u2014  " + gApp.artistW;
-        const int bar = tab->bars.empty() ? 0 : tab->barAtTime(now);
-        info += L"   |   " + widen(tab->format, false) + L"   |   Bar " +
-                std::to_wstring(tab->bars.empty() ? 0 : tab->bars[static_cast<size_t>(bar)].master + 1) + L"  (" +
-                std::to_wstring(bar + 1) + L"/" + std::to_wstring(tab->bars.size()) + L" played)   |   " +
-                fmtTime(now) + L" / " + fmtTime(tab->duration);
-        if (tab->remapped) info += L"   |   notes re-placed onto 6 strings";
-        if (tab->unplayableNotes) info += L"   |   " + std::to_wstring(tab->unplayableNotes) + L" notes out of range";
-        drawTextW(hdc, kTabInfoRect, info, RGB(140, 195, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    } else {
-        drawTextW(hdc, kTabInfoRect,
-                  L"Tab player: open a Guitar Pro file (.gp3 .gp4 .gp5 .gpx .gp) with Ctrl+O or drag it onto the window. "
-                  L"Enter = play/pause, Home = stop, PgUp/PgDn = track, click the tab to jump to a bar.",
-                  RGB(120, 126, 138), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-
-    // Tab staff container
-    const RECT v = kTabViewRect;
-    const COLORREF bgCol = RGB(16, 18, 23);
-    drawRoundedRect(hdc, v, bgCol, RGB(52, 58, 72), 6);
-    if (!tab || tab->bars.empty()) return;
-
-    // Anti-aliased, sub-pixel GDI+ tab staff renderer
-    Gdiplus::Graphics g(hdc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-
-    const float clefRight = static_cast<float>(v.left) + static_cast<float>(kTabClefW);
-    const float playX = static_cast<float>(tabPlayX());
-    const int rows = std::clamp(tab->stringRows, 1, 10);
-    const float topY = static_cast<float>(v.top) + 56.0f;
-    const float rowH = std::min(22.0f, static_cast<float>(v.bottom - 24 - (v.top + 56)) / std::max(1, rows - 1));
-    const float yTop = topY;
-    const float yBot = topY + static_cast<float>(rows - 1) * rowH;
-
-    const double cur = tab->tickAt(now);
-    auto xOf = [&](double tick) -> float {
-        return static_cast<float>(playX + (tick - cur) * kTabPxPerTick);
-    };
-    const double tickMin = cur - (playX - clefRight) / kTabPxPerTick;
-    const double tickMax = cur + (static_cast<double>(v.right) - playX) / kTabPxPerTick;
-
-    // GDI+ string formats
-    Gdiplus::StringFormat fmtCenter(Gdiplus::StringFormat::GenericTypographic());
-    fmtCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-    fmtCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    fmtCenter.SetFormatFlags(fmtCenter.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
-
-    Gdiplus::StringFormat fmtLeft(Gdiplus::StringFormat::GenericTypographic());
-    fmtLeft.SetAlignment(Gdiplus::StringAlignmentNear);
-    fmtLeft.SetLineAlignment(Gdiplus::StringAlignmentNear);
-    fmtLeft.SetFormatFlags(fmtLeft.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
-
-    Gdiplus::StringFormat fmtTopCenter(Gdiplus::StringFormat::GenericTypographic());
-    fmtTopCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-    fmtTopCenter.SetLineAlignment(Gdiplus::StringAlignmentNear);
-    fmtTopCenter.SetFormatFlags(fmtTopCenter.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
-
-    // Drawing helpers
-    auto drawSlurArc = [&](float x1, float x2, float y, bool above, float arcH, float thick, const Gdiplus::Color& col) {
-        const float dx = x2 - x1;
-        if (dx < 3.0f) return;
-        const float dir = above ? -1.0f : 1.0f;
-        const float h = dir * arcH;
-        const float hi = dir * std::max(1.2f, arcH - thick);
-        Gdiplus::GraphicsPath path;
-        path.AddBezier(x1, y, x1 + dx * 0.25f, y + h, x2 - dx * 0.25f, y + h, x2, y);
-        path.AddBezier(x2, y, x2 - dx * 0.25f, y + hi, x1 + dx * 0.25f, y + hi, x1, y);
-        path.CloseFigure();
-        Gdiplus::SolidBrush br(col);
-        g.FillPath(&br, &path);
-    };
-
-    auto drawVibratoWave = [&](float x1, float x2, float y, bool wide, const Gdiplus::Color& col) {
-        const float span = x2 - x1;
-        if (span < 6.0f) return;
-        const float step = wide ? 4.4f : 3.4f;
-        const float amp = wide ? 3.1f : 2.1f;
-        const int n = std::clamp(static_cast<int>(span / step) + 1, 3, 256);
-        std::vector<Gdiplus::PointF> pts;
-        pts.reserve(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) {
-            const float px = x1 + static_cast<float>(i) * (span / static_cast<float>(n - 1));
-            const float py = y + ((i & 1) ? -amp : amp);
-            pts.push_back(Gdiplus::PointF(px, py));
-        }
-        Gdiplus::Pen pen(col, wide ? 1.8f : 1.4f);
-        pen.SetLineJoin(Gdiplus::LineJoinRound);
-        pen.SetStartCap(Gdiplus::LineCapRound);
-        pen.SetEndCap(Gdiplus::LineCapRound);
-        g.DrawLines(&pen, pts.data(), n);
-    };
-
-    auto drawBendArrow = [&](float x0, float y0, float bendSemis, const Gdiplus::Color& col) {
-        const float x1 = x0 + 15.0f;
-        const float y1 = y0 - 15.0f;
-        Gdiplus::Pen pen(col, 1.45f);
-        pen.SetStartCap(Gdiplus::LineCapRound);
-        g.DrawBezier(&pen, x0, y0, x0 + 11.5f, y0, x1, y0 - 4.0f, x1, y1 + 1.5f);
-        Gdiplus::PointF tri[3] = {
-            Gdiplus::PointF(x1, y1 - 3.0f),
-            Gdiplus::PointF(x1 - 3.2f, y1 + 2.6f),
-            Gdiplus::PointF(x1 + 3.2f, y1 + 2.6f)
-        };
-        Gdiplus::SolidBrush br(col);
-        g.FillPolygon(&br, tri, 3);
-        std::wstring lbl;
-        if (bendSemis >= 3.5f) lbl = L"2";
-        else if (bendSemis >= 2.75f) lbl = L"1\u00BD";
-        else if (bendSemis >= 1.75f) lbl = L"full";
-        else if (bendSemis >= 0.75f) lbl = L"\u00BD";
-        else if (bendSemis > 0.1f) lbl = L"\u00BC";
-        else lbl = L"b";
-        g.DrawString(lbl.c_str(), -1, gUi.gpSmallTech.get(), Gdiplus::PointF(x1, y1 - 14.5f), &fmtTopCenter, &br);
-    };
-
-    // Clip scrolling content to staff interior (right of the pinned TAB clef)
-    g.SetClip(Gdiplus::RectF(clefRight, static_cast<float>(v.top + 2),
-                             static_cast<float>(v.right - 2) - clefRight,
-                             static_cast<float>(v.bottom - v.top - 4)));
-
-    // String lines across the scrolling area
-    {
-        Gdiplus::Pen strPen(Gdiplus::Color(255, 68, 75, 90), 1.0f);
-        for (int r = 0; r < rows; ++r) {
-            const float y = topY + static_cast<float>(r) * rowH;
-            g.DrawLine(&strPen, clefRight, y, static_cast<float>(v.right - 4), y);
-        }
-    }
-
-    const int firstBar = std::max(0, tab->barAtTick(tickMin) - 1);
-    int lastBar = firstBar;
-    for (int bi = firstBar; bi < static_cast<int>(tab->bars.size()); ++bi) {
-        if (tab->bars[static_cast<size_t>(bi)].tick0 > tickMax + 960.0) break;
-        lastBar = bi;
-    }
-
-    // Collect contiguous Palm Mute and Let Ring spans across visible bars
-    struct Span { double tick0 = 0, tick1 = 0; };
-    std::vector<Span> pmSpans, lrSpans;
-    auto pushSpan = [](std::vector<Span>& vec, double t0, double t1) {
-        if (!vec.empty() && t0 <= vec.back().tick1 + 240.0) {
-            vec.back().tick1 = std::max(vec.back().tick1, t1);
-        } else {
-            vec.push_back({t0, t1});
-        }
-    };
-    for (int bi = firstBar; bi <= lastBar; ++bi) {
-        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
-        for (int k = 0; k < b.nBeats; ++k) {
-            const DispBeat& beat = tab->beats[static_cast<size_t>(b.firstBeat + k)];
-            bool hasPm = false, hasLr = false;
-            for (int n = 0; n < beat.nNotes; ++n) {
-                const uint32_t fl = tab->notes[static_cast<size_t>(beat.firstNote + n)].flags;
-                if (fl & DF_Palm) hasPm = true;
-                if (fl & DF_LetRing) hasLr = true;
-            }
-            if (hasPm) pushSpan(pmSpans, beat.tick, beat.endTick);
-            if (hasLr) pushSpan(lrSpans, beat.tick, beat.endTick);
-        }
-    }
-
-    // Draw Palm Mute ("P.M. - - - -|") and Let Ring ("let ring - - -|") spans in top margin
-    {
-        const float pmY = static_cast<float>(v.top) + 18.0f;
-        const float lrY = static_cast<float>(v.top) + 18.0f;
-        Gdiplus::SolidBrush pmBr(Gdiplus::Color(255, 182, 162, 232));
-        Gdiplus::Pen pmDash(Gdiplus::Color(200, 182, 162, 232), 1.1f);
-        pmDash.SetDashStyle(Gdiplus::DashStyleDash);
-        for (const auto& sp : pmSpans) {
-            const float x0 = xOf(sp.tick0) - 8.0f;
-            const float x1 = xOf(sp.tick1) - 6.0f;
-            if (x1 < clefRight - 20.0f || x0 > static_cast<float>(v.right) + 20.0f) continue;
-            g.DrawString(L"P.M.", -1, gUi.gpTech.get(), Gdiplus::PointF(x0, pmY), &fmtLeft, &pmBr);
-            if (x1 > x0 + 34.0f) {
-                const float ly = pmY + 7.5f;
-                g.DrawLine(&pmDash, x0 + 30.0f, ly, x1, ly);
-                Gdiplus::Pen tickPen(Gdiplus::Color(200, 182, 162, 232), 1.1f);
-                g.DrawLine(&tickPen, x1, ly, x1, ly + 4.5f);
-            }
-        }
-        Gdiplus::SolidBrush lrBr(Gdiplus::Color(255, 145, 205, 245));
-        Gdiplus::Pen lrDash(Gdiplus::Color(175, 145, 205, 245), 1.0f);
-        lrDash.SetDashStyle(Gdiplus::DashStyleDot);
-        for (const auto& sp : lrSpans) {
-            const float x0 = xOf(sp.tick0) - 8.0f;
-            const float x1 = xOf(sp.tick1) - 6.0f;
-            if (x1 < clefRight - 20.0f || x0 > static_cast<float>(v.right) + 20.0f) continue;
-            // Offset slightly down if a PM span overlaps the same start x
-            float y = lrY;
-            for (const auto& pm : pmSpans) {
-                if (sp.tick0 < pm.tick1 && sp.tick1 > pm.tick0) { y = pmY + 12.0f; break; }
-            }
-            g.DrawString(L"let ring", -1, gUi.gpTechItalic.get(), Gdiplus::PointF(x0, y), &fmtLeft, &lrBr);
-            if (x1 > x0 + 48.0f) {
-                const float ly = y + 7.0f;
-                g.DrawLine(&lrDash, x0 + 44.0f, ly, x1, ly);
-                Gdiplus::Pen tickPen(Gdiplus::Color(175, 145, 205, 245), 1.0f);
-                g.DrawLine(&tickPen, x1, ly, x1, ly + 4.0f);
-            }
-        }
-    }
-
-    // Bar lines, repeat signs, bar numbers, time signatures, markers
-    Gdiplus::Pen barPen(Gdiplus::Color(255, 138, 146, 164), 1.15f);
-    Gdiplus::Pen thickBarPen(Gdiplus::Color(255, 168, 176, 194), 3.0f);
-    Gdiplus::SolidBrush barDotBr(Gdiplus::Color(255, 175, 182, 200));
-    Gdiplus::SolidBrush barNumBr(Gdiplus::Color(255, 132, 140, 158));
-    Gdiplus::SolidBrush markerBr(Gdiplus::Color(255, 255, 205, 120));
-
-    for (int bi = firstBar; bi <= lastBar; ++bi) {
-        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
-        const float bx = xOf(b.tick0) - 14.0f;
-        if (bx >= clefRight - 20.0f && bx <= static_cast<float>(v.right) + 20.0f) {
-            if (b.repeatStart) {
-                g.DrawLine(&thickBarPen, bx, yTop, bx, yBot);
-                g.DrawLine(&barPen, bx + 4.0f, yTop, bx + 4.0f, yBot);
-                const float dy1 = yTop + (yBot - yTop) * 0.34f;
-                const float dy2 = yTop + (yBot - yTop) * 0.66f;
-                g.FillEllipse(&barDotBr, bx + 6.5f, dy1 - 2.0f, 4.0f, 4.0f);
-                g.FillEllipse(&barDotBr, bx + 6.5f, dy2 - 2.0f, 4.0f, 4.0f);
-            } else {
-                g.DrawLine(&barPen, bx, yTop, bx, yBot);
-            }
-            std::wstring head = std::to_wstring(b.master + 1);
-            if (b.showSig) head += L"  " + std::to_wstring(b.num) + L"/" + std::to_wstring(b.den);
-            g.DrawString(head.c_str(), -1, gUi.gpBarNum.get(),
-                         Gdiplus::PointF(bx + 3.0f, static_cast<float>(v.top) + 3.5f), &fmtLeft, &barNumBr);
-            if (!b.marker.empty()) {
-                std::wstring mk = widen(b.marker, tab->legacyEncoding);
-                Gdiplus::RectF hb;
-                g.MeasureString(head.c_str(), -1, gUi.gpBarNum.get(), Gdiplus::PointF(0, 0), &fmtLeft, &hb);
-                g.DrawString(mk.c_str(), -1, gUi.gpMarker.get(),
-                             Gdiplus::PointF(bx + 10.0f + hb.Width, static_cast<float>(v.top) + 3.0f), &fmtLeft, &markerBr);
-            }
-        }
-        if (b.repeatCount > 0) {
-            const float ex = xOf(b.tick1) - 14.0f;
-            if (ex >= clefRight - 20.0f && ex <= static_cast<float>(v.right) + 20.0f) {
-                g.DrawLine(&barPen, ex - 4.0f, yTop, ex - 4.0f, yBot);
-                g.DrawLine(&thickBarPen, ex, yTop, ex, yBot);
-                const float dy1 = yTop + (yBot - yTop) * 0.34f;
-                const float dy2 = yTop + (yBot - yTop) * 0.66f;
-                g.FillEllipse(&barDotBr, ex - 10.5f, dy1 - 2.0f, 4.0f, 4.0f);
-                g.FillEllipse(&barDotBr, ex - 10.5f, dy2 - 2.0f, 4.0f, 4.0f);
-                if (b.repeatCount > 2) {
-                    std::wstring rc = L"x" + std::to_wstring(b.repeatCount);
-                    g.DrawString(rc.c_str(), -1, gUi.gpBarNum.get(),
-                                 Gdiplus::PointF(ex - 16.0f, static_cast<float>(v.top) + 3.5f), &fmtLeft, &barNumBr);
-                }
-            }
-        }
-    }
-
-    // Closing double bar line of the last bar
-    {
-        const DispBar& last = tab->bars.back();
-        const float ex = xOf(last.tick1) - 14.0f;
-        if (ex >= clefRight - 10.0f && ex <= static_cast<float>(v.right) + 10.0f) {
-            g.DrawLine(&barPen, ex - 4.0f, yTop, ex - 4.0f, yBot);
-            g.DrawLine(&thickBarPen, ex, yTop, ex, yBot);
-        }
-    }
-
-    // Colors
-    const Gdiplus::Color colBg(255, 16, 18, 23);
-    const Gdiplus::Color colActiveBand(64, 65, 118, 195);
-    const Gdiplus::Color colActivePill(255, 28, 42, 64);
-    const Gdiplus::Color colNote(255, 232, 236, 244);
-    const Gdiplus::Color colNoteActive(255, 255, 218, 112);
-    const Gdiplus::Color colNoteSoft(255, 152, 160, 178);
-    const Gdiplus::Color colNoteSoftActive(255, 224, 195, 122);
-    const Gdiplus::Color colHarmonic(255, 145, 225, 255);
-    const Gdiplus::Color colUnplayable(255, 235, 92, 92);
-    const Gdiplus::Color colSlur(255, 130, 206, 255);
-    const Gdiplus::Color colTie(205, 155, 170, 196);
-    const Gdiplus::Color colSlide(255, 145, 212, 255);
-    const Gdiplus::Color colBend(255, 255, 172, 92);
-    const Gdiplus::Color colVib(255, 255, 185, 95);
-    const Gdiplus::Color colAccent(255, 215, 220, 232);
-
-    Gdiplus::SolidBrush bgBr(colBg);
-    Gdiplus::SolidBrush activeBandBr(colActiveBand);
-    Gdiplus::SolidBrush activePillBr(colActivePill);
-
-    // ---- Pass 1: Active beat highlight, connecting slide lines, fret pills & fret numbers ----
-    for (int bi = firstBar; bi <= lastBar; ++bi) {
-        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
-        for (int k = 0; k < b.nBeats; ++k) {
-            const DispBeat& beat = tab->beats[static_cast<size_t>(b.firstBeat + k)];
-            const float x = xOf(beat.tick);
-            const bool active = now >= beat.t0 && now < std::max(beat.t1, beat.t0 + 0.08);
-
-            // Check if beat or any of its incoming links touches the visible viewport
-            bool beatVisible = (x >= clefRight - 40.0f && x <= static_cast<float>(v.right) + 40.0f);
-            bool anyLinkVisible = beatVisible;
-            if (!anyLinkVisible) {
-                for (int n = 0; n < beat.nNotes; ++n) {
-                    const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
-                    if (dn.linkFrom != DispLinkKind::None) {
-                        const float px = xOf(dn.prevTick);
-                        if (px <= static_cast<float>(v.right) + 20.0f && x >= clefRight - 20.0f) {
-                            anyLinkVisible = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!anyLinkVisible) continue;
-
-            if (active && beatVisible) {
-                g.FillRectangle(&activeBandBr, x - 13.0f, yTop - 10.0f, 26.0f, (yBot - yTop) + 20.0f);
-            }
-
-            // Strum / brush arrow next to chords
-            if (beat.stroke != 0 && beat.nNotes >= 2 && beatVisible) {
-                int minR = rows, maxR = -1;
-                for (int n = 0; n < beat.nNotes; ++n) {
-                    const int r = tab->notes[static_cast<size_t>(beat.firstNote + n)].row;
-                    if (r >= 0 && r < rows) { minR = std::min(minR, r); maxR = std::max(maxR, r); }
-                }
-                if (maxR > minR) {
-                    const float ax = x - 13.0f;
-                    const float ay1 = topY + static_cast<float>(minR) * rowH;
-                    const float ay2 = topY + static_cast<float>(maxR) * rowH;
-                    Gdiplus::Pen sPen(Gdiplus::Color(180, 165, 178, 200), 1.2f);
-                    g.DrawLine(&sPen, ax, ay1, ax, ay2);
-                    const float tipY = (beat.stroke > 0) ? ay1 : ay2;
-                    const float dir = (beat.stroke > 0) ? 1.0f : -1.0f;
-                    Gdiplus::PointF tri[3] = {
-                        Gdiplus::PointF(ax, tipY - dir * 2.0f),
-                        Gdiplus::PointF(ax - 2.6f, tipY + dir * 3.5f),
-                        Gdiplus::PointF(ax + 2.6f, tipY + dir * 3.5f)
-                    };
-                    Gdiplus::SolidBrush sBr(Gdiplus::Color(180, 165, 178, 200));
-                    g.FillPolygon(&sBr, tri, 3);
-                }
-            }
-
-            // Connecting diagonal slide lines (drawn before fret pills so they tuck neatly under digits)
-            for (int n = 0; n < beat.nNotes; ++n) {
-                const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
-                if (dn.row < 0 || dn.row >= rows) continue;
-                const float y = topY + static_cast<float>(dn.row) * rowH;
-
-                if (dn.linkFrom == DispLinkKind::SlideLegato || dn.linkFrom == DispLinkKind::SlideShift) {
-                    const float px = xOf(dn.prevTick);
-                    if (x - px > 12.0f) {
-                        const bool up = (dn.prevFret < 0) || (dn.fret >= dn.prevFret);
-                        const float y1 = up ? (y + 4.2f) : (y - 4.2f);
-                        const float y2 = up ? (y - 4.2f) : (y + 4.2f);
-                        Gdiplus::Pen slPen(colSlide, 1.55f);
-                        slPen.SetStartCap(Gdiplus::LineCapRound);
-                        slPen.SetEndCap(Gdiplus::LineCapRound);
-                        g.DrawLine(&slPen, px + 8.0f, y1, x - 8.0f, y2);
-                    }
-                }
-            }
-
-            if (!beatVisible) continue;
-
-            // Fret pills, fret text, and standalone slide-in / slide-out strokes
-            for (int n = 0; n < beat.nNotes; ++n) {
-                const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
-                if (dn.row < 0 || dn.row >= rows) continue;
-                const float y = topY + static_cast<float>(dn.row) * rowH;
-                const bool isGrace = (dn.flags & DF_Grace) != 0;
-                const Gdiplus::Font* fnt = isGrace ? gUi.gpFretGrace.get() : gUi.gpFret.get();
-
-                std::wstring lbl = (dn.flags & DF_Dead) ? L"X" : std::to_wstring(dn.fret);
-                if (dn.flags & DF_Harmonic) lbl = L"<" + lbl + L">";
-                else if (dn.flags & (DF_Ghost | DF_Tie)) lbl = L"(" + lbl + L")";
-
-                Gdiplus::RectF bounds;
-                g.MeasureString(lbl.c_str(), -1, fnt, Gdiplus::PointF(0, 0), &fmtCenter, &bounds);
-                const float halfW = std::max(5.5f, bounds.Width * 0.5f + 2.5f);
-                const float halfH = isGrace ? 6.0f : 7.5f;
-
-                // Clean cutout behind fret number so string line doesn't strike through it
-                g.FillRectangle(active ? &activePillBr : &bgBr, x - halfW, y - halfH, halfW * 2.0f, halfH * 2.0f);
-
-                Gdiplus::Color col = active ? colNoteActive : colNote;
-                if (dn.flags & DF_Harmonic) col = active ? colNoteActive : colHarmonic;
-                else if (dn.flags & (DF_Ghost | DF_Tie)) col = active ? colNoteSoftActive : colNoteSoft;
-                else if (isGrace) col = active ? colNoteActive : Gdiplus::Color(255, 185, 192, 208);
-                if (dn.flags & DF_Unplayable) col = colUnplayable;
-
-                Gdiplus::SolidBrush txtBr(col);
-                g.DrawString(lbl.c_str(), -1, fnt, Gdiplus::PointF(x, y + 0.5f), &fmtCenter, &txtBr);
-
-                // Standalone Slide-In stroke (/ from below, \ from above)
-                if (dn.flags & DF_SlideIn) {
-                    const bool fromAbove = (dn.flags & DF_SlideInAbove) != 0;
-                    Gdiplus::Pen slPen(colSlide, 1.5f);
-                    slPen.SetStartCap(Gdiplus::LineCapRound);
-                    slPen.SetEndCap(Gdiplus::LineCapRound);
-                    g.DrawLine(&slPen, x - halfW - 11.0f, fromAbove ? (y - 4.5f) : (y + 4.5f),
-                               x - halfW - 1.5f, fromAbove ? (y + 3.5f) : (y - 3.5f));
-                }
-                // Standalone Slide-Out stroke (only if not already linked to next note)
-                if ((dn.flags & DF_SlideOut) && !(dn.flags & DF_SlideLinkedOut)) {
-                    const bool outUp = (dn.flags & DF_SlideOutUp) != 0;
-                    Gdiplus::Pen slPen(colSlide, 1.5f);
-                    slPen.SetStartCap(Gdiplus::LineCapRound);
-                    slPen.SetEndCap(Gdiplus::LineCapRound);
-                    g.DrawLine(&slPen, x + halfW + 1.5f, outUp ? (y + 3.5f) : (y - 3.5f),
-                               x + halfW + 11.0f, outUp ? (y - 4.5f) : (y + 4.5f));
-                }
-
-                // Bend curved upward arrow + fraction
-                if (dn.flags & DF_Bend) {
-                    drawBendArrow(x + halfW + 2.0f, y + 1.0f, dn.bendSemis, colBend);
-                }
-
-                // Tap "T" / Staccato dot / Accent ">"
-                if (dn.flags & DF_Tap) {
-                    Gdiplus::SolidBrush tBr(colSlur);
-                    g.DrawString(L"T", -1, gUi.gpSmallTech.get(), Gdiplus::PointF(x, y - 16.0f), &fmtTopCenter, &tBr);
-                }
-                if (dn.flags & DF_Staccato) {
-                    Gdiplus::SolidBrush dBr(colAccent);
-                    g.FillEllipse(&dBr, x - 1.8f, y + halfH + 2.0f, 3.6f, 3.6f);
-                }
-                if (dn.flags & DF_Accent) {
-                    Gdiplus::Pen aPen(colAccent, 1.3f);
-                    const float ay = y + halfH + ((dn.flags & DF_Staccato) ? 9.5f : 5.5f);
-                    g.DrawLine(&aPen, x - 4.0f, ay - 2.2f, x + 4.0f, ay);
-                    g.DrawLine(&aPen, x - 4.0f, ay + 2.2f, x + 4.0f, ay);
-                }
-            }
-        }
-    }
-
-    // ---- Pass 2: Guitar Pro Slurs (H/p/Legato Slide), Tie Arcs, Vibrato Waves, Harmonics, Trills ----
-    const float slurLabelY = static_cast<float>(v.top) + 33.5f;
-    const float vibLaneY   = static_cast<float>(v.top) + 41.5f;
-    float lastVibEndX = -1e9f;
-
-    for (int bi = firstBar; bi <= lastBar; ++bi) {
-        const DispBar& b = tab->bars[static_cast<size_t>(bi)];
-        for (int k = 0; k < b.nBeats; ++k) {
-            const DispBeat& beat = tab->beats[static_cast<size_t>(b.firstBeat + k)];
-            const float x = xOf(beat.tick);
-
-            bool drewSlideLabel = false;
-            bool drewHarmLabel = false;
-            float beatVibEndX = -1e9f;
-            bool beatVibWide = false;
-            float beatTrillEndX = -1e9f;
-
-            // Track top-most legato slide row so chords draw one clean slur arc above the top note
-            int topSlideLegatoRow = 99;
-            float topSlidePrevX = 0.0f;
-            for (int n = 0; n < beat.nNotes; ++n) {
-                const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
-                if (dn.linkFrom == DispLinkKind::SlideLegato && dn.row < topSlideLegatoRow) {
-                    topSlideLegatoRow = dn.row;
-                    topSlidePrevX = xOf(dn.prevTick);
-                }
-            }
-
-            for (int n = 0; n < beat.nNotes; ++n) {
-                const DispNote& dn = tab->notes[static_cast<size_t>(beat.firstNote + n)];
-                if (dn.row < 0 || dn.row >= rows) continue;
-                const float y = topY + static_cast<float>(dn.row) * rowH;
-
-                // Linked Hammer-On / Pull-Off / Tie / Slide
-                if (dn.linkFrom != DispLinkKind::None) {
-                    const float px = xOf(dn.prevTick);
-                    const float span = x - px;
-                    if (span > 4.0f && px <= static_cast<float>(v.right) + 20.0f && x >= clefRight - 20.0f) {
-                        const float midX = 0.5f * (px + x);
-                        if (dn.linkFrom == DispLinkKind::Hammer || dn.linkFrom == DispLinkKind::PullOff) {
-                            const float arcH = std::clamp(span * 0.24f, 7.5f, 14.0f);
-                            drawSlurArc(px + 2.0f, x - 2.0f, y - 7.5f, true, arcH, 2.2f, colSlur);
-                            Gdiplus::SolidBrush hpBr(colSlur);
-                            const wchar_t* sym = (dn.linkFrom == DispLinkKind::Hammer) ? L"H" : L"p";
-                            g.DrawString(sym, -1, gUi.gpTech.get(), Gdiplus::PointF(midX, slurLabelY), &fmtTopCenter, &hpBr);
-                        } else if (dn.linkFrom == DispLinkKind::Tie) {
-                            const float arcH = std::clamp(span * 0.18f, 6.0f, 11.0f);
-                            drawSlurArc(px + 4.0f, x - 5.0f, y + 6.5f, false, arcH, 1.7f, colTie);
-                        } else if (dn.linkFrom == DispLinkKind::SlideLegato || dn.linkFrom == DispLinkKind::SlideShift) {
-                            if (dn.linkFrom == DispLinkKind::SlideLegato && dn.row == topSlideLegatoRow) {
-                                const float arcH = std::clamp(span * 0.22f, 7.0f, 13.0f);
-                                drawSlurArc(topSlidePrevX + 2.0f, x - 2.0f, y - 7.5f, true, arcH, 2.0f, colSlide);
-                            }
-                            if (!drewSlideLabel) {
-                                drewSlideLabel = true;
-                                Gdiplus::SolidBrush slBr(colSlide);
-                                g.DrawString(L"sl.", -1, gUi.gpTechItalic.get(), Gdiplus::PointF(midX, slurLabelY), &fmtTopCenter, &slBr);
-                            }
-                        }
-                    }
-                }
-
-                // Vibrato & Trill span collection (deduplicated per beat)
-                if (dn.flags & DF_Vibrato) {
-                    beatVibEndX = std::max(beatVibEndX, std::max(x + 18.0f, xOf(dn.endTick) - 6.0f));
-                    if (dn.flags & DF_WideVibrato) beatVibWide = true;
-                }
-                if (dn.flags & DF_Trill) {
-                    beatTrillEndX = std::max(beatTrillEndX, std::max(x + 22.0f, xOf(dn.endTick) - 6.0f));
-                }
-
-                // Harmonic kind label (N.H. / A.H. / P.H. / T.H.) above staff
-                if ((dn.flags & DF_Harmonic) && !drewHarmLabel && x >= clefRight - 20.0f && x <= static_cast<float>(v.right) + 20.0f) {
-                    drewHarmLabel = true;
-                    const wchar_t* hLbl = L"N.H.";
-                    if (dn.harmonicKind == HarmonicKind::Artificial) hLbl = L"A.H.";
-                    else if (dn.harmonicKind == HarmonicKind::Pinch) hLbl = L"P.H.";
-                    else if (dn.harmonicKind == HarmonicKind::Tapped) hLbl = L"T.H.";
-                    Gdiplus::SolidBrush hBr(colHarmonic);
-                    g.DrawString(hLbl, -1, gUi.gpSmallTech.get(), Gdiplus::PointF(x, slurLabelY), &fmtTopCenter, &hBr);
-                }
-            }
-
-            if (beatTrillEndX > x && beatTrillEndX >= clefRight - 10.0f && x <= static_cast<float>(v.right) + 20.0f) {
-                Gdiplus::SolidBrush trBr(colVib);
-                g.DrawString(L"tr", -1, gUi.gpTechItalic.get(), Gdiplus::PointF(x - 6.0f, vibLaneY - 7.5f), &fmtLeft, &trBr);
-                if (beatTrillEndX > x + 14.0f) {
-                    drawVibratoWave(x + 11.0f, beatTrillEndX, vibLaneY, false, colVib);
-                }
-                lastVibEndX = std::max(lastVibEndX, beatTrillEndX);
-            } else if (beatVibEndX > x && beatVibEndX >= clefRight - 10.0f && x <= static_cast<float>(v.right) + 20.0f) {
-                const float vx0 = std::max(x - 2.0f, lastVibEndX + 4.0f);
-                if (beatVibEndX > vx0 + 6.0f) {
-                    drawVibratoWave(vx0, beatVibEndX, vibLaneY, beatVibWide, colVib);
-                    lastVibEndX = beatVibEndX;
-                }
-            }
-        }
-    }
-
-    // Playhead line + top chevron indicator
-    {
-        const Gdiplus::Color headCol = playing ? Gdiplus::Color(255, 255, 118, 88) : Gdiplus::Color(220, 200, 110, 90);
-        Gdiplus::Pen headPen(headCol, 1.8f);
-        g.DrawLine(&headPen, playX, static_cast<float>(v.top + 6), playX, static_cast<float>(v.bottom - 5));
-        Gdiplus::PointF chev[3] = {
-            Gdiplus::PointF(playX - 4.5f, static_cast<float>(v.top + 3)),
-            Gdiplus::PointF(playX + 4.5f, static_cast<float>(v.top + 3)),
-            Gdiplus::PointF(playX,        static_cast<float>(v.top + 9.5f))
-        };
-        Gdiplus::SolidBrush headBr(headCol);
-        g.FillPolygon(&headBr, chev, 3);
-    }
-
-    // ---- Fixed Left "TAB" Clef Header ----
-    g.SetClip(Gdiplus::RectF(static_cast<float>(v.left + 2), static_cast<float>(v.top + 2),
-                             static_cast<float>(v.right - v.left - 4),
-                             static_cast<float>(v.bottom - v.top - 4)));
-    {
-        Gdiplus::SolidBrush clefBg(Gdiplus::Color(255, 19, 22, 28));
-        g.FillRectangle(&clefBg, static_cast<float>(v.left + 2), static_cast<float>(v.top + 2),
-                        static_cast<float>(kTabClefW - 2.0), static_cast<float>(v.bottom - v.top - 4));
-
-        // Extend string lines across the clef area
-        Gdiplus::Pen strPen(Gdiplus::Color(255, 68, 75, 90), 1.0f);
-        for (int r = 0; r < rows; ++r) {
-            const float y = topY + static_cast<float>(r) * rowH;
-            g.DrawLine(&strPen, static_cast<float>(v.left + 6), y, clefRight, y);
-        }
-
-        // Vertical staff start line & subtle divider at clefRight
-        g.DrawLine(&barPen, static_cast<float>(v.left + 6), yTop, static_cast<float>(v.left + 6), yBot);
-        Gdiplus::Pen divPen(Gdiplus::Color(255, 48, 54, 68), 1.0f);
-        g.DrawLine(&divPen, clefRight, static_cast<float>(v.top + 2), clefRight, static_cast<float>(v.bottom - 2));
-
-        // Stacked "T A B" clef letters with clean backing behind them
-        const float midStaffY = 0.5f * (yTop + yBot);
-        const float letterGap = std::clamp((yBot - yTop) * 0.27f, 16.0f, 30.0f);
-        const float cx = static_cast<float>(v.left) + static_cast<float>(kTabClefW) * 0.54f;
-        const wchar_t* letters[3] = {L"T", L"A", L"B"};
-        Gdiplus::SolidBrush clefTxt(Gdiplus::Color(255, 178, 186, 204));
-        for (int i = 0; i < 3; ++i) {
-            const float ly = midStaffY + static_cast<float>(i - 1) * letterGap;
-            g.FillRectangle(&clefBg, cx - 7.0f, ly - 8.0f, 14.0f, 16.0f);
-            g.DrawString(letters[i], -1, gUi.gpClef.get(), Gdiplus::PointF(cx, ly), &fmtCenter, &clefTxt);
-        }
-    }
+    char statusBuf[256];
+    std::snprintf(statusBuf, sizeof(statusBuf), "96 kHz Core  |  CPU: %.1f%%  |  MIDI: %s",
+                  gApp.cpuPct.load(), gApp.midiDeviceName.c_str());
+    SetTextColor(hdc, RGB(140, 195, 255));
+    RECT rStat = {560, 10, rc.right - 16, 36};
+    DrawTextA(hdc, statusBuf, -1, &rStat, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 void paintUI(HWND hwnd) {
@@ -1423,6 +835,8 @@ void paintUI(HWND hwnd) {
     HDC hdc = gUi.ensureBackbuffer(hdcWin, rc.right, rc.bottom);
     if (!hdc) { EndPaint(hwnd, &ps); return; }
 
+    gApp.simOffsetX = std::max(0, static_cast<int>(rc.right - 1060) / 2);
+
     HFONT fontTitle = gUi.fontTitle;
     HFONT fontUi    = gUi.fontUi;
     HFONT fontSmall = gUi.fontSmall;
@@ -1432,20 +846,26 @@ void paintUI(HWND hwnd) {
     FillRect(hdc, &rc, bg);
     DeleteObject(bg);
 
-    // Header
-    SelectObject(hdc, fontTitle);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(238, 240, 245));
-    TextOutA(hdc, 40, 14, "PhysicalGuitar  |  First-Principles Real-Time Guitar Simulator", 62);
+    paintTopNavBar(hdc, rc, fontTitle, fontUi, fontSmall);
 
-    SelectObject(hdc, fontSmall);
-    char statusBuf[256];
-    std::snprintf(statusBuf, sizeof(statusBuf), "96 kHz Physics Core  |  CPU: %.1f%%  |  MIDI: %s",
-                  gApp.cpuPct.load(), gApp.midiDeviceName.c_str());
-    SetTextColor(hdc, RGB(140, 195, 255));
-    RECT rStat = {540, 16, 1020, 42};
-    DrawTextA(hdc, statusBuf, -1, &rStat, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    if (gApp.activeTab == 1) {
+        RECT tabArea = {0, kTopBarH, rc.right, rc.bottom};
+        gApp.tabView.paint(hdc, tabArea,
+                           gApp.song.get(),
+                           gApp.tab.get(),
+                           gApp.titleW,
+                           gApp.artistW,
+                           gApp.fileName,
+                           getSmoothTabTime(),
+                           gApp.tabPlaying.load(std::memory_order_relaxed),
+                           gApp.tabSpeed,
+                           gApp.masterPeak.load(std::memory_order_relaxed));
+        BitBlt(hdcWin, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
+        EndPaint(hwnd, &ps);
+        return;
+    }
 
+    // ---- Tab 0: Guitar Simulator ----
     // 1. Instrument Preset Buttons
     static const char* kInstNames[5] = {
         "[1] Classical Spruce", "[2] Classical Cedar", "[3] Steel Dreadnought",
@@ -1498,12 +918,13 @@ void paintUI(HWND hwnd) {
     }
 
     // 4. Interactive 6-String x 15-Fret Visual Fretboard
+    const RECT fretRect = getFretRect();
     COLORREF woodCol = (gApp.instrumentIdx == 3) ? RGB(175, 140, 95) : RGB(52, 34, 24);
-    drawRoundedRect(hdc, kFretRect, woodCol, RGB(120, 95, 70), 8);
+    drawRoundedRect(hdc, fretRect, woodCol, RGB(120, 95, 70), 8);
 
     const int numFretsVis = 15;
-    const int nutX = kFretRect.left + 44;
-    const int boardW = kFretRect.right - nutX - 18;
+    const int nutX = fretRect.left + 44;
+    const int boardW = fretRect.right - nutX - 18;
     auto fretX = [&](int f) {
         if (f <= 0) return nutX;
         double frac = (1.0 - std::pow(2.0, -static_cast<double>(f) / 12.0)) /
@@ -1514,20 +935,20 @@ void paintUI(HWND hwnd) {
     // Nut & Fret wires + inlays
     HPEN nutPen = CreatePen(PS_SOLID, 5, RGB(235, 228, 210));
     SelectObject(hdc, nutPen);
-    MoveToEx(hdc, nutX, kFretRect.top + 4, nullptr);
-    LineTo(hdc, nutX, kFretRect.bottom - 4);
+    MoveToEx(hdc, nutX, fretRect.top + 4, nullptr);
+    LineTo(hdc, nutX, fretRect.bottom - 4);
     DeleteObject(nutPen);
 
     HPEN fretPen = CreatePen(PS_SOLID, 2, RGB(195, 198, 205));
     SelectObject(hdc, fretPen);
     for (int f = 1; f <= numFretsVis; ++f) {
         int x = fretX(f);
-        MoveToEx(hdc, x, kFretRect.top + 4, nullptr);
-        LineTo(hdc, x, kFretRect.bottom - 4);
+        MoveToEx(hdc, x, fretRect.top + 4, nullptr);
+        LineTo(hdc, x, fretRect.bottom - 4);
         // Fret inlay dots at 3, 5, 7, 9, 12, 15
         if (f == 3 || f == 5 || f == 7 || f == 9 || f == 12 || f == 15) {
             int cx = (fretX(f - 1) + x) / 2;
-            int cy = (kFretRect.top + kFretRect.bottom) / 2;
+            int cy = (fretRect.top + fretRect.bottom) / 2;
             HBRUSH dotB = CreateSolidBrush(RGB(220, 215, 200));
             SelectObject(hdc, dotB);
             if (f == 12) {
@@ -1545,7 +966,7 @@ void paintUI(HWND hwnd) {
     const bool tabFrets = gApp.tabPlaying.load(std::memory_order_relaxed);
     for (int s = 0; s < 6; ++s) {
         int visualRow = 5 - s; // high E4 at top
-        int y = kFretRect.top + 22 + visualRow * 35;
+        int y = fretRect.top + 22 + visualRow * 35;
         double e = gApp.stringEnergyVis[s].load(std::memory_order_relaxed);
         if (!std::isfinite(e) || e < 0.0) e = 0.0;
         int glow = static_cast<int>(std::clamp(std::sqrt(e * 4000.0) * 180.0, 0.0, 180.0));
@@ -1553,11 +974,11 @@ void paintUI(HWND hwnd) {
         int thick = std::max(1, 4 - s / 2);
         HPEN sPen = CreatePen(PS_SOLID, thick, strCol);
         SelectObject(hdc, sPen);
-        MoveToEx(hdc, kFretRect.left + 8, y, nullptr);
-        LineTo(hdc, kFretRect.right - 8, y);
+        MoveToEx(hdc, fretRect.left + 8, y, nullptr);
+        LineTo(hdc, fretRect.right - 8, y);
         DeleteObject(sPen);
 
-        RECT lblR = {kFretRect.left + 6, y - 10, nutX - 6, y + 10};
+        RECT lblR = {fretRect.left + 6, y - 10, nutX - 6, y + 10};
         const std::string strLabel = pg::tab::midiNoteName(gApp.engineTuning[s]);
         drawTextCentered(hdc, lblR, strLabel.c_str(), RGB(230, 232, 238));
 
@@ -1583,7 +1004,7 @@ void paintUI(HWND hwnd) {
     }
 
     // 6. Real-Time Stereo Oscilloscope & Keybinding Legend
-    RECT rScope = {40, 496, 1020, 608};
+    const RECT rScope = getScopeRect();
     drawRoundedRect(hdc, rScope, RGB(14, 16, 20), RGB(50, 56, 68), 6);
     HPEN wavePen = CreatePen(PS_SOLID, 2, RGB(80, 225, 165));
     SelectObject(hdc, wavePen);
@@ -1609,21 +1030,36 @@ void paintUI(HWND hwnd) {
     SelectObject(hdc, fontSmall);
     SetTextColor(hdc, RGB(145, 152, 168));
     const char* legend =
-        "Click fretboard to play | Drag to STRUM | L/R-click chord pads | Z-M & Q-I notes, Space=Strum, 1-5=Guitar, Up/Down=Bend, F1-F12=Technique | Ctrl+O tab";
-    TextOutA(hdc, 40, 622, legend, static_cast<int>(std::strlen(legend)));
+        "Click fretboard to play | Drag to STRUM | L/R-click chord pads | Z-M & Q-I notes, Space=Strum, 1-5=Guitar, Up/Down=Bend, F1-F12=Technique | Ctrl+O Tab";
+    TextOutA(hdc, gApp.simOffsetX + 40, rScope.bottom + 12, legend, static_cast<int>(std::strlen(legend)));
 
-    paintTabPanel(hdc, fontUi, fontSmall);
+    // Subtle clickable Tab Player quick-status strip at the bottom of Guitar Simulator
+    const RECT rBanner = getSimTabBannerRect();
+    drawRoundedRect(hdc, rBanner, RGB(28, 32, 40), RGB(54, 60, 74), 6);
+    RECT rBannerTxt = {rBanner.left + 14, rBanner.top, rBanner.right - 14, rBanner.bottom};
+    if (gApp.tab) {
+        std::wstring status = (gApp.tabPlaying.load() ? L"\u25B6 Playing Tab: " : L"Loaded Tab: ") +
+                              (gApp.titleW.empty() ? gApp.fileName : gApp.titleW) +
+                              L"   (" + fmtTime(getSmoothTabTime()) + L" / " + fmtTime(gApp.tab->duration) +
+                              L")   \u2014   Click here to open Tab Player";
+        drawTextW(hdc, rBannerTxt, status, RGB(145, 200, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        drawTextW(hdc, rBannerTxt,
+                  L"Tab Player is in the \"Tab Player\" tab above (or press Ctrl+O / drag a Guitar Pro file onto the window).",
+                  RGB(140, 148, 166), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
 
     BitBlt(hdcWin, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
     EndPaint(hwnd, &ps);
 }
 
 bool hitTestFretboard(int mx, int my, int& outStr, int& outFret) {
-    if (mx < kFretRect.left || mx > kFretRect.right || my < kFretRect.top || my > kFretRect.bottom) return false;
-    int row = std::clamp<int>(static_cast<int>(my - kFretRect.top - 5) / 35, 0, 5);
+    const RECT fretRect = getFretRect();
+    if (mx < fretRect.left || mx > fretRect.right || my < fretRect.top || my > fretRect.bottom) return false;
+    int row = std::clamp<int>(static_cast<int>(my - fretRect.top - 5) / 35, 0, 5);
     outStr = 5 - row;
-    const int nutX = kFretRect.left + 44;
-    const int boardW = kFretRect.right - nutX - 18;
+    const int nutX = fretRect.left + 44;
+    const int boardW = fretRect.right - nutX - 18;
     if (mx <= nutX) { outFret = 0; return true; }
     const int numFretsVis = 15;
     double normX = static_cast<double>(mx - nutX) / std::max(1, boardW);
@@ -1672,6 +1108,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        mmi->ptMinTrackSize.x = kMinWinW;
+        mmi->ptMinTrackSize.y = kMinWinH;
+        return 0;
+    }
     case WM_TIMER:
         purgeRetiredTabs();
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1681,26 +1123,35 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN: {
-        int mx = LOWORD(lp), my = HIWORD(lp);
+        int mx = static_cast<short>(LOWORD(lp)), my = static_cast<short>(HIWORD(lp));
         POINT pt{mx, my};
         bool rightBtn = (msg == WM_RBUTTONDOWN);
 
         auto inRect = [&](RECT r) { return PtInRect(&r, pt) != 0; };
-        if (inRect(kTabOpenRect)) { openTabDialog(hwnd); return 0; }
-        if (inRect(kTabPlayRect)) { tabTogglePlay(); return 0; }
-        if (inRect(kTabStopRect)) { tabStop(); return 0; }
-        if (inRect(kTabPrevRect)) { tabChangeTrack(-1); return 0; }
-        if (inRect(kTabNextRect) || inRect(kTabTrackRect)) { tabChangeTrack(rightBtn ? -1 : 1); return 0; }
-        if (inRect(kTabSpeedRect)) {
-            gApp.draggingSlider = 4;
-            SetCapture(hwnd);
-            tabSetSpeedFromMouse(mx);
+
+        // Top navigation tab buttons
+        for (int i = 0; i < 2; ++i) {
+            if (inRect(getTopTabBtnRect(i))) {
+                gApp.activeTab = i;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+
+        if (gApp.activeTab == 1) {
+            auto act = gApp.tabView.onMouseDown(mx, my, rightBtn, gApp.song.get(), gApp.tab.get(), gApp.tabSpeed);
+            if (gApp.tabView.draggingSpeed || gApp.tabView.draggingScrollV || gApp.tabView.draggingGridH) {
+                SetCapture(hwnd);
+            }
+            applyTabViewAction(hwnd, act);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (inRect(kTabViewRect) && gApp.tab && !gApp.tab->bars.empty()) {
-            const double playX = tabPlayX();
-            const double tick = gApp.tab->tickAt(gApp.tabTime.load()) + (mx - playX) / kTabPxPerTick;
-            tabSeek(gApp.tab->bars[static_cast<size_t>(gApp.tab->barAtTick(tick))].t0);
+
+        // Guitar Simulator tab controls
+        if (inRect(getSimTabBannerRect())) {
+            gApp.activeTab = 1;
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         for (int i = 0; i < 5; ++i) {
@@ -1760,8 +1211,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         int mx = static_cast<short>(LOWORD(lp));
         int my = static_cast<short>(HIWORD(lp));
-        if (gApp.draggingSlider == 4) {
-            tabSetSpeedFromMouse(mx);
+        if (gApp.activeTab == 1) {
+            auto act = gApp.tabView.onMouseMove(mx, my, gApp.song.get());
+            applyTabViewAction(hwnd, act);
             return 0;
         }
         if (gApp.draggingSlider >= 0) {
@@ -1783,6 +1235,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP:
         gApp.draggingStrum = false;
         gApp.draggingSlider = -1;
+        gApp.tabView.onMouseUp();
         ReleaseCapture();
         return 0;
     case WM_SYSKEYDOWN:
@@ -1792,6 +1245,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: {
         if (lp & (1 << 30)) return 0; // Ignore key auto-repeat
         if (wp == 'O' && (GetKeyState(VK_CONTROL) & 0x8000)) { openTabDialog(hwnd); return 0; }
+        if (wp == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            gApp.activeTab = 1 - gApp.activeTab;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (gApp.activeTab == 1) {
+            if (wp == VK_OEM_PLUS || wp == VK_ADD) {
+                gApp.tabView.adjustZoom(+0.10f);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) {
+                gApp.tabView.adjustZoom(-0.10f);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if ((wp == '0' || wp == VK_NUMPAD0) && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                gApp.tabView.setZoom(1.0f);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
         if (wp == VK_RETURN) { tabTogglePlay(); return 0; }
         if (wp == VK_HOME) { tabStop(); return 0; }
         if (wp == VK_PRIOR) { tabChangeTrack(-1); return 0; }
@@ -1810,6 +1285,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == VK_SPACE) {
+            if (gApp.activeTab == 1 && gApp.tab) {
+                tabTogglePlay();
+                return 0;
+            }
             AudioCmd c{};
             c.type = CmdType::StrumChord; c.a = 1; c.x = 0.85;
             c.chordFrets = kChords[gApp.activeChord].frets;
@@ -1853,12 +1332,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEWHEEL: {
         POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
         ScreenToClient(hwnd, &pt);
-        const RECT v = kTabViewRect;
-        if (gApp.tab && !gApp.tab->bars.empty() && PtInRect(&v, pt)) {
-            const int delta = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1;
-            const int bar = std::clamp(gApp.tab->barAtTime(gApp.tabTime.load() + 1e-6) + delta, 0,
-                                       static_cast<int>(gApp.tab->bars.size()) - 1);
-            tabSeek(gApp.tab->bars[static_cast<size_t>(bar)].t0);
+        if (gApp.activeTab == 1) {
+            const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            gApp.tabView.onMouseWheel(pt.x, pt.y, GET_WHEEL_DELTA_WPARAM(wp), shiftDown, ctrlDown, gApp.song.get());
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     }
@@ -1907,9 +1385,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     RegisterClassA(&wc);
 
     RECT wr = {0, 0, kWinW, kWinH};
-    AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
     HWND hwnd = CreateWindowA(wc.lpszClassName, "PhysicalGuitar - Real-Time Physical Guitar Simulator",
-                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                              WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
                               nullptr, nullptr, hInst, nullptr);
 
@@ -1937,6 +1415,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         midiInStop(gApp.hMidiIn);
         midiInClose(gApp.hMidiIn);
     }
+    gApp.tabView.destroy();
     gUi.destroy();
     Gdiplus::GdiplusShutdown(gdiplusToken);
     timeEndPeriod(1);
