@@ -136,6 +136,12 @@ public:
             }
         }
         instrumentRadius_ = stringParams_[0].fretboardRadius;
+        for (int s = 0; s < kNumStrings; ++s) {
+            baseNutAction_[s] = stringParams_[s].nutAction;
+            baseAction12_[s] = stringParams_[s].actionAt12th;
+        }
+        actionScale_ = actionTarget_ = actionFrom_ = 1.0;
+        actionPhase_ = 1.0;
         for (auto& row : latCache_) for (auto& c : row) c = LatCache{};
 
         // 2. Initialize 6 strings (with rigidBridge = false for joint 12x12 bridge solve!)
@@ -277,6 +283,35 @@ public:
     }
     // The instrument's own radius (flat classical, 9.5" Strat, 12" Les Paul, 16" acoustic)
     double instrumentFretboardRadius() const { return instrumentRadius_; }
+
+    // Setup: action (string height) as a multiple of the preset's nut and 12th-fret action.
+    // Scaling both keeps the board slope's shape, so the clearance over every fret scales with
+    // it: < 1 is a low, buzzy funk/rock setup, > 1 a high, clean one. Always relative to the
+    // preset (repeated calls never compound); engine.init restores 1.0. Allocation-free.
+    // A change glides (smoothstep, refreshed every host sample, |delta| / kActionGlidePerSec
+    // long, at least kMinActionGlideSec) so a fretted string's clamp target moves
+    // quasi-statically: a step would release the stiff fret clamp's energy into the string, and
+    // a stair-stepped or linear ramp clicks. immediate = true snaps (setup before playing, tests).
+    static constexpr double kMinActionScale = 0.5, kMaxActionScale = 2.0;
+    static constexpr double kActionGlidePerSec = 1.0; // mean glide rate (scale units per second)
+    static constexpr double kMinActionGlideSec = 0.25;
+    void setActionScale(double scale, bool immediate = false) {
+        const double target = std::clamp(scale, kMinActionScale, kMaxActionScale);
+        if (immediate) {
+            actionTarget_ = actionFrom_ = target;
+            actionPhase_ = 1.0;
+            if (target != actionScale_) applyActionScale(target);
+            return;
+        }
+        if (target == actionTarget_) return;
+        actionTarget_ = target;
+        actionFrom_ = actionScale_;
+        actionPhase_ = 0.0;
+        const double dur = std::max(kMinActionGlideSec, std::abs(target - actionScale_) / kActionGlidePerSec);
+        actionPhaseInc_ = 1.0 / (dur * hostFs_);
+    }
+    double actionScale() const { return actionScale_; }
+    double actionScaleTarget() const { return actionTarget_; }
     int speakingFret(int s) const { return validString(s) ? art(s).speakingFret() : 0; }
 
     // Tremolo bridge (electric only; acoustic bridges are glued)
@@ -378,6 +413,7 @@ public:
 
     // Advance one HOST sample (runs 2 internal 96 kHz physics steps + anti-aliased decimation)
     void stepHostSample(double& outL, double& outR) {
+        if (actionScale_ != actionTarget_) advanceActionGlide();
         double filtL = 0.0, filtR = 0.0;
         for (int os = 0; os < 2; ++os) {
             double pL = 0.0, pR = 0.0;
@@ -660,6 +696,27 @@ private:
                 if (G[i][j] != 0.0 || G[j][i] != 0.0) hRigid_ = false;
     }
 
+    void advanceActionGlide() {
+        actionPhase_ = std::min(1.0, actionPhase_ + actionPhaseInc_);
+        const double w = actionPhase_ * actionPhase_ * (3.0 - 2.0 * actionPhase_); // smoothstep
+        const bool done = actionPhase_ >= 1.0;
+        applyActionScale(done ? actionTarget_ : actionFrom_ + (actionTarget_ - actionFrom_) * w, done);
+    }
+    // Mid-glide only the running solver is refreshed (per sample); the other one is brought in
+    // line once the glide ends (or on a snap).
+    void applyActionScale(double scale, bool allSolvers = true) {
+        actionScale_ = scale;
+        const bool modal = allSolvers || solver_ == StringSolverType::ModalSav;
+        const bool fdtd = allSolvers || solver_ == StringSolverType::FdtdSav;
+        for (int s = 0; s < kNumStrings; ++s) {
+            const double nut = baseNutAction_[s] * scale, a12 = baseAction12_[s] * scale;
+            stringParams_[s].nutAction = nut;
+            stringParams_[s].actionAt12th = a12;
+            if (modal) modalStrings_[s].setActionHeights(nut, a12);
+            if (fdtd) fdtdStrings_[s].setActionHeights(nut, a12);
+        }
+    }
+
     void rebuildPickupWeights() {
         for (int puIdx = 0; puIdx < 3; ++puIdx) {
             const auto& pu = electricPath_.pickup(puIdx);
@@ -714,6 +771,9 @@ private:
     struct LatCache { double y = 0.0, w = 1.0, dw = 0.0; };
     LatCache latCache_[3][kNumStrings]{};   // pole-row lateral weight per (pickup, string)
     double instrumentRadius_ = 0.0;
+    double baseNutAction_[kNumStrings]{}, baseAction12_[kNumStrings]{}; // preset action (m)
+    double actionScale_ = 1.0, actionTarget_ = 1.0, actionFrom_ = 1.0;
+    double actionPhase_ = 1.0, actionPhaseInc_ = 0.0;
     TremoloBridge trem_{};
     BodyTap tap_{};
 

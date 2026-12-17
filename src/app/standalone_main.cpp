@@ -74,6 +74,7 @@ enum class CmdType : uint8_t {
     SetCableCap,   // x = pF
     SetPoleOffset, // x = meters
     SetNeckDeadSpots, // a = 0/1
+    SetAction,     // x = action scale (x preset)
     SetPitchBend,
     SetSustain,
     SetPlayMode,
@@ -177,12 +178,13 @@ struct AppState {
     double elecTone = 0.88;
     double pickPos = 0.82;
     double palmMute = 0.0;
+    double actionScale = 1.0;
     double pitchBend = 0.0;
     std::array<int, 6> displayFrets{0, 0, 0, 0, 0, 0};
 
     bool draggingStrum = false;
     int lastStrumString = -1;
-    int draggingSlider = -1; // 0=Vol, 1=Tone, 2=PickPos, 3=PalmMute
+    int draggingSlider = -1; // 0=Vol, 1=Tone, 2=PickPos, 3=PalmMute, 4=Action
 
     std::string midiDeviceName = "No MIDI device";
     std::wstring midiDeviceNameW;
@@ -317,6 +319,7 @@ void audioThreadMain() {
     pg::PluckStyle curStyle = pg::PluckStyle::MediumPick;
     double curPickPos = 0.82;
     double curPalmMute = 0.0;
+    double curAction = 1.0;
     double curElecVol = 1.0;
     double curElecTone = 0.88;
     int curPickup = 4;
@@ -345,6 +348,7 @@ void audioThreadMain() {
         engine.setElectricCableCapPf(curCableCapPf);
         engine.setElectricPoleOffsetY(curPoleOffsetM);
         engine.setNeckDeadSpotsEnabled(curNeckDeadSpots);
+        engine.setActionScale(curAction, true);
         const pg::PlayMode keepMode = perf.playMode();
         perf.init(sr);
         perf.setPlayMode(keepMode);
@@ -446,6 +450,10 @@ void audioThreadMain() {
             case CmdType::SetNeckDeadSpots:
                 curNeckDeadSpots = (cmd.a != 0);
                 engine.setNeckDeadSpotsEnabled(curNeckDeadSpots);
+                break;
+            case CmdType::SetAction:
+                curAction = cmd.x;
+                engine.setActionScale(curAction);
                 break;
             case CmdType::SetPitchBend:
                 perf.setPitchWheel(engine, std::clamp(cmd.x, -2.0, 4.0));
@@ -669,7 +677,11 @@ inline RECT getFretRect() { return {gApp.simOffsetX + 40, kTopBarH + 158, gApp.s
 inline RECT getInstBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 198, kTopBarH + 20, gApp.simOffsetX + 40 + i * 198 + 188, kTopBarH + 54}; }
 inline RECT getPickupBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 102, kTopBarH + 68, gApp.simOffsetX + 40 + i * 102 + 94, kTopBarH + 98}; }
 inline RECT getPluckBtnRect(int i) { return {gApp.simOffsetX + 580 + i * 74, kTopBarH + 68, gApp.simOffsetX + 580 + i * 74 + 68, kTopBarH + 98}; }
-inline RECT getSliderRect(int i) { return {gApp.simOffsetX + 40 + i * 248, kTopBarH + 114, gApp.simOffsetX + 40 + i * 248 + 232, kTopBarH + 142}; }
+constexpr int kNumSliders = 5;
+inline RECT getSliderRect(int i) { return {gApp.simOffsetX + 40 + i * 198, kTopBarH + 114, gApp.simOffsetX + 40 + i * 198 + 186, kTopBarH + 142}; }
+// Action slider: 0..1 <-> x0.5..x2.0 of the preset action, log-mapped so x1.0 sits in the middle
+inline double actionToSlider(double scale) { return std::log2(scale / 0.5) / 2.0; }
+inline double sliderToAction(double v) { return 0.5 * std::exp2(2.0 * v); }
 inline RECT getChordBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 124, kTopBarH + 392, gApp.simOffsetX + 40 + i * 124 + 114, kTopBarH + 432}; }
 inline RECT getPhysBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 198, kTopBarH + 442, gApp.simOffsetX + 40 + i * 198 + 188, kTopBarH + 470}; }
 inline RECT getScopeRect() { return {gApp.simOffsetX + 40, kTopBarH + 480, gApp.simOffsetX + 1020, kTopBarH + 584}; }
@@ -1248,10 +1260,11 @@ void paintUI(HWND hwnd) {
         drawTextCentered(hdc, getPluckBtnRect(i), kPluckNames[i], sel ? RGB(255, 255, 255) : RGB(190, 195, 205));
     }
 
-    // 3. Continuous Sliders (Electric Vol, Electric Tone, Pick Position, Palm Mute)
-    const char* sNames[4] = {"Electric Vol", "Electric Tone", "Pick Position", "Palm Mute"};
-    double sVals[4] = {gApp.elecVol, gApp.elecTone, (gApp.pickPos - 0.15) / 0.80, gApp.palmMute};
-    for (int i = 0; i < 4; ++i) {
+    // 3. Continuous Sliders (Electric Vol, Electric Tone, Pick Position, Palm Mute, Action)
+    const char* sNames[kNumSliders] = {"Electric Vol", "Electric Tone", "Pick Position", "Palm Mute", "Action"};
+    double sVals[kNumSliders] = {gApp.elecVol, gApp.elecTone, (gApp.pickPos - 0.15) / 0.80, gApp.palmMute,
+                                 actionToSlider(gApp.actionScale)};
+    for (int i = 0; i < kNumSliders; ++i) {
         RECT sr = getSliderRect(i);
         drawRoundedRect(hdc, sr, RGB(28, 31, 38), RGB(58, 63, 74), 4);
         RECT fillR = sr;
@@ -1259,7 +1272,8 @@ void paintUI(HWND hwnd) {
         fillR.right = fillR.left + static_cast<int>((sr.right - sr.left - 4) * std::clamp(sVals[i], 0.0, 1.0));
         drawRoundedRect(hdc, fillR, (i < 2) ? RGB(175, 105, 35) : RGB(50, 125, 195), RGB(80, 140, 210), 3);
         char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "%s: %.0f%%", sNames[i], sVals[i] * 100.0);
+        if (i == 4) std::snprintf(lbl, sizeof(lbl), "%s: x%.2f", sNames[i], gApp.actionScale);
+        else std::snprintf(lbl, sizeof(lbl), "%s: %.0f%%", sNames[i], sVals[i] * 100.0);
         drawTextCentered(hdc, sr, lbl, RGB(240, 242, 248));
     }
 
@@ -1480,6 +1494,10 @@ void updateSliderFromMouse(int sliderIdx, int mx) {
         gApp.palmMute = val;
         c.type = CmdType::SetPalmMute; c.x = gApp.palmMute;
         gApp.queue.push(c);
+    } else if (sliderIdx == 4) {
+        gApp.actionScale = sliderToAction(val);
+        c.type = CmdType::SetAction; c.x = gApp.actionScale;
+        gApp.queue.push(c);
     }
 }
 
@@ -1628,7 +1646,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
         }
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kNumSliders; ++i) {
             if (inRect(getSliderRect(i))) {
                 gApp.draggingSlider = i;
                 SetCapture(hwnd);

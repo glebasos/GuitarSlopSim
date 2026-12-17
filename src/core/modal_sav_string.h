@@ -56,6 +56,8 @@ public:
     // Worst case per polarization: 3 fingers x (fret + pad) during a slide crossfade (8), hammer
     // pad, harmonic pair, palm pair, mute pair, pluck + aux dampers, 4 contacts -> 16 is ample.
     static constexpr int kMaxOps = 16;
+    // Fret-contact candidates: speaking + 1, + 2, 12th, hammer target, 3 slap/pop strike frets
+    static constexpr int kMaxCand = 4 + ArticulationFrame::kMaxStrikeFrets;
     // Response cache holds 2x the operator count so the LRU never has to evict a slot that the
     // current step is still using (every H operator also exists in V, so <= kMaxOps are live).
     static constexpr int kCache = 2 * kMaxOps;
@@ -120,6 +122,7 @@ public:
             double xf = p_.fretPosition(f);
             fretX_[f] = xf;
             fretB_[f - 1] = p_.barrierHeight(xf);
+            fretBOff_[f - 1] = fretB_[f - 1] - p_.actionLine(xf); // action-independent part
             fillPhi(xf, fretPhi_[f - 1]);
             fillPhi(p_.padPosition(f), padPhi_[f - 1]);
         }
@@ -203,6 +206,15 @@ public:
     void setFret(int fret, double press01 = 1.0) { art_.setFret(fret, press01); }
     void setPalmMute(double mute01) { art_.setPalmMute(mute01); }
     void triggerPluck(const PluckEvent& ev) { art_.triggerPluck(ev); }
+    // Setup: action at the nut and the 12th fret. Refreshes the fret-crown barrier heights in
+    // place (no allocation, no transcendentals: action line + precomputed offset); the
+    // articulation re-syncs the SAV scalar on the next step.
+    void setActionHeights(double nutAction, double actionAt12th) {
+        p_.nutAction = nutAction;
+        p_.actionAt12th = actionAt12th;
+        for (int f = 1; f <= kNumFrets; ++f) fretB_[f - 1] = p_.actionLine(fretX_[f]) + fretBOff_[f - 1];
+        art_.setActionHeights(nutAction, actionAt12th);
+    }
     StringArticulation& articulation() { return art_; }
     const StringArticulation& articulation() const { return art_; }
 
@@ -638,6 +650,7 @@ public:
     int activeOps(int pol) const { return nOps_[pol]; }
     double effectiveTension() const { return effectiveTension_; }
     double contactEnergy() const { return contactEnergy_; } // accumulated barrier potential (J*steps)
+    uint32_t contactFretMask() const { return contactFretMask_; } // bit f-1: fret f has been touched
     double modalAmplitude(int pol, int m) const { return (m >= 0 && m < Nm_) ? q_[pol][m] : 0.0; }
     double modalVelocity(int pol, int m) const { return (m >= 0 && m < Nm_) ? v_[pol][m] : 0.0; }
     double modalStiffness(int m) const { return (m >= 0 && m < Nm_) ? kMode_[m] : 0.0; }
@@ -1118,8 +1131,9 @@ private:
 
         // Candidate contact frets: just beyond the speaking fret (and the 12th fret for low frets /
         // open strings), plus the hammer-on target while the finger is still driving the string
-        // onto it. No amplitude gating, so V' is a genuine function of the state.
-        int frets[4]; int nf = 0;
+        // onto it, plus the slap/pop strike window. No amplitude gating, so V' is a genuine
+        // function of the state.
+        int frets[kMaxCand]; int nf = 0;
         if (cfg_.enableBarriers) {
             auto addFret = [&](int f) {
                 if (f < 1 || f > kNumFrets) return;
@@ -1131,17 +1145,20 @@ private:
             addFret(base + 2);
             if (base + 2 < 12) addFret(12);
             addFret(frame_.extraBarrierFret);
+            for (int i = 0; i < frame_.nStrikeFrets; ++i) addFret(frame_.strikeFrets[i]);
         }
-        const double* ph[4] = {zeros_.data(), zeros_.data(), zeros_.data(), zeros_.data()};
-        for (int c = 0; c < nf; ++c) ph[c] = fretPhi_[frets[c] - 1].data();
+        const double* ph[kMaxCand];
+        for (int c = 0; c < kMaxCand; ++c) ph[c] = (c < nf) ? fretPhi_[frets[c] - 1].data() : zeros_.data();
 
         // A. Kirchhoff-Carrier: S = 1/2 int (y_V'^2 + y_H'^2) dx = 1/2 (sum_p u_p^2/L + sum p^2 q^2)
         //    fused with the fret-crown displacements y_V(x_f)
         const double eaMinusT = std::max(0.0, p_.axialStiffness - effectiveTension_);
         const bool kc = cfg_.enableNonlinearity && eaMinusT > 0.0;
-        double S = 0.0, yq[4] = {0.0, 0.0, 0.0, 0.0};
+        double S = 0.0, yq[kMaxCand]{};
         if (kc || nf > 0) {
-            if (nf > 3) passA<4>(ph, S, yq); else passA<3>(ph, S, yq);
+            if (nf > 4) passA<kMaxCand>(ph, S, yq);
+            else if (nf > 3) passA<4>(ph, S, yq);
+            else passA<3>(ph, S, yq);
         }
         if (kc) {
             S += 0.5 * (u_[0] * u_[0] + u_[1] * u_[1]) / L_;
@@ -1164,6 +1181,7 @@ private:
             const double pen = fretB_[fi] + art_.chokeLift(frets[c]) - yF;
             if (pen > 0.0) {
                 if (frets[c] == frame_.extraBarrierFret) targetContact = true;
+                contactFretMask_ |= 1u << fi;
                 const double* phi = ph[c];
                 const double penA = (cfg_.barrierAlpha == 1.5) ? pen * std::sqrt(pen)
                                                                : std::pow(pen, cfg_.barrierAlpha);
@@ -1197,20 +1215,17 @@ private:
         const double* q0 = q_[0].data();
         const double* q1 = q_[1].data();
 #if defined(__AVX2__)
-        __m256d acc = _mm256_setzero_pd(), d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
-        __m256d d2 = _mm256_setzero_pd(), d3 = _mm256_setzero_pd();
+        __m256d acc = _mm256_setzero_pd();
+        __m256d d[NS];
+        for (int c = 0; c < NS; ++c) d[c] = _mm256_setzero_pd();
         for (int m = 0; m < N; m += 4) {
             __m256d a0 = _mm256_loadu_pd(q0 + m), a1 = _mm256_loadu_pd(q1 + m);
             acc = _mm256_fmadd_pd(_mm256_loadu_pd(pWaveSq_.data() + m),
                                   _mm256_fmadd_pd(a0, a0, _mm256_mul_pd(a1, a1)), acc);
-            d0 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[0] + m), a0, d0);
-            d1 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[1] + m), a0, d1);
-            d2 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[2] + m), a0, d2);
-            if constexpr (NS > 3) d3 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[3] + m), a0, d3);
+            for (int c = 0; c < NS; ++c) d[c] = _mm256_fmadd_pd(_mm256_loadu_pd(ph[c] + m), a0, d[c]);
         }
         S = 0.5 * msimd::hsum(acc);
-        yq[0] = msimd::hsum(d0); yq[1] = msimd::hsum(d1); yq[2] = msimd::hsum(d2);
-        if constexpr (NS > 3) yq[3] = msimd::hsum(d3);
+        for (int c = 0; c < NS; ++c) yq[c] = msimd::hsum(d[c]);
 #else
         S = 0.0;
         for (int m = 0; m < N; ++m) {
@@ -1257,14 +1272,16 @@ private:
 
     std::vector<std::vector<double>> fretPhi_, padPhi_, anchorPhi_;
     std::vector<double> fretB_, fretX_, residAnchorTab_;
+    std::array<double, kNumFrets> fretBOff_{};
     std::array<std::vector<double>, kNumDynPoints> dynPhi_;
     std::array<unsigned, kNumDynPoints> dynVer_{};
     std::array<std::vector<double>, 2> fComb_;
 
     int numContacts_ = 0;
-    int contactFret_[4]{};
-    double contactAu_[4]{}, contactC_[4]{};
+    int contactFret_[kMaxCand]{};
+    double contactAu_[kMaxCand]{}, contactC_[kMaxCand]{};
     double contactEnergy_ = 0.0;
+    uint32_t contactFretMask_ = 0;
 
     double psi_ = 0.0;
     double effectiveTension_ = 75.0;

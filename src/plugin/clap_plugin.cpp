@@ -41,7 +41,9 @@ enum ParamId : clap_id {
     kParamCableCapPf    = 22,
     kParamPoleOffsetMm  = 23,
     kParamNeckDeadSpots = 24,
-    kNumParams          = 25
+    // --- setup ---
+    kParamAction        = 25,
+    kNumParams          = 26
 };
 constexpr int kNumLegacyParams = 8; // v0.1 state blob: 8 raw doubles, no header
 
@@ -76,6 +78,7 @@ constexpr ParamDef kParamDefs[kNumParams] = {
     {"Cable Cap (pF)",       50.0, 1500.0, 450.0, false},
     {"Pole Offset (mm)",     -2.0,   2.0,  0.0,  false},
     {"Neck Dead Spots",       0.0,   1.0,  1.0,  true},
+    {"Action",                pg::GuitarEngine::kMinActionScale, pg::GuitarEngine::kMaxActionScale, 1.0, false},
 };
 constexpr double kRadiusM[5] = {0.0 /* instrument */, 0.1842, 0.2413, 0.3048, 0.4064};
 
@@ -169,6 +172,8 @@ struct PluginInstance {
             engine.setElectricPoleOffsetY(1.0e-3 * p(kParamPoleOffsetMm));
         if (changed(kParamNeckDeadSpots, p(kParamNeckDeadSpots)))
             engine.setNeckDeadSpotsEnabled(roundIdx(p(kParamNeckDeadSpots), 0, 1) != 0);
+        const bool actionFresh = applied[kParamAction] < -1e8; // right after engine.init: snap, don't glide
+        if (changed(kParamAction, p(kParamAction), 1e-4)) engine.setActionScale(p(kParamAction), actionFresh);
     }
 
     bool mpe() const { return perf.pitchWheelMode() == pg::PitchWheelMode::Mpe; }
@@ -339,7 +344,7 @@ static bool CLAP_ABI paramsGetInfo(const clap_plugin_t*, uint32_t idx, clap_para
     info->flags = CLAP_PARAM_IS_AUTOMATABLE | (d.stepped ? CLAP_PARAM_IS_STEPPED : 0u);
     std::snprintf(info->name, sizeof(info->name), "%s", d.name);
     std::snprintf(info->module, sizeof(info->module), "%s",
-                  idx >= kParamMicPreset ? "Physics" : (idx >= kParamPlayMode ? "Techniques" : "Instrument"));
+                  idx == kParamAction ? "Instrument" : idx >= kParamMicPreset ? "Physics" : (idx >= kParamPlayMode ? "Techniques" : "Instrument"));
     info->min_value = d.minV;
     info->max_value = d.maxV;
     info->default_value = d.defV;
@@ -404,6 +409,7 @@ static bool CLAP_ABI paramsValueToText(const clap_plugin_t*, clap_id id, double 
     case kParamCableCapPf: std::snprintf(buf, cap, "%.0f pF", val); return true;
     case kParamPoleOffsetMm: std::snprintf(buf, cap, "%+.2f mm", val); return true;
     case kParamNeckDeadSpots: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "On" : "Off"); return true;
+    case kParamAction: std::snprintf(buf, cap, "x%.2f", val); return true;
     default: std::snprintf(buf, cap, "%.0f%%", val * 100.0); return true;
     }
 }

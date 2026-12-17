@@ -74,6 +74,12 @@ struct ArticulationFrame {
     int nForces = 0;
     int barrierBaseFret = 0;   // speaking fret: barrier candidates are base+1, base+2 (and 12)
     int extraBarrierFret = 0;  // hammer-on target fret while the finger descends
+    // Slap/pop strike window: the frets around the strike point (see strikeWindow), all above
+    // the speaking fret. Kept apart from extraBarrierFret so a strike never reads as a
+    // hammer-on landing and a hammer in flight never hides the strike.
+    static constexpr int kMaxStrikeFrets = 3;
+    int strikeFrets[kMaxStrikeFrets]{};
+    int nStrikeFrets = 0;
     double chokeCoef = 0.0;    // fretboard-radius choke-out: lift(k) = lam (1 - lam) chokeCoef
     double chokeBaseX = 0.0;   // x of the fret the bend is pushed across
     bool obstacleChanged = false; // barrier geometry/candidates changed: re-sync the SAV scalar
@@ -99,6 +105,7 @@ public:
             fretX_[f] = p.fretPosition(f);
             padX_[f] = p.padPosition(f);
             crownY_[f] = (f > 0) ? p.barrierHeight(fretX_[f]) : 0.0;
+            crownOff_[f] = (f > 0) ? crownY_[f] - p.actionLine(fretX_[f]) : 0.0; // action-independent
         }
         nAnchors_ = std::max(2, static_cast<int>(std::floor(0.80 * L_ / kAnchorSpacing)));
         vibMode_ = p.isNylon ? VibratoMode::Axial : VibratoMode::Transverse;
@@ -413,6 +420,15 @@ public:
     }
     void setSqueakLevel(double level01) { squeakLevel_ = std::clamp(level01, 0.0, 1.0); }
     void setFretboardRadius(double radiusM) { p_.fretboardRadius = std::max(0.0, radiusM); tensionDirty_ = true; }
+    // Setup: string height over the nut and the 12th fret. Refreshes the crown heights the
+    // finger clamps, rest line and hammer floor use, and re-syncs the SAV scalar. No allocation,
+    // no transcendentals (action line + precomputed crown offset): runs per sample in a glide.
+    void setActionHeights(double nutAction, double actionAt12th) {
+        p_.nutAction = nutAction;
+        p_.actionAt12th = actionAt12th;
+        for (int f = 1; f <= kNumFrets; ++f) crownY_[f] = p_.actionLine(fretX_[f]) + crownOff_[f];
+        obstacleDirty_ = true;
+    }
 
     // ------------------------------------------------------------------ exciters
     void triggerPluck(const PluckEvent& ev) {
@@ -421,8 +437,8 @@ public:
         setDyn(PointKind::Pluck, x, std::max(1.0e-3, ev.widthM));
         // A near-vertical strike (slap: down into the board; pop: up, then the rebound) drives
         // the string onto the frets under the strike point, which are not among the solver's
-        // usual contact candidates (speaking fret + 1, + 2, 12): add the fret just nut-side of
-        // the strike while the strike and its rebound last.
+        // usual contact candidates (speaking fret + 1, + 2, 12): add the frets around the strike
+        // (strikeWindow) while the strike and its rebound last.
         strikeFret_ = 0;
         strikeT_ = 0.0;
         if (std::cos(ev.angleRad) > 0.95) {
@@ -464,9 +480,10 @@ public:
 
         // 3. Hammer-on finger ODE (cold paths live out of line so the hot prologue stays light)
         if (hammerSlot_ >= 0) advanceHammer(probe, fr);
+        fr.nStrikeFrets = 0;
         if (strikeT_ > 0.0) {
             strikeT_ -= dt;
-            if (fr.extraBarrierFret == 0 && strikeFret_ > speakingFretTarget()) fr.extraBarrierFret = strikeFret_;
+            strikeWindow(fr);
         }
 
         // 4. Fret clamps + finger pads of every pressed slot (D&A Fig. 12 parameters)
@@ -492,9 +509,11 @@ public:
 
         // 11. Barrier bookkeeping for the solver
         const int base = speakingFretTarget();
-        if (base != lastBase_ || fr.extraBarrierFret != lastExtra_) obstacleDirty_ = true;
+        const int strikeKey = fr.nStrikeFrets > 0 ? fr.strikeFrets[0] * 4 + fr.nStrikeFrets : 0;
+        if (base != lastBase_ || fr.extraBarrierFret != lastExtra_ || strikeKey != lastStrike_) obstacleDirty_ = true;
         lastBase_ = base;
         lastExtra_ = fr.extraBarrierFret;
+        lastStrike_ = strikeKey;
         fr.barrierBaseFret = base;
         fr.chokeCoef = chokeCoef_;
         fr.chokeBaseX = fretX_[chokeFret_];
@@ -566,6 +585,16 @@ public:
     bool tensionDirty() const { return tensionDirty_; }
     void markTensionDirty() { tensionDirty_ = true; }
     int speakingFret() const { const int s = speakingSlot(); return s >= 0 ? fingers_[s].fret : 0; }
+    // Frets a slap/pop strike can drive the string onto: pushed down at x_s, the string meets
+    // the nearest crowns on both sides (the bridge-side neighbour or, past the end of the board,
+    // a second nut-side fret) plus the one before. Only frets above the speaking fret.
+    void strikeWindow(ArticulationFrame& fr) const {
+        const int sp = speakingFretTarget();
+        int cand[ArticulationFrame::kMaxStrikeFrets] = {strikeFret_ + 1, strikeFret_, strikeFret_ - 1};
+        if (strikeFret_ + 1 > kNumFrets) cand[0] = strikeFret_ - 2;
+        for (int f : cand)
+            if (f > sp && f >= 1 && f <= kNumFrets) fr.strikeFrets[fr.nStrikeFrets++] = f;
+    }
     int speakingFretTarget() const {
         int f = 0;
         for (const auto& s : fingers_) if (s.fret > f && (s.pressTarget > 0.0 || s.releaseIn > 0)) f = s.fret;
@@ -1032,7 +1061,7 @@ private:
 
     StringParams p_{};
     double dt_ = 1.0 / 96000.0, L_ = 0.65, mu_ = 1e-3, T0_ = 70.0, tMax_ = 100.0;
-    std::array<double, kNumFrets + 1> fretX_{}, padX_{}, crownY_{};
+    std::array<double, kNumFrets + 1> fretX_{}, padX_{}, crownY_{}, crownOff_{};
     int nAnchors_ = 2;
 
     std::array<FingerSlot, kMaxFingers> fingers_{};
@@ -1064,7 +1093,7 @@ private:
     int lateralFret_ = 0;
     double chokeCoef_ = 0.0;
     int chokeFret_ = 0;
-    int lastBase_ = -1, lastExtra_ = -1;
+    int lastBase_ = -1, lastExtra_ = -1, lastStrike_ = 0;
     bool obstacleDirty_ = true;
 
 public:

@@ -54,7 +54,7 @@
 
 ## 3. Working-Tree Note (Pre-Existing Uncommitted WIP Left Untouched)
 
-The pre-existing `setActionScale` WIP (`[T12]` failing in `physguitar_technique_tests.exe`) was excluded from `main` so `main` stays 100% green across all 5 test suites.
+The `setActionScale` feature (roadmap §2.6: action ×0.5–×2.0 with a smooth glide, multi-fret slap/pop contact, tests T7b/T12) was finished on `roadmap/action-slap` and merged into `main`. Its CLAP parameter `Action` is id 25 (`kNumParams = 26`), after the physics/circuit parameters 18–24.
 
 ---
 

@@ -67,7 +67,7 @@ Harmonic modes map the played note onto the nearest harmonic (+12, +19, +24, +28
 
 The standalone app routes the same MIDI messages but always uses the **Lead** wheel mode (no Whammy/MPE selector) and has no Vibrato Rate control (5.5 Hz); those are plugin parameters.
 
-Plugin parameters (CLAP, state v2; older 64-byte states still load): Instrument, Solver, Pickup, Volume, Tone, Pick Position, Palm Mute, Pluck Style (Stiff/Medium/Nail/Flesh/Slap/Pop), Play Mode, Palm Distance, Harmonic Number, Harmonic Offset, Slide Time, Finger Squeak, Tremolo Bridge, Fretboard Radius, Pitch Wheel, Vibrato Rate.
+Plugin parameters (CLAP, state v2; older 64-byte states still load): Instrument, Solver, Pickup, Volume, Tone, Pick Position, Palm Mute, Pluck Style (Stiff/Medium/Nail/Flesh/Slap/Pop), Play Mode, Palm Distance, Harmonic Number, Harmonic Offset, Slide Time, Finger Squeak, Tremolo Bridge, Fretboard Radius, Pitch Wheel, Vibrato Rate, Action (x0.5–x2.0 of the preset's nut and 12th-fret string height; low = buzzy funk/rock setup, high = clean; changes glide smoothly (about 1 x/s) so a held note does not click; also a slider in the standalone app).
 
 ---
 

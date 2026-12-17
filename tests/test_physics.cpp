@@ -966,41 +966,39 @@ int main() {
     {
         const int nHost = static_cast<int>(hostFs); // 48,000 host stereo frames = 1.0 s
 
-        // 7A: Full Acoustic Classical (6 coupled Modal-SAV + joint bridge solve + LF triplet + 55-mode body)
-        GuitarEngine acEng;
-        acEng.init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
-        PerformanceLayer perfAc;
-        perfAc.init(hostFs);
-        perfAc.strumChord(acEng, {0, 2, 2, 1, 0, 0}, true, 24.0, 0.85, PluckStyle::FingerNail);
+        // Best of 3 fresh 1 s runs per engine: a single run is at the mercy of OS preemption
+        // (observed +/-10% run to run), the minimum is the code's own cost.
+        constexpr int kBenchRuns = 3;
+        auto bench = [&](InstrumentType inst, double velocity, PluckStyle style, double& sink) {
+            double best = 1e30;
+            for (int run = 0; run < kBenchRuns; ++run) {
+                GuitarEngine eng;
+                eng.init(inst, hostFs, StringSolverType::ModalSav);
+                PerformanceLayer perf;
+                perf.init(hostFs);
+                perf.strumChord(eng, {0, 2, 2, 1, 0, 0}, true, velocity, 0.85, style);
+                double runSink = 0.0;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < nHost; ++i) {
+                    perf.tick(eng);
+                    double l = 0.0, r = 0.0;
+                    eng.stepHostSample(l, r);
+                    runSink += l + r;
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                best = std::min(best, std::chrono::duration<double, std::milli>(t1 - t0).count());
+                sink += runSink;
+            }
+            return best;
+        };
 
+        // 7A: Full Acoustic Classical (6 coupled Modal-SAV + joint bridge solve + LF triplet + 55-mode body)
         double acSink = 0.0;
-        auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < nHost; ++i) {
-            perfAc.tick(acEng);
-            double l = 0.0, r = 0.0;
-            acEng.stepHostSample(l, r);
-            acSink += l + r;
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        double acMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double acMs = bench(InstrumentType::ClassicalSpruce, 24.0, PluckStyle::FingerNail, acSink);
 
         // 7B: Full Clean Electric Strat (6 coupled Modal-SAV + 12x12 joint solve + structural bank + nonlinear pickups + ZDF RLC)
-        GuitarEngine elEng;
-        elEng.init(InstrumentType::ElectricStrat, hostFs, StringSolverType::ModalSav);
-        PerformanceLayer perfEl;
-        perfEl.init(hostFs);
-        perfEl.strumChord(elEng, {0, 2, 2, 1, 0, 0}, true, 20.0, 0.85, PluckStyle::MediumPick);
-
         double elSink = 0.0;
-        auto t2 = std::chrono::steady_clock::now();
-        for (int i = 0; i < nHost; ++i) {
-            perfEl.tick(elEng);
-            double l = 0.0, r = 0.0;
-            elEng.stepHostSample(l, r);
-            elSink += l + r;
-        }
-        auto t3 = std::chrono::steady_clock::now();
-        double elMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
+        const double elMs = bench(InstrumentType::ElectricStrat, 20.0, PluckStyle::MediumPick, elSink);
 
         std::cout << std::fixed << std::setprecision(2);
         std::cout << "  Full Acoustic Engine (Modal-SAV + 55-mode body): "
