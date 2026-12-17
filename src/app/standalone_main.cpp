@@ -45,6 +45,8 @@ enum class CmdType : uint8_t {
     SetPalmMute,
     SetPitchBend,
     SetSustain,
+    SetPlayMode,
+    RawMidi,   // a = status byte (with channel), b = data1, y = data2
     ResetAll
 };
 
@@ -110,6 +112,7 @@ struct AppState {
     std::atomic<bool> running{true};
     std::atomic<double> cpuPct{0.0};
     std::atomic<double> masterPeak{0.0};
+    std::atomic<int> playModeVis{0};   // performance-layer mode (also changed by MIDI keyswitches)
     std::atomic<double> stringEnergyVis[6]{};
 
     // Scope ring buffer (mono visualization)
@@ -120,7 +123,7 @@ struct AppState {
     // UI state (main thread only)
     int instrumentIdx = 0; // 0..4
     int pickupIdx = 4;     // 0..4
-    int pluckStyleIdx = 1; // 0..3
+    int pluckStyleIdx = 1; // 0..5 (Stiff, Medium, Nail, Flesh, Slap, Pop)
     int activeChord = 0;
     double elecVol = 1.0;
     double elecTone = 0.88;
@@ -142,27 +145,58 @@ static AppState gApp;
 // ---- MIDI Input Callback (WinMM) ----
 void CALLBACK midiInProc(HMIDIIN, UINT wMsg, DWORD_PTR, DWORD_PTR dwParam1, DWORD_PTR) {
     if (wMsg != MIM_DATA) return;
-    uint8_t status = static_cast<uint8_t>(dwParam1 & 0xF0);
-    uint8_t d1 = static_cast<uint8_t>((dwParam1 >> 8) & 0x7F);
-    uint8_t d2 = static_cast<uint8_t>((dwParam1 >> 16) & 0x7F);
-
+    const uint8_t status = static_cast<uint8_t>(dwParam1 & 0xFF);
+    if (status < 0x80 || status >= 0xF0) return; // channel-voice messages only
     AudioCmd cmd{};
-    if (status == 0x90 && d2 > 0) {
-        cmd.type = CmdType::NoteOn; cmd.a = d1; cmd.x = d2 / 127.0;
-        gApp.queue.push(cmd);
-    } else if (status == 0x80 || (status == 0x90 && d2 == 0)) {
-        cmd.type = CmdType::NoteOff; cmd.a = d1;
-        gApp.queue.push(cmd);
-    } else if (status == 0xE0) {
-        int bend14 = (static_cast<int>(d2) << 7) | d1;
-        cmd.type = CmdType::SetPitchBend;
-        cmd.x = ((bend14 - 8192) / 8192.0) * 2.0;
-        gApp.queue.push(cmd);
-    } else if (status == 0xB0 && d1 == 64) {
-        cmd.type = CmdType::SetSustain; cmd.a = (d2 >= 64) ? 1 : 0;
-        gApp.queue.push(cmd);
-    }
+    cmd.type = CmdType::RawMidi;
+    cmd.a = status;
+    cmd.b = static_cast<int>((dwParam1 >> 8) & 0x7F);
+    cmd.y = static_cast<double>((dwParam1 >> 16) & 0x7F);
+    gApp.queue.push(cmd);
 }
+
+// MIDI -> performance layer (channel, MPE bends with RPN 0 ranges, CC1/2/11/64, aftertouch)
+struct MidiRouter {
+    double bendRange[16]{};
+    bool rangeSet[16]{};
+    int rpnMsb[16]{}, rpnLsb[16]{};
+    MidiRouter() { for (int c = 0; c < 16; ++c) { bendRange[c] = 2.0; rpnMsb[c] = rpnLsb[c] = 127; } }
+
+    void route(pg::GuitarEngine& engine, pg::PerformanceLayer& perf, int statusByte, int d1, int d2) {
+        const int status = statusByte & 0xF0, ch = statusByte & 0x0F;
+        const bool mpe = perf.pitchWheelMode() == pg::PitchWheelMode::Mpe;
+        switch (status) {
+        case 0x90:
+            if (d2 > 0) { perf.noteOn(engine, d1, d2 / 127.0, ch); break; }
+            [[fallthrough]];
+        case 0x80: perf.noteOff(engine, d1, ch); break;
+        case 0xE0: {
+            const double norm = (((d2 << 7) | d1) - 8192) / 8192.0;
+            const bool member = mpe && ch != 0;
+            const double range = rangeSet[ch] ? bendRange[ch] : (member ? 48.0 : 2.0);
+            if (member) perf.setChannelBend(engine, ch, norm * range);
+            else perf.setPitchWheel(engine, norm * range);
+            break;
+        }
+        case 0xD0: perf.setChannelPressure(engine, ch, d1 / 127.0); break;
+        case 0xA0: perf.setPolyPressure(engine, d1, d2 / 127.0); break;
+        case 0xB0:
+            switch (d1) {
+            case 1: perf.setVibratoAmount(engine, d2 / 127.0); break;
+            case 2: perf.setPalmMute(engine, d2 / 127.0); break;
+            case 11: perf.setPalmDistance(engine, 1.0e-3 * (10.0 + 35.0 * d2 / 127.0)); break;
+            case 64: perf.setSustainPedal(engine, d2 >= 64); break;
+            case 101: rpnMsb[ch] = d2; break;
+            case 100: rpnLsb[ch] = d2; break;
+            case 6: if (rpnMsb[ch] == 0 && rpnLsb[ch] == 0) { bendRange[ch] = d2; rangeSet[ch] = true; } break;
+            case 120: case 123: perf.allNotesOff(engine); break;
+            default: break;
+            }
+            break;
+        default: break;
+        }
+    }
+};
 
 // ---- Dedicated Real-Time WASAPI Audio Thread ----
 void audioThreadMain() {
@@ -210,6 +244,7 @@ void audioThreadMain() {
     perf.init(sampleRate);
     pg::PluckStyle curStyle = pg::PluckStyle::MediumPick;
     double curPickPos = 0.82;
+    MidiRouter midi;
 
     pClient->Start();
 
@@ -233,17 +268,19 @@ void audioThreadMain() {
             case CmdType::NoteOff:
                 perf.noteOff(engine, cmd.a);
                 break;
-            case CmdType::PluckStringFret:
-                engine.setPalmMute(cmd.a, 0.0);
-                engine.setFret(cmd.a, cmd.b, 1.0);
-                engine.pluckString(cmd.a, pg::makePluckPreset(curStyle, std::clamp(cmd.x, 0.15, 1.0), curPickPos, true));
+            case CmdType::PluckStringFret: // fretboard click: realised with the current technique
+                perf.playAt(engine, cmd.a, cmd.b, std::clamp(cmd.x, 0.15, 1.0));
                 break;
             case CmdType::StrumChord:
                 perf.strumChord(engine, cmd.chordFrets, cmd.a != 0, 26.0, std::clamp(cmd.x, 0.2, 1.0), curStyle);
                 break;
             case CmdType::SetInstrument:
                 engine.init(static_cast<pg::InstrumentType>(std::clamp(cmd.a, 0, 4)), sampleRate, pg::StringSolverType::ModalSav);
-                perf.init(sampleRate);
+                {
+                    const pg::PlayMode keep = perf.playMode();
+                    perf.init(sampleRate);
+                    perf.setPlayMode(keep);
+                }
                 perf.setPluckStyle(curStyle);
                 perf.setPickPosition(curPickPos);
                 break;
@@ -254,7 +291,7 @@ void audioThreadMain() {
                 engine.setElectricKnobs(cmd.x, cmd.y);
                 break;
             case CmdType::SetPluckStyle:
-                curStyle = static_cast<pg::PluckStyle>(std::clamp(cmd.a, 0, 3));
+                curStyle = static_cast<pg::PluckStyle>(std::clamp(cmd.a, 0, 5));
                 perf.setPluckStyle(curStyle);
                 break;
             case CmdType::SetPickPos:
@@ -262,13 +299,19 @@ void audioThreadMain() {
                 perf.setPickPosition(curPickPos);
                 break;
             case CmdType::SetPalmMute:
-                engine.setAllPalmMute(std::clamp(cmd.x, 0.0, 1.0));
+                perf.setPalmMute(engine, std::clamp(cmd.x, 0.0, 1.0));
                 break;
             case CmdType::SetPitchBend:
-                perf.setGlobalPitchBend(engine, std::clamp(cmd.x, -2.0, 4.0));
+                perf.setPitchWheel(engine, std::clamp(cmd.x, -2.0, 4.0));
                 break;
             case CmdType::SetSustain:
-                perf.setSustainPedal(cmd.a != 0);
+                perf.setSustainPedal(engine, cmd.a != 0);
+                break;
+            case CmdType::SetPlayMode:
+                perf.setPlayMode(static_cast<pg::PlayMode>(std::clamp(cmd.a, 0, pg::kNumPlayModes - 1)));
+                break;
+            case CmdType::RawMidi:
+                midi.route(engine, perf, cmd.a, cmd.b, static_cast<int>(cmd.y));
                 break;
             case CmdType::ResetAll:
                 engine.reset();
@@ -327,6 +370,7 @@ void audioThreadMain() {
         gApp.cpuPct.store(0.85 * gApp.cpuPct.load() + 0.15 * pct, std::memory_order_relaxed);
         gApp.masterPeak.store(std::max(blkPeak, 0.85 * gApp.masterPeak.load()), std::memory_order_relaxed);
 
+        gApp.playModeVis.store(static_cast<int>(perf.playMode()), std::memory_order_relaxed);
         for (int s = 0; s < 6; ++s) {
             double e = std::max(0.0, engine.stringEnergy(s) - 1.0e-4);
             gApp.stringEnergyVis[s].store(e, std::memory_order_relaxed);
@@ -372,7 +416,7 @@ void drawTextCentered(HDC hdc, RECT r, const char* txt, COLORREF col) {
 
 RECT getInstBtnRect(int i) { return {40 + i * 198, 52, 40 + i * 198 + 188, 86}; }
 RECT getPickupBtnRect(int i) { return {40 + i * 102, 100, 40 + i * 102 + 94, 130}; }
-RECT getPluckBtnRect(int i) { return {580 + i * 112, 100, 580 + i * 112 + 104, 130}; }
+RECT getPluckBtnRect(int i) { return {580 + i * 74, 100, 580 + i * 74 + 68, 130}; }
 RECT getSliderRect(int i) { return {40 + i * 248, 146, 40 + i * 248 + 230, 174}; }
 RECT getChordBtnRect(int i) { return {40 + i * 124, 434, 40 + i * 124 + 114, 478}; }
 
@@ -436,8 +480,8 @@ void paintUI(HWND hwnd) {
                          elec ? (sel ? RGB(255, 255, 255) : RGB(190, 195, 205)) : RGB(95, 100, 110));
     }
 
-    static const char* kPluckNames[4] = {"Stiff Pick", "Med Pick", "Nail", "Flesh"};
-    for (int i = 0; i < 4; ++i) {
+    static const char* kPluckNames[6] = {"Stiff", "Medium", "Nail", "Flesh", "Slap", "Pop"};
+    for (int i = 0; i < 6; ++i) {
         bool sel = (gApp.pluckStyleIdx == i);
         drawRoundedRect(hdc, getPluckBtnRect(i),
                         sel ? RGB(48, 145, 105) : RGB(30, 33, 40),
@@ -561,11 +605,18 @@ void paintUI(HWND hwnd) {
     }
     DeleteObject(wavePen);
 
+    SelectObject(hdc, fontUi);
+    SetTextColor(hdc, RGB(255, 205, 120));
+    char modeBuf[96];
+    const int pm = gApp.playModeVis.load(std::memory_order_relaxed);
+    std::snprintf(modeBuf, sizeof(modeBuf), "Technique: F%d  %s", pm + 1, pg::playModeName(static_cast<pg::PlayMode>(pm)));
+    TextOutA(hdc, rScope.left + 12, rScope.top + 6, modeBuf, static_cast<int>(std::strlen(modeBuf)));
+
     SelectObject(hdc, fontSmall);
     SetTextColor(hdc, RGB(145, 152, 168));
     TextOutA(hdc, 40, 622,
-             "Click fretboard to pluck | Drag across strings to STRUM | Left/Right-click chord pads (Down/Up) | Keys: Z-M & Q-I notes, Space=Strum, 1-5=Guitar, Up/Down=Bend",
-             158);
+             "Click fretboard to play | Drag to STRUM | L/R-click chord pads | Z-M & Q-I notes, Space=Strum, 1-5=Guitar, Up/Down=Bend, F1-F12=Technique",
+             137);
 
     BitBlt(hdcWin, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
     SelectObject(hdc, oldBmp);
@@ -656,13 +707,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
         }
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             if (inRect(getPluckBtnRect(i))) {
                 gApp.pluckStyleIdx = i;
                 AudioCmd c{CmdType::SetPluckStyle, i, 0, 0, 0, {}};
                 gApp.queue.push(c);
                 return 0;
             }
+        }
+        for (int i = 0; i < 4; ++i) {
             if (inRect(getSliderRect(i))) {
                 gApp.draggingSlider = i;
                 SetCapture(hwnd);
@@ -718,12 +771,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         gApp.draggingSlider = -1;
         ReleaseCapture();
         return 0;
+    case WM_SYSKEYDOWN:
+        // F10 arrives as a system key (menu activation): route it to the technique keys (Dead Note)
+        if (wp != VK_F10) break;
+        [[fallthrough]];
     case WM_KEYDOWN: {
         if (lp & (1 << 30)) return 0; // Ignore key auto-repeat
         if (wp >= '1' && wp <= '5') {
             int idx = static_cast<int>(wp - '1');
             gApp.instrumentIdx = idx;
             AudioCmd c{CmdType::SetInstrument, idx, 0, 0, 0, {}};
+            gApp.queue.push(c);
+            return 0;
+        }
+        if (wp >= VK_F1 && wp < VK_F1 + pg::kNumPlayModes) {
+            AudioCmd c{CmdType::SetPlayMode, static_cast<int>(wp - VK_F1), 0, 0, 0, {}};
+            gApp.playModeVis.store(c.a);
             gApp.queue.push(c);
             return 0;
         }

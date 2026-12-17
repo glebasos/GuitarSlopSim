@@ -5,26 +5,76 @@
 
 #include "plugin/clap_abi.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
 
-struct VecEvents {
-    std::vector<clap_event_note_t> notes;
+// Heterogeneous, time-sorted input event list (each event stored in its own byte block)
+struct EventList {
+    std::vector<std::vector<uint8_t>> blobs;
+    template <class T> void add(const T& ev) {
+        const auto* b = reinterpret_cast<const uint8_t*>(&ev);
+        blobs.emplace_back(b, b + sizeof(T));
+    }
     static uint32_t CLAP_ABI sz(const clap_input_events_t* list) {
-        return static_cast<uint32_t>(static_cast<const VecEvents*>(list->ctx)->notes.size());
+        return static_cast<uint32_t>(static_cast<const EventList*>(list->ctx)->blobs.size());
     }
     static const clap_event_header_t* CLAP_ABI get(const clap_input_events_t* list, uint32_t idx) {
-        return &static_cast<const VecEvents*>(list->ctx)->notes[idx].header;
+        return reinterpret_cast<const clap_event_header_t*>(static_cast<const EventList*>(list->ctx)->blobs[idx].data());
     }
 };
+
+struct OutEvents {
+    std::vector<clap_event_param_value_t> params;
+    static bool CLAP_ABI push(const clap_output_events_t* list, const clap_event_header_t* ev) {
+        auto* self = static_cast<OutEvents*>(list->ctx);
+        if (ev->type == CLAP_EVENT_PARAM_VALUE) self->params.push_back(*reinterpret_cast<const clap_event_param_value_t*>(ev));
+        return true;
+    }
+};
+
+clap_event_header_t header(uint16_t type, uint32_t size, uint32_t time = 0) {
+    clap_event_header_t h{};
+    h.size = size;
+    h.time = time;
+    h.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    h.type = type;
+    return h;
+}
+clap_event_note_t note(uint16_t type, int key, double vel, int channel = 0, int32_t id = -1, uint32_t time = 0) {
+    clap_event_note_t n{};
+    n.header = header(type, sizeof(n), time);
+    n.note_id = id;
+    n.port_index = 0;
+    n.channel = static_cast<int16_t>(channel);
+    n.key = static_cast<int16_t>(key);
+    n.velocity = vel;
+    return n;
+}
+clap_event_midi_t midi(uint8_t s, uint8_t d1, uint8_t d2, uint32_t time = 0) {
+    clap_event_midi_t m{};
+    m.header = header(CLAP_EVENT_MIDI, sizeof(m), time);
+    m.data[0] = s; m.data[1] = d1; m.data[2] = d2;
+    return m;
+}
+clap_event_param_value_t paramEv(clap_id id, double v) {
+    clap_event_param_value_t p{};
+    p.header = header(CLAP_EVENT_PARAM_VALUE, sizeof(p));
+    p.param_id = id;
+    p.note_id = -1; p.port_index = -1; p.channel = -1; p.key = -1;
+    p.value = v;
+    return p;
+}
 
 struct MemStream {
     std::vector<uint8_t> data;
     size_t pos = 0;
+    size_t maxRead = SIZE_MAX; // simulate a host that returns partial reads
     static int64_t CLAP_ABI write(const clap_ostream_t* s, const void* buf, uint64_t n) {
         auto* ms = static_cast<MemStream*>(s->ctx);
         const auto* b = static_cast<const uint8_t*>(buf);
@@ -34,7 +84,7 @@ struct MemStream {
     static int64_t CLAP_ABI read(const clap_istream_t* s, void* buf, uint64_t n) {
         auto* ms = static_cast<MemStream*>(s->ctx);
         size_t avail = ms->data.size() - ms->pos;
-        size_t take = (n < avail) ? static_cast<size_t>(n) : avail;
+        size_t take = std::min({static_cast<size_t>(n), avail, ms->maxRead});
         if (take > 0) {
             std::memcpy(buf, ms->data.data() + ms->pos, take);
             ms->pos += take;
@@ -42,6 +92,11 @@ struct MemStream {
         return static_cast<int64_t>(take);
     }
 };
+
+bool check(const std::string& label, bool cond, const std::string& detail = "") {
+    std::cout << (cond ? "  [PASS] " : "  [FAIL] ") << label << (detail.empty() ? "" : " -- " + detail) << "\n";
+    return cond;
+}
 
 } // namespace
 
@@ -88,18 +143,57 @@ int main() {
         std::cerr << "[FAIL] Missing required CLAP extensions\n";
         return 1;
     }
-    std::cout << "  [PASS] Extensions OK: params=" << params->count(plug)
-              << ", audioOut=" << aPorts->count(plug, false)
-              << ", noteIn=" << nPorts->count(plug, true) << "\n";
+    bool ok = true;
+    const uint32_t nParams = params->count(plug);
+    clap_note_port_info_t npi{};
+    nPorts->get(plug, 0, true, &npi);
+    ok &= check("Extensions: 18 params (8 original ids kept + 10 technique params), MPE note dialect",
+                nParams == 18 && (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0,
+                "params=" + std::to_string(nParams) + ", audioOut=" + std::to_string(aPorts->count(plug, false)) +
+                    ", noteIn=" + std::to_string(nPorts->count(plug, true)));
+    bool infoOk = true;
+    for (uint32_t i = 0; i < nParams; ++i) {
+        clap_param_info_t info{};
+        double v = 0.0;
+        char txt[64];
+        infoOk &= params->get_info(plug, i, &info) && info.id == i && info.min_value <= info.default_value &&
+                  info.default_value <= info.max_value && params->get_value(plug, i, &v) && v == info.default_value &&
+                  params->value_to_text(plug, i, v, txt, sizeof(txt));
+    }
+    ok &= check("Every parameter has info, its default value and a text form", infoOk);
 
-    // Test state save/load round-trip
-    MemStream ms;
-    clap_ostream_t os{&ms, MemStream::write};
-    clap_istream_t is{&ms, MemStream::read};
-    bool stateOk = state->save(plug, &os) && state->load(plug, &is) && !ms.data.empty();
-    std::cout << (stateOk ? "  [PASS] " : "  [FAIL] ") << "State save/load (" << ms.data.size() << " bytes)\n";
+    // State: v2 round trip (with a host that reads 5 bytes at a time)
+    {
+        MemStream ms;
+        clap_ostream_t os{&ms, MemStream::write};
+        ms.maxRead = 5;
+        clap_istream_t is{&ms, MemStream::read};
+        const bool rt = state->save(plug, &os) && state->load(plug, &is);
+        ok &= check("State v2 save/load round trip with partial reads", rt && ms.data.size() == 12 + 8 * 18,
+                    std::to_string(ms.data.size()) + " bytes");
+    }
+    // State: legacy v0.1 blob (8 raw doubles) loads; new parameters fall back to defaults
+    {
+        MemStream ms;
+        const double legacy[8] = {3.0, 2.0, 0.70, 0.0, 0.9, 0.5, 0.25, -3.0};
+        ms.data.resize(sizeof(legacy));
+        std::memcpy(ms.data.data(), legacy, sizeof(legacy));
+        clap_istream_t is{&ms, MemStream::read};
+        const bool loaded = state->load(plug, &is);
+        double inst = -1, palm = -1, mode = -1, slide = -1;
+        params->get_value(plug, 0, &inst);
+        params->get_value(plug, 6, &palm);
+        params->get_value(plug, 8, &mode);
+        params->get_value(plug, 12, &slide);
+        ok &= check("Legacy 64-byte state loads (instrument, palm kept; new params at defaults)",
+                    loaded && inst == 3.0 && palm == 0.25 && mode == 0.0 && slide == 120.0);
+        MemStream bad;
+        bad.data.assign(20, 0xAB);
+        clap_istream_t isBad{&bad, MemStream::read};
+        ok &= check("A malformed 20-byte blob is rejected", !state->load(plug, &isBad));
+    }
 
-    // Activate & process 20 blocks of 256 samples (note E2 + B3 + E4)
+    // Activate & process: chord, then legato via keyswitch, MPE bends, note expressions
     plug->activate(plug, 48000.0, 64, 512);
     plug->start_processing(plug);
 
@@ -112,32 +206,107 @@ int main() {
 
     float maxAbs = 0.0f;
     bool allFinite = true;
-    for (int b = 0; b < 40; ++b) {
-        VecEvents evs;
-        if (b == 0) {
-            for (int key : {40, 47, 52, 56, 59, 64}) {
-                clap_event_note_t n{};
-                n.header.size = sizeof(n);
-                n.header.time = 0;
-                n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-                n.header.type = CLAP_EVENT_NOTE_ON;
-                n.key = static_cast<int16_t>(key);
-                n.velocity = 0.85;
-                evs.notes.push_back(n);
-            }
-        }
-        clap_input_events_t inEv{&evs, VecEvents::sz, VecEvents::get};
+    OutEvents outEv;
+    auto process = [&](EventList& evs) {
+        clap_input_events_t inEv{&evs, EventList::sz, EventList::get};
+        clap_output_events_t out{&outEv, OutEvents::push};
         clap_process_t proc{};
         proc.frames_count = blk;
         proc.audio_outputs = &outBuf;
         proc.audio_outputs_count = 1;
         proc.in_events = &inEv;
-
+        proc.out_events = &out;
         plug->process(plug, &proc);
         for (uint32_t i = 0; i < blk; ++i) {
             if (!std::isfinite(bufL[i]) || !std::isfinite(bufR[i])) allFinite = false;
             maxAbs = std::max(maxAbs, std::max(std::abs(bufL[i]), std::abs(bufR[i])));
         }
+    };
+
+    for (int b = 0; b < 40; ++b) {
+        EventList evs;
+        if (b == 0) for (int key : {40, 47, 52, 56, 59, 64}) evs.add(note(CLAP_EVENT_NOTE_ON, key, 0.85));
+        process(evs);
+    }
+    const bool chordOk = allFinite && maxAbs > 0.01f && maxAbs <= 1.0f;
+    ok &= check("Chord: process() produces bounded stereo audio", chordOk, "peak=" + std::to_string(maxAbs));
+
+    // Keyswitch C#0 (Legato) is consumed and reported back to the host as a Play Mode change
+    {
+        EventList evs;
+        evs.add(note(CLAP_EVENT_NOTE_ON, 13, 0.8));
+        evs.add(note(CLAP_EVENT_NOTE_OFF, 13, 0.0));
+        process(evs);
+        double mode = -1;
+        params->get_value(plug, 8, &mode);
+        const bool notified = !outEv.params.empty() && outEv.params.back().param_id == 8 && outEv.params.back().value == 1.0;
+        ok &= check("Keyswitch C#0 selects Legato and notifies the host", mode == 1.0 && notified);
+    }
+    // Legato phrase + pitch wheel + mod wheel + aftertouch (MIDI dialect)
+    {
+        maxAbs = 0.0f;
+        for (int b = 0; b < 30; ++b) {
+            EventList evs;
+            if (b == 0) evs.add(note(CLAP_EVENT_NOTE_ON, 62, 0.8, 0, 101));
+            if (b == 6) evs.add(note(CLAP_EVENT_NOTE_ON, 64, 0.8, 0, 102));   // hammer-on
+            if (b == 8) evs.add(midi(0xB0, 1, 90));                             // vibrato
+            if (b == 10) evs.add(midi(0xE0, 0x00, 0x60));                       // wheel up
+            if (b == 12) evs.add(midi(0xD0, 100, 0));                           // channel pressure
+            if (b == 14) evs.add(note(CLAP_EVENT_NOTE_OFF, 64, 0.0, 0, 102));  // pull-off
+            if (b == 20) evs.add(midi(0xE0, 0x00, 0x40));                       // wheel centre
+            if (b == 24) evs.add(note(CLAP_EVENT_NOTE_OFF, 62, 0.0, 0, 101));
+            process(evs);
+        }
+        ok &= check("Legato phrase with wheel, vibrato and pressure stays finite and bounded",
+                    allFinite && maxAbs > 0.001f && maxAbs <= 1.0f, "peak=" + std::to_string(maxAbs));
+    }
+    // MPE pitch-wheel mode: per-channel bends (RPN 0 range) + CLAP tuning/vibrato/pressure expressions
+    {
+        maxAbs = 0.0f;
+        for (int b = 0; b < 30; ++b) {
+            EventList evs;
+            if (b == 0) {
+                evs.add(paramEv(16, 2.0));          // Pitch Wheel = MPE
+                evs.add(paramEv(8, 0.0));           // Play Mode = Normal
+                evs.add(midi(0xB2, 101, 0)); evs.add(midi(0xB2, 100, 0)); evs.add(midi(0xB2, 6, 12)); // ch3 range 12 st
+                evs.add(midi(0x92, 60, 100));       // C4 on MIDI channel 3
+                evs.add(note(CLAP_EVENT_NOTE_ON, 67, 0.8, 4, 201));
+            }
+            if (b == 4) evs.add(midi(0xE2, 0x00, 0x48)); // ch3 bend +12 * 0.125 = +1.5 st
+            if (b == 6) {
+                clap_event_note_expression_t ne{};
+                ne.header = header(CLAP_EVENT_NOTE_EXPRESSION, sizeof(ne));
+                ne.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
+                ne.note_id = 201; ne.port_index = 0; ne.channel = 4; ne.key = 67; ne.value = 1.0;
+                evs.add(ne);
+                ne.expression_id = CLAP_NOTE_EXPRESSION_VIBRATO; ne.value = 0.7; evs.add(ne);
+                ne.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE; ne.value = 0.5; evs.add(ne);
+                ne.expression_id = CLAP_NOTE_EXPRESSION_TUNING; ne.value = 50.0; evs.add(ne); // out of range: clamped
+            }
+            if (b == 20) { evs.add(midi(0x82, 60, 0)); evs.add(note(CLAP_EVENT_NOTE_OFF, 67, 0.0, 4, 201)); }
+            process(evs);
+        }
+        ok &= check("MPE per-channel bends + CLAP tuning/vibrato/pressure expressions stay finite and bounded",
+                    allFinite && maxAbs > 0.001f && maxAbs <= 1.0f, "peak=" + std::to_string(maxAbs));
+    }
+    // Every play mode via its keyswitch, with a short phrase each
+    {
+        maxAbs = 0.0f;
+        for (int m = 0; m < 12; ++m) {
+            EventList evs;
+            evs.add(note(CLAP_EVENT_NOTE_ON, 12 + m, 0.8));
+            evs.add(note(CLAP_EVENT_NOTE_ON, 52, 0.8, 0, -1, 10));
+            evs.add(note(CLAP_EVENT_NOTE_ON, 55, 0.8, 0, -1, 128));
+            process(evs);
+            EventList none;
+            for (int b = 0; b < 6; ++b) process(none);
+            EventList offs;
+            offs.add(note(CLAP_EVENT_NOTE_OFF, 55, 0.0));
+            offs.add(note(CLAP_EVENT_NOTE_OFF, 52, 0.0, 0, -1, 64));
+            process(offs);
+        }
+        ok &= check("All 12 play modes via keyswitches stay finite and bounded",
+                    allFinite && maxAbs <= 1.0f, "peak=" + std::to_string(maxAbs));
     }
 
     plug->stop_processing(plug);
@@ -146,8 +315,6 @@ int main() {
     entry->deinit();
     FreeLibrary(mod);
 
-    bool audioOk = allFinite && maxAbs > 0.01f && maxAbs <= 1.0f;
-    std::cout << (audioOk ? "  [PASS] " : "  [FAIL] ")
-              << "Real-time CLAP process() produced stereo audio (peak=" << maxAbs << ")\n";
-    return (stateOk && audioOk) ? 0 : 1;
+    std::cout << (ok ? "ALL CLAP HOST CHECKS PASSED\n" : "SOME CLAP HOST CHECKS FAILED\n");
+    return ok ? 0 : 1;
 }

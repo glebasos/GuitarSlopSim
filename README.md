@@ -27,6 +27,50 @@ Built from the governing equations and peer-reviewed reference papers documented
 
 ---
 
+## Expressive Techniques
+
+All techniques act on the strings physically (point operators on the solvers, see [`docs/expressive_techniques_research.md`](docs/expressive_techniques_research.md)); nothing is sample-based.
+
+- **Legato:** hammer-ons (1-DOF finger impact onto the fret), pull-offs (lateral fingertip hook + release at the higher fret), two-hand tapping.
+- **Bends & vibrato:** quasi-static tension from bend semitones, Grimes (2014) lateral displacement, fretboard-radius choke-out, pole-piece offset on magnetic pickups (slight level dip, broken horizontal-flux symmetry), transverse (steel) or axial (nylon) vibrato.
+- **Tremolo bridge:** hardtail / decked / floating 1-DOF bridge; a bend detunes the other strings on a floating trem, whammy dives and flutter.
+- **Harmonics:** natural, artificial, pinch and tapped (rank-2 finger-width touch, impedance-matched).
+- **Slides:** fretted slides and glass/brass bottleneck with wound-string friction squeak.
+- **Muting & percussion:** left-hand dead notes, palm mute with variable distance, slap/pop, body taps (bridge, lower bout, golpe).
+
+### Play modes (keyswitches, `Play Mode` parameter, standalone F1–F12)
+
+| Keyswitch (MIDI note) | F-key | Mode | Keyswitch | F-key | Mode |
+|---|---|---|---|---|---|
+| 12 (C0) | F1 | Normal | 18 | F7 | Tapped Harmonic |
+| 13 | F2 | Legato (overlapping notes → hammer/pull) | 19 | F8 | Fretted Slide |
+| 14 | F3 | Tapping | 20 | F9 | Bottleneck |
+| 15 | F4 | Natural Harmonic | 21 | F10 | Dead Note |
+| 16 | F5 | Artificial Harmonic | 22 | F11 | Slap/Pop |
+| 17 | F6 | Pinch Harmonic | 23 | F12 | Body Tap |
+
+Harmonic modes map the played note onto the nearest harmonic (+12, +19, +24, +28, +31, +34 semitones for q = 2…7).
+
+### MIDI / CLAP mapping
+
+| Input | Effect |
+|---|---|
+| Pitch wheel | `Pitch Wheel` parameter: **Lead** (bends the latest string), **Whammy** (wheel down dives the tremolo; falls back to Lead on a hardtail), **MPE** (per-channel bends on member channels, ±48 st default, RPN 0 sets the range) |
+| CC1 (mod wheel) | Vibrato amount (0.5 st transverse / 0.3 st axial at full), rate from `Vibrato Rate` |
+| CC2 | Palm mute |
+| CC11 | Palm distance from the saddle (10–45 mm) |
+| CC64 | Sustain (release on pedal-up) |
+| CC74 | Tone (plugin only, non-MPE) |
+| Channel / poly aftertouch | Fretting-pressure pitch pull (per member channel in MPE, else the latest string; poly pressure per key) |
+| CC120 / CC123 | All notes off |
+| CLAP note expressions | Tuning (per-note bend), Vibrato, Pressure |
+
+The standalone app routes the same MIDI messages but always uses the **Lead** wheel mode (no Whammy/MPE selector) and has no Vibrato Rate control (5.5 Hz); those are plugin parameters.
+
+Plugin parameters (CLAP, state v2; older 64-byte states still load): Instrument, Solver, Pickup, Volume, Tone, Pick Position, Palm Mute, Pluck Style (Stiff/Medium/Nail/Flesh/Slap/Pop), Play Mode, Palm Distance, Harmonic Number, Harmonic Offset, Slide Time, Finger Squeak, Tremolo Bridge, Fretboard Radius, Pitch Wheel, Vibrato Rate.
+
+---
+
 ## Build & Run (Windows MSVC C++20 + CMake + Ninja)
 
 ```powershell
@@ -38,9 +82,10 @@ cmake --build build
 ### Deliverables in `build/`
 - **`build/PhysicalGuitarApp.exe`** — Real-time standalone Windows desktop simulator (low-latency WASAPI stereo audio + WinMM USB MIDI input + interactive 6-string × 15-fret clickable/strummable fretboard, chord pads, live oscilloscope, CPU meter).
 - **`build/PhysicalGuitar.clap`** — Real-time **CLAP 1.2.2** DAW instrument plugin (copy to `C:\Program Files\Common Files\CLAP\` and scan in REAPER, Bitwig, FL Studio, Studio One, etc.).
+- **`build/physguitar_technique_tests.exe`** — Expressive-technique tests: harmonic selectivity, hammer-on/pull-off pitch against the model's own fretted pitch, bend/vibrato cache and energy behaviour, floating-tremolo droop, choke-out, slide stability and squeak pitch, slap/pop, body tap, the performance layer (legato, harmonic mapping, MPE, keyswitches, all 12 modes) and pickup level under bends.
 - **`build/physguitar_tests.exe`** — Automated physical verification & real-time CPU benchmark suite (energy conservation, FFT pitch/inharmonicity, fret buzz + 4-semitone bend sweep, Christensen–Vistisen SPD & modes, sympathetic resonance, RLC circuit & pickup nonlinearity, multi-chord stability audit).
 - **`build/test_clap_host.exe`** — End-to-end CLAP host loader & audio verification test for `PhysicalGuitar.clap`.
-- **`build/physguitar_render.exe`** — Offline 24-bit stereo WAV showcase renderer (writes 6 demos into `renders/`).
+- **`build/physguitar_render.exe`** — Offline 24-bit stereo WAV showcase renderer (writes 6 demos into `renders/`; `physguitar_render --expressive` writes the technique demos into `renders/expressive/` instead and leaves the six reference renders untouched).
 
 ### Rendered Audio Demos (`renders/`)
 1. `renders/01_classical_spruce_arpeggio.wav` — European Spruce classical nylon arpeggio
@@ -49,3 +94,5 @@ cmake --build build
 4. `renders/04_electric_strat_neck_clean.wav` — Clean Strat neck single-coil chord + hammer-on + 2-semitone bend & vibrato
 5. `renders/05_electric_strat_pos4_quack.wav` — Clean Strat Pos. 4 (Mid+Neck parallel comb-filtered "quack")
 6. `renders/06_electric_lespaul_paf_jazz.wav` — Clean Les Paul PAF neck humbucker jazz chord-melody
+
+Technique demos (`physguitar_render --expressive` → `renders/expressive/`): Strat legato / bend / pinch harmonic / tremolo dive, acoustic natural-artificial-tapped harmonics, Strat bottleneck, acoustic slap-pop-golpe groove, Les Paul legato line driven through the performance layer, Strat hammer-on/pull-off showcase (trill, pull-off cascade to an open string, hammer-ons from nowhere, legato pentatonic run), classical ligados (ascending hammer-ons, descending pull-offs, mordents).

@@ -42,6 +42,7 @@ public:
         double poleRadiusA = 2.6e-3;  // Effective dipole radius a_p (m)
         double sensitivity = 1.0;     // Magnetic flux gain (calibrated to ~150-400 mV peak EMF)
         double magPullStrength = 0.0; // Optional downward magnetic attraction ("Stratitis")
+        double polePitch = 10.4e-3;   // Pole-piece (string) spacing across the pickup (m)
     };
 
     struct CircuitSpec {
@@ -212,6 +213,51 @@ public:
         double r5_0 = r2_0 * r2_0 * std::sqrt(r2_0);
         double normGain = 0.28 * pu.sensitivity * steelMassFactor * (r5_0 / pu.poleHeightZ0);
         return normGain * (zEff * vV + yH * vH) / r5;
+    }
+
+    // Lateral sensitivity of a pole-piece row to a string displaced sideways by y (bends, transverse
+    // vibrato; research doc Sec. 3.4 B). The pole is rotationally symmetric, so its lateral field
+    // profile g(y) = (1 + y^2/a_L^2)^(-5/2) is given the same FWHM as the longitudinal aperture
+    // (FWHM = 2 a_L sqrt(2^(2/5) - 1) = apertureW), and the coil, which encloses the whole row, sums
+    // the neighbouring poles at the string pitch. Normalised to w(0) = 1, w'(0) = 0, so an unbent
+    // string is unaffected. With the defaults the string midway between two poles reads -4 dB (the
+    // "slight level dip" of Sec. 3.4 B); a lone r^-5 dipole would instead read about -25 dB at the
+    // 5.6 mm neck-pickup offset of a full-step bend at fret 10.
+    static double lateralWeight(const PickupSpec& pu, double y, double& dwdy) {
+        const double aL = 0.5 * pu.apertureW / std::sqrt(std::pow(2.0, 0.4) - 1.0);
+        const double inv2 = 1.0 / (aL * aL);
+        double w = 0.0, dw = 0.0, w0 = 0.0;
+        for (int k = -3; k <= 3; ++k) {
+            const double u = y - k * pu.polePitch;
+            const double q = 1.0 + u * u * inv2;
+            const double g = 1.0 / (q * q * std::sqrt(q));
+            w += g;
+            dw += -5.0 * u * inv2 * g / q;
+            const double u0 = k * pu.polePitch;
+            const double q0 = 1.0 + u0 * u0 * inv2;
+            w0 += 1.0 / (q0 * q0 * std::sqrt(q0));
+        }
+        dwdy = dw / w0;
+        return w / w0;
+    }
+
+    // EMF of a string whose rest position over the pickup is shifted laterally by yBend (moving at
+    // vBend). The local dipole law above acts on the vibration around the shifted rest position;
+    // the pole-row profile w scales it, and its slope w' converts horizontal motion into EMF
+    // directly (the broken H-flux symmetry): Phi = Phi0 w(yB + yH) / r^3 differentiated in time.
+    // w, dw = lateralWeight(pu, yBend) (cached by the caller: the offset moves at control rate)
+    static double computeStringEmfBent(const PickupSpec& pu,
+                                       double yV, double vV, double yH, double vH,
+                                       double w, double dw, double vBend, double steelMassFactor = 1.0) {
+        const double zEff = std::max(0.4e-3, pu.poleHeightZ0 + yV);
+        const double r2 = zEff * zEff + yH * yH + pu.poleRadiusA * pu.poleRadiusA;
+        const double r2_0 = pu.poleHeightZ0 * pu.poleHeightZ0 + pu.poleRadiusA * pu.poleRadiusA;
+        const double r5 = r2 * r2 * std::sqrt(r2);
+        const double r5_0 = r2_0 * r2_0 * std::sqrt(r2_0);
+        const double normGain = 0.28 * pu.sensitivity * steelMassFactor * (r5_0 / pu.poleHeightZ0);
+        const double vHt = vH + vBend;
+        // -dPhi/dt = Phi0 [3 w (z vV + yH vHt) / r^5 - w' vHt / r^3];  normGain carries 3 Phi0
+        return normGain * (w * (zEff * vV + yH * vHt) / r5 - dw * vHt * r2 / (3.0 * r5));
     }
 
     // Process total induced pickup EMF through the ZDF trapezoidal RLC + Volume + Tone + Cable circuit

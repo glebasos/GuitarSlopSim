@@ -55,6 +55,43 @@ private:
     double z1_[2]{}, z2_[2]{};
 };
 
+// Bridge suspension for the electric tremolo (research doc Sec. 3.5)
+enum class TremoloType { Hardtail, Decked, Floating };
+// Where a percussive body tap lands (research doc Sec. 6.3)
+enum class BodyTapLocation { Bridge, LowerBout, Golpe };
+
+// 1-DOF tremolo bridge rotating about its knife-edge pivot:
+//   I th'' + C th' + K_th th = r_s sum_i dT_bend,i + tau_bar,
+//   K_th = K_sp r_sp^2 + r_s^2 sum_i EA_i / L_tot,i,   dT_trem,j = -(EA_j / L_tot,j) r_s th.
+// th > 0 tilts the bridge toward the neck (all strings slacken). Decked: the bridge rests on the
+// body under a spring preload torque, so th >= 0 and bends below the preload do not move it.
+struct TremoloBridge {
+    TremoloType type = TremoloType::Hardtail;
+    double inertia = 1.2e-3;   // kg m^2
+    double rS = 0.014;         // saddle moment arm (m)
+    double rSp = 0.038;        // spring-block moment arm (m)
+    double kSp = 4900.0;       // total cavity spring stiffness (N/m)
+    double zeta = 0.04;        // pivot damping ratio
+    double preloadN = 25.0;    // decked: extra string tension (N, at r_s) needed to lift the bridge
+    double kStr[kNumStrings]{};// EA / L_tot per string (N/m)
+    double kTheta = 0.0, cTheta = 0.0;
+    double theta = 0.0, omega = 0.0, thetaApplied = 0.0;
+    double barTorque = 0.0, barTarget = 0.0; // whammy torque (one-pole smoothed)
+
+    void init(const std::array<StringParams, kNumStrings>& sp) {
+        double sumK = 0.0;
+        for (int s = 0; s < kNumStrings; ++s) {
+            kStr[s] = sp[s].axialStiffness / sp[s].totalElasticLength();
+            sumK += kStr[s];
+        }
+        kTheta = kSp * rSp * rSp + rS * rS * sumK;
+        cTheta = 2.0 * zeta * std::sqrt(kTheta * inertia);
+        theta = omega = thetaApplied = 0.0;
+        barTorque = barTarget = 0.0;
+    }
+    double naturalFrequencyHz() const { return std::sqrt(kTheta / inertia) / kTwoPi; }
+};
+
 // Full 6-String Coupled Physical Guitar Engine (Shared Core + Dual Output Paths)
 class GuitarEngine {
 public:
@@ -80,6 +117,13 @@ public:
             stringParams_ = makeElectricSteelSet();
             isElectric_ = true;
         }
+
+        // Les Paul: 12" fretboard radius, 3+3 headstock
+        if (instrument == InstrumentType::ElectricLesPaulPAF) {
+            for (auto& sp : stringParams_) { sp.fretboardRadius = 0.3048; sp.nutToPostLength = 0.08; }
+        }
+        instrumentRadius_ = stringParams_[0].fretboardRadius;
+        for (auto& row : latCache_) for (auto& c : row) c = LatCache{};
 
         // 2. Initialize 6 strings (with rigidBridge = false for joint 12x12 bridge solve!)
         for (int s = 0; s < kNumStrings; ++s) {
@@ -120,6 +164,11 @@ public:
         decimL_.init(physFs_);
         decimR_.init(physFs_);
         masterGain_ = isElectric_ ? 2.4 : 0.85;
+
+        // 6. Tremolo bridge (hardtail by default) and body-tap state
+        trem_ = TremoloBridge{};
+        trem_.init(stringParams_);
+        tap_ = BodyTap{};
     }
 
     void reset() {
@@ -131,6 +180,10 @@ public:
         electricPath_.reset();
         decimL_.reset();
         decimR_.reset();
+        const TremoloType tt = trem_.type;
+        trem_.init(stringParams_);
+        trem_.type = tt;
+        tap_ = BodyTap{};
     }
 
     // String controls
@@ -170,6 +223,93 @@ public:
             fdtdStrings_[stringIdx].triggerPluck(ev);
     }
 
+    // ------------------------------------------------------------------ expressive techniques
+    // Per-string gesture layer of the active solver (fingers, exciters, harmonics, mutes, pitch)
+    StringArticulation& art(int s) {
+        s = std::clamp(s, 0, kNumStrings - 1);
+        return (solver_ == StringSolverType::ModalSav) ? modalStrings_[s].articulation()
+                                                       : fdtdStrings_[s].articulation();
+    }
+    const StringArticulation& art(int s) const {
+        s = std::clamp(s, 0, kNumStrings - 1);
+        return (solver_ == StringSolverType::ModalSav) ? modalStrings_[s].articulation()
+                                                       : fdtdStrings_[s].articulation();
+    }
+    static bool validString(int s) { return s >= 0 && s < kNumStrings; }
+
+    void hammerOn(int s, int fret, double vel01) { if (validString(s)) art(s).hammerOn(fret, vel01, false); }
+    void tap(int s, int fret, double vel01) { if (validString(s)) art(s).hammerOn(fret, vel01, true); }
+    void pullOff(int s, int fretLow, double vel01) { if (validString(s)) art(s).pullOff(fretLow, vel01); }
+    void slideTo(int s, int fret, double durationSec) { if (validString(s)) art(s).slideTo(fret, durationSec); }
+    void setBottleneck(int s, bool on, double fretPos, double pressure01 = 1.0,
+                       SlideMaterial mat = SlideMaterial::Glass) {
+        if (validString(s)) art(s).setBottleneck(on, fretPos, pressure01, mat);
+    }
+    void glideBottleneck(int s, double toFretPos, double durationSec) {
+        if (validString(s)) art(s).glideBottleneck(toFretPos, durationSec);
+    }
+    void playHarmonic(int s, HarmonicType type, int q, double vel01, PluckStyle style, double nodeOffsetM = 0.0) {
+        if (validString(s)) art(s).playHarmonic(type, q, vel01, style, nodeOffsetM);
+    }
+    void setLeftHandMute(int s, double amount01, double xHand = -1.0) {
+        if (validString(s)) art(s).setLeftHandMute(amount01, xHand);
+    }
+    void setPalmDistance(double meters) { for (int s = 0; s < kNumStrings; ++s) art(s).setPalmDistance(meters); }
+    void setVibrato(int s, double depthSemitones, double rateHz, VibratoMode mode = VibratoMode::Auto) {
+        if (validString(s)) art(s).setVibrato(depthSemitones, rateHz, mode);
+    }
+    void setPressurePull(int s, double amount01) { if (validString(s)) art(s).setPressurePull(amount01); }
+    void setSqueakLevel(double level01) { for (int s = 0; s < kNumStrings; ++s) art(s).setSqueakLevel(level01); }
+    void setFretboardRadius(double radiusM) {
+        for (int s = 0; s < kNumStrings; ++s) { stringParams_[s].fretboardRadius = radiusM; art(s).setFretboardRadius(radiusM); }
+    }
+    // The instrument's own radius (flat classical, 9.5" Strat, 12" Les Paul, 16" acoustic)
+    double instrumentFretboardRadius() const { return instrumentRadius_; }
+    int speakingFret(int s) const { return validString(s) ? art(s).speakingFret() : 0; }
+
+    // Tremolo bridge (electric only; acoustic bridges are glued)
+    void setTremoloType(TremoloType t) {
+        trem_.type = isElectric_ ? t : TremoloType::Hardtail;
+        if (trem_.type == TremoloType::Hardtail) {
+            trem_.theta = trem_.omega = trem_.thetaApplied = 0.0;
+            trem_.barTarget = trem_.barTorque = 0.0;
+            for (int s = 0; s < kNumStrings; ++s) art(s).setTensionOffset(0.0);
+        }
+    }
+    TremoloType tremoloType() const { return trem_.type; }
+    // Whammy bar: positive = dive (semitones of pitch drop on the low E at equilibrium),
+    // negative = pull-up (floating only). Smoothed over ~10 ms.
+    void setWhammy(double diveSemitones) {
+        if (trem_.type == TremoloType::Hardtail) { trem_.barTarget = 0.0; return; }
+        const double T0 = stringParams_[0].tension;
+        const double dT = T0 * (std::exp2(-std::clamp(diveSemitones, -3.0, 24.0) / 6.0) - 1.0);
+        const double th = -dT / (trem_.kStr[0] * trem_.rS);
+        trem_.barTarget = trem_.kTheta * th + ((trem_.type == TremoloType::Decked && th > 0.0) ? trem_.rS * trem_.preloadN : 0.0);
+    }
+    // Flick the bar: angular-velocity kick that rings the bridge at its natural frequency
+    void flickTremolo(double strength01) {
+        if (trem_.type == TremoloType::Hardtail) return;
+        const double wn = std::sqrt(trem_.kTheta / trem_.inertia);
+        trem_.omega += 3.0e-3 * std::clamp(strength01, 0.0, 1.0) * wn;
+    }
+    double tremoloAngle() const { return trem_.theta; }
+    const TremoloBridge& tremolo() const { return trem_; }
+
+    // Percussive tap on the top / body: raised-cosine force pulse on the bridge V channels,
+    // applied inside the joint solve like the break-angle load (excites body + sympathetic strings)
+    void bodyTap(BodyTapLocation loc, double vel01) {
+        const double v = std::clamp(vel01, 0.0, 1.0);
+        static constexpr double wBridge[kNumStrings] = {1.0 / 6, 1.0 / 6, 1.0 / 6, 1.0 / 6, 1.0 / 6, 1.0 / 6};
+        static constexpr double wBass[kNumStrings] = {0.30, 0.25, 0.19, 0.13, 0.08, 0.05};
+        static constexpr double wTreble[kNumStrings] = {0.05, 0.08, 0.13, 0.19, 0.25, 0.30};
+        const double* w = (loc == BodyTapLocation::Bridge) ? wBridge : (loc == BodyTapLocation::LowerBout) ? wBass : wTreble;
+        for (int s = 0; s < kNumStrings; ++s) tap_.w[s] = w[s];
+        tap_.dur = (loc == BodyTapLocation::Golpe) ? 1.5e-3 : (loc == BodyTapLocation::Bridge) ? 2.5e-3 : 4.0e-3;
+        tap_.amp = 5.0 + 20.0 * v;
+        tap_.t = 0.0;
+        tap_.active = true;
+    }
+
     // Electric-specific controls
     void setPickupSelector(ElectricPath::PickupSelector sel) {
         electricPath_.setSelector(sel);
@@ -200,6 +340,7 @@ public:
     // where A_s is each string's exact 2x2 saddle mobility (incl. the SAV cross-polarization
     // term) and G_B the body mobility. No one-sample lag; the coupling does no net work.
     void stepPhysicsTick(double& outL, double& outR) {
+        if (trem_.type != TremoloType::Hardtail) stepTremolo();
         std::array<double, kNumBridgeCh> vFreeS{};
         std::array<double, kNumStrings> deltaT{};
         double Ablk[kNumStrings][2][2]{};
@@ -230,15 +371,26 @@ public:
         //    open-loop body load (no reaction in the string's tension potential), but it is applied
         //    INSIDE the joint solve so the kinematic constraint still holds exactly.
         std::array<double, kNumBridgeCh> fBreak{};
+        bool bodyLoad = false;
         if (enableBreakAngle_) {
             for (int s = 0; s < kNumStrings; ++s) fBreak[s] = deltaT[s] * std::sin(stringParams_[s].breakAngleRad);
+            bodyLoad = true;
+        }
+        // Percussive body tap: external open-loop load on the V channels (same path as fBreak)
+        if (tap_.active) {
+            const double dtPhys = 1.0 / physFs_;
+            const double F = tap_.amp * 0.5 * (1.0 - std::cos(kTwoPi * std::min(1.0, tap_.t / tap_.dur)));
+            for (int s = 0; s < kNumStrings; ++s) fBreak[s] += F * tap_.w[s];
+            tap_.t += dtPhys;
+            if (tap_.t >= tap_.dur) tap_.active = false;
+            bodyLoad = true;
         }
 
         // 4. Joint SPD solve (12x12, or 6x6 when the body has no in-plane saddle mobility)
         std::array<double, kNumBridgeCh> rhs{};
         for (int i = 0; i < kNumBridgeCh; ++i) {
             double gf = 0.0;
-            if (enableBreakAngle_)
+            if (bodyLoad)
                 for (int j = 0; j < kNumStrings; ++j) gf += G[i][j] * fBreak[j]; // fBreak is V-only
             rhs[i] = vFreeS[i] - vFreeB[i] - gf;
         }
@@ -350,7 +502,22 @@ public:
                     }
                     // Ferromagnetic string core area scaling (wound strings have slightly stronger magnetic signature)
                     double magScale = 0.75 + 0.50 * (stringParams_[s].coreRadius / 0.216e-3);
-                    vEmfTotal += mix[puIdx] * ElectricPath::computeStringEmf(pu, yV, vV, yH, vH, magScale);
+                    // Bent string: static lateral offset across the pole row (level dip + broken H symmetry)
+                    const auto& a = art(s);
+                    const double xPu = pu.posNorm * stringParams_[s].length;
+                    const double yB = (a.lateralDisplacement() > 0.0) ? a.lateralOffsetAt(xPu) : 0.0;
+                    const double vB = a.lateralOffsetVelAt(xPu);
+                    if (yB != 0.0 || vB != 0.0) {
+                        // The offset only changes at control rate: re-evaluate the pole-row profile on change
+                        LatCache& lc = latCache_[puIdx][s];
+                        if (yB != lc.y) {
+                            lc.y = yB;
+                            lc.w = ElectricPath::lateralWeight(pu, yB, lc.dw);
+                        }
+                        vEmfTotal += mix[puIdx] * ElectricPath::computeStringEmfBent(pu, yV, vV, yH, vH, lc.w, lc.dw, vB, magScale);
+                    } else {
+                        vEmfTotal += mix[puIdx] * ElectricPath::computeStringEmf(pu, yV, vV, yH, vH, magScale);
+                    }
                 }
             }
             double vOut = electricPath_.processCircuitSample(vEmfTotal);
@@ -375,6 +542,9 @@ public:
         e += isElectric_ ? electricPath_.mechanicalEnergy() : acousticBody_.mechanicalEnergy();
         return e;
     }
+    // Per-string solver access (diagnostics and tests: contact energy, damping version, probes)
+    const ModalSavString& modalString(int s) const { return modalStrings_[std::clamp(s, 0, kNumStrings - 1)]; }
+    const FdtdSavString& fdtdString(int s) const { return fdtdStrings_[std::clamp(s, 0, kNumStrings - 1)]; }
     void setBreakAngleForcing(bool on) { enableBreakAngle_ = on; }
     double bridgeForce(int ch) const { return lastBridgeForce_[std::clamp(ch, 0, kNumBridgeCh - 1)]; }
     bool isElectric() const { return isElectric_; }
@@ -382,6 +552,40 @@ public:
     StringSolverType solver() const { return solver_; }
 
 private:
+    struct BodyTap {
+        bool active = false;
+        double t = 0.0, dur = 2.5e-3, amp = 0.0;
+        double w[kNumStrings]{};
+    };
+
+    // Tremolo bridge ODE (semi-implicit Euler at the physics rate; w_n ~ 170 rad/s << fs) and
+    // gated per-string tension offsets (a tension refresh only when the change is audible)
+    void stepTremolo() {
+        TremoloBridge& b = trem_;
+        const double dt = 1.0 / physFs_;
+        b.barTorque += (dt / 0.010) * (b.barTarget - b.barTorque);
+        double sumBend = 0.0;
+        for (int s = 0; s < kNumStrings; ++s) sumBend += art(s).bendTensionIncrement();
+        double tau = b.rS * sumBend + b.barTorque;
+        const bool decked = (b.type == TremoloType::Decked);
+        if (decked) tau -= b.rS * b.preloadN;  // spring preload holds the plate on the body
+        if (decked && b.theta <= 0.0 && b.omega <= 0.0 && tau <= 0.0) {
+            b.theta = 0.0; b.omega = 0.0;       // resting on the body: no motion
+        } else {
+            b.omega += dt * (tau - b.kTheta * b.theta - b.cTheta * b.omega) / b.inertia;
+            b.theta += dt * b.omega;
+            if (decked && b.theta < 0.0) { b.theta = 0.0; b.omega = 0.0; } // inelastic landing
+        }
+        // Gate: re-tension the strings when the largest per-string change exceeds 2 mN
+        double kMax = 0.0;
+        for (int s = 0; s < kNumStrings; ++s) kMax = std::max(kMax, b.kStr[s]);
+        const double dTmax = kMax * b.rS * std::abs(b.theta - b.thetaApplied);
+        if (dTmax > 2.0e-3 || (b.theta == 0.0 && b.thetaApplied != 0.0)) {
+            b.thetaApplied = b.theta;
+            for (int s = 0; s < kNumStrings; ++s) art(s).setTensionOffset(-b.kStr[s] * b.rS * b.theta);
+        }
+    }
+
     void rebuildPickupWeights() {
         for (int puIdx = 0; puIdx < 3; ++puIdx) {
             const auto& pu = electricPath_.pickup(puIdx);
@@ -431,6 +635,11 @@ private:
     bool hRigid_ = true;
     std::array<double, kNumBridgeCh> lastBridgeForce_{};
     bool enableBreakAngle_ = true;
+    struct LatCache { double y = 0.0, w = 1.0, dw = 0.0; };
+    LatCache latCache_[3][kNumStrings]{};   // pole-row lateral weight per (pickup, string)
+    double instrumentRadius_ = 0.0;
+    TremoloBridge trem_{};
+    BodyTap tap_{};
 
     InstrumentType instrument_ = InstrumentType::ClassicalSpruce;
     StringSolverType solver_ = StringSolverType::ModalSav;

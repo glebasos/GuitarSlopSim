@@ -11,7 +11,9 @@ enum class PluckStyle {
     StiffPick,      // Fast slip/release, narrow width, crisp attack
     MediumPick,     // Balanced acoustic/electric strumming pick
     FingerNail,     // Classical flesh + nail hybrid release
-    FingerFlesh     // Warm thumb/flesh pluck (wide width, slower release)
+    FingerFlesh,    // Warm thumb/flesh pluck (wide width, slower release)
+    Slap,           // Thumb slap: fast, wide, DOWNWARD strike that drives the string into the frets
+    Pop             // Pop / Bartok pizzicato: vertical upward pull, rebound slams the upper frets
 };
 
 struct PluckEvent {
@@ -67,6 +69,32 @@ inline PluckEvent makePluckPreset(PluckStyle style, double velocity01,
         e.angleRad = 0.62;
         e.contactDamp = 9.0;
         e.scrapeLevel = 0.005 * v;
+        break;
+    case PluckStyle::Slap:
+        // Research doc Sec. 6.3: F_max 6-14 N, 5-15 deg from vertical, thumb half-width ~8 mm.
+        // downstroke = false makes the vertical force negative (toward the fretboard).
+        e.forceN = 6.0 + 8.0 * v * v;
+        e.widthM = 8.0e-3;
+        e.attackSec = 0.9e-3 - 0.3e-3 * v;
+        e.releaseSec = 0.35e-3;
+        e.angleRad = 0.17;
+        e.downstroke = false;
+        // The contact damper is referenced to a fixed point, but the thumb travels down with the
+        // string at 1-3 m/s: a pick-like 8 Ns/m (~10 Z0 on E2) would hold the string back and
+        // keep it off the frets. ~2 Z0 of a wound string models the soft, moving thumb pad.
+        e.contactDamp = 1.5;
+        e.scrapeLevel = 0.01 * v;
+        break;
+    case PluckStyle::Pop:
+        // Pure vertical upward pull then release: the string rebounds into the upper frets
+        e.forceN = 2.5 + 5.5 * v * v;
+        e.widthM = 5.0e-3;
+        e.attackSec = 6.0e-3 - 2.0e-3 * v;
+        e.releaseSec = 0.30e-3;
+        e.angleRad = 0.09;
+        e.downstroke = true;
+        e.contactDamp = 5.0;
+        e.scrapeLevel = 0.008 * v;
         break;
     }
     return e;

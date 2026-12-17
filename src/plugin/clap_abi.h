@@ -99,6 +99,28 @@ typedef struct clap_event_note {
     double velocity;
 } clap_event_note_t;
 
+// Polyphonic note expressions (clap/events.h)
+typedef int32_t clap_note_expression;
+enum {
+    CLAP_NOTE_EXPRESSION_VOLUME = 0,
+    CLAP_NOTE_EXPRESSION_PAN = 1,
+    CLAP_NOTE_EXPRESSION_TUNING = 2,     // semitones, -120..120
+    CLAP_NOTE_EXPRESSION_VIBRATO = 3,    // 0..1
+    CLAP_NOTE_EXPRESSION_EXPRESSION = 4,
+    CLAP_NOTE_EXPRESSION_BRIGHTNESS = 5,
+    CLAP_NOTE_EXPRESSION_PRESSURE = 6,   // 0..1
+};
+
+typedef struct clap_event_note_expression {
+    clap_event_header_t header;
+    clap_note_expression expression_id;
+    int32_t note_id;
+    int16_t port_index;
+    int16_t channel;
+    int16_t key;
+    double value;
+} clap_event_note_expression_t;
+
 typedef struct clap_event_param_value {
     clap_event_header_t header;
     clap_id param_id;
@@ -207,6 +229,7 @@ typedef struct clap_plugin_audio_ports {
 enum {
     CLAP_NOTE_DIALECT_CLAP = 1 << 0,
     CLAP_NOTE_DIALECT_MIDI = 1 << 1,
+    CLAP_NOTE_DIALECT_MIDI_MPE = 1 << 2,
 };
 
 typedef struct clap_note_port_info {

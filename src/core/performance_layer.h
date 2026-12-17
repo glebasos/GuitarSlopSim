@@ -11,20 +11,45 @@
 
 namespace pg {
 
-// Expressive Guitarist Performance Layer (MIDI / MPE / Tablature -> Physical Engine)
-// Zero dynamic allocations on the audio thread.
+// How the left hand / right hand realise incoming notes (keyswitches C0..B0 = MIDI 12..23)
+enum class PlayMode : uint8_t {
+    Normal = 0,         // fret + pick/finger pluck
+    Legato,             // overlapping notes on a string: hammer-on / pull-off, no re-pluck
+    Tapping,            // two-hand tapping: notes are tapped, releases pull off to the held note
+    NaturalHarmonic,    // note = sounding pitch, found as an open-string node (q = 2..7)
+    ArtificialHarmonic, // note = sounding pitch, fretted note + 12/19/24 (q = 2/3/4)
+    PinchHarmonic,      // note = sounding pitch of a pick-and-thumb squeal (preferred q)
+    TappedHarmonic,     // note = sounding pitch, fretted note + 12, tapped at the half node
+    FrettedSlide,       // overlapping notes on a string: finger glissando
+    Bottleneck,         // glass slide: notes glide continuously, no frets
+    DeadNote,           // left-hand muted "chuck"
+    SlapPop,            // thumb slap on E/A/D, finger pop on G/B/E
+    BodyTap,            // percussive hit on the top (low/mid/high keys = lower bout/bridge/golpe)
+    Count
+};
+constexpr int kNumPlayModes = static_cast<int>(PlayMode::Count);
+constexpr int kKeyswitchLow = 12;  // C0 (MIDI 12) .. B0 (MIDI 23); the guitar's lowest note is 40
+inline const char* playModeName(PlayMode m) {
+    static const char* const kNames[kNumPlayModes] = {
+        "Normal", "Legato", "Tapping", "Natural Harm.", "Artificial Harm.", "Pinch Harm.",
+        "Tapped Harm.", "Fretted Slide", "Bottleneck", "Dead Note", "Slap / Pop", "Body Tap"};
+    const int i = static_cast<int>(m);
+    return (i >= 0 && i < kNumPlayModes) ? kNames[i] : "?";
+}
+
+// What the global pitch wheel does: bend the latest string, move the tremolo arm, or (MPE)
+// per-channel bends drive each note's string while the master channel moves the arm.
+enum class PitchWheelMode : uint8_t { LeadBend = 0, Whammy, Mpe };
+
+enum class NoteExpression : uint8_t { Tuning, Vibrato, Pressure };
+
+// Expressive Guitarist Performance Layer (MIDI / MPE / CLAP note expression -> physical engine).
+// Fixed-size state only: no dynamic allocation anywhere.
 class PerformanceLayer {
 public:
-    struct PendingAction {
-        bool active = false;
-        int64_t triggerSample = 0;
-        int stringIdx = 0;
-        int fret = 0;
-        bool doPluck = true;
-        PluckEvent pluck{};
-    };
-
     static constexpr int kMaxPending = 64;
+    static constexpr int kMaxHeld = 8;      // held-note stack per string (legato / tapping / slides)
+    static constexpr int kNumChannels = 16;
 
     void init(double hostSampleRate) {
         hostFs_ = hostSampleRate;
@@ -38,28 +63,63 @@ public:
         sustainPedal_ = false;
         pickPosNorm_ = 0.82;
         pluckStyle_ = PluckStyle::MediumPick;
-        for (int s = 0; s < kNumStrings; ++s) {
-            stringMidi_[s] = -1;
-            stringFret_[s] = 0;
-            stringAge_[s] = 0;
-            stringMuted_[s] = false;
-        }
+        latestString_ = -1;
+        wheelSemis_ = 0.0;
+        for (auto& v : voices_) v = Voice{};
+        for (auto& c : chan_) c = Channel{};
         for (auto& p : pending_) p.active = false;
+        nPending_ = 0;
     }
 
+    // ------------------------------------------------------------------ settings
     void setPluckStyle(PluckStyle style) { pluckStyle_ = style; }
     void setPickPosition(double posNorm) { pickPosNorm_ = std::clamp(posNorm, 0.12, 0.95); }
-    void setSustainPedal(bool down) { sustainPedal_ = down; }
     void setHandPosition(double fret) { handFretPos_ = std::clamp(fret, 0.0, 17.0); }
+    void setPlayMode(PlayMode m) { mode_ = (static_cast<int>(m) < kNumPlayModes) ? m : PlayMode::Normal; }
+    PlayMode playMode() const { return mode_; }
+    void setPitchWheelMode(PitchWheelMode m) { wheelMode_ = m; }
+    PitchWheelMode pitchWheelMode() const { return wheelMode_; }
+    void setHarmonicNumber(int q) { harmQ_ = std::clamp(q, 2, 7); }
+    void setHarmonicOffset(double meters) { harmOffset_ = std::clamp(meters, -5.0e-3, 5.0e-3); }
+    void setSlideTime(double sec) { slideTime_ = std::clamp(sec, 0.02, 1.0); }
+    void setVibratoRate(double hz) { vibRate_ = std::clamp(hz, 0.5, 12.0); }
+    void setSustainPedal(bool down) { sustainPedal_ = down; } // pedal state only (no release)
 
-    // Schedule a physical chord strum across strings (frets[s] < 0 means muted/skipped string)
+    // Keyswitch notes C0..B0 select the play mode; returns true if the note was consumed
+    bool handleKeyswitch(int midiNote) {
+        if (midiNote < kKeyswitchLow || midiNote >= kKeyswitchLow + kNumPlayModes) return false;
+        mode_ = static_cast<PlayMode>(midiNote - kKeyswitchLow);
+        return true;
+    }
+    static bool isKeyswitch(int midiNote) {
+        return midiNote >= kKeyswitchLow && midiNote < kKeyswitchLow + kNumPlayModes;
+    }
+
+    // User palm mute (two-point palm pad on every string) and its distance from the saddle.
+    // Note-on/off never touch it: releases use the left hand.
+    void setPalmMute(GuitarEngine& engine, double level01) {
+        palm_ = std::clamp(level01, 0.0, 1.0);
+        engine.setAllPalmMute(palm_);
+    }
+    double palmMute() const { return palm_; }
+    void setPalmDistance(GuitarEngine& engine, double meters) { engine.setPalmDistance(meters); }
+
+    // Pedal with release of the notes it was holding
+    void setSustainPedal(GuitarEngine& engine, bool down) {
+        sustainPedal_ = down;
+        if (down) return;
+        for (int s = 0; s < kNumStrings; ++s)
+            if (voices_[s].note >= 0 && voices_[s].sustained) releaseString(engine, s);
+    }
+
+    // ------------------------------------------------------------------ chords
+    // Schedule a physical strum across strings (frets[s] < 0 = string muted by the fretting hand)
     void strumChord(GuitarEngine& engine,
                     const std::array<int, kNumStrings>& frets,
                     bool downstroke,
                     double strumDurationMs,
                     double velocity01,
                     PluckStyle style) {
-        // Count sounded strings
         int order[kNumStrings];
         int count = 0;
         if (downstroke) {
@@ -67,145 +127,595 @@ public:
         } else {
             for (int s = kNumStrings - 1; s >= 0; --s) if (frets[s] >= 0) order[count++] = s;
         }
-
-        // Mute skipped strings gently with left hand
         for (int s = 0; s < kNumStrings; ++s) {
+            clearGestures(engine, s);
             if (frets[s] < 0) {
-                engine.setPalmMute(s, 0.92);
-                stringMuted_[s] = true;
+                engine.setLeftHandMute(s, 1.0);
+                voices_[s] = Voice{};
             } else {
-                engine.setPalmMute(s, 0.0);
-                stringMuted_[s] = false;
+                engine.setLeftHandMute(s, 0.0);
                 engine.setFret(s, frets[s], 1.0);
-                stringFret_[s] = frets[s];
-                stringMidi_[s] = engine.stringParams()[s].midiNoteOpen + frets[s];
+                Voice& v = voices_[s];
+                v = Voice{};
+                v.note = engine.stringParams()[s].midiNoteOpen + frets[s];
+                v.fret = frets[s];
+                v.age = sampleClock_;
             }
         }
-
         if (count == 0) return;
         const double stepSec = (count > 1) ? ((strumDurationMs * 1.0e-3) / (count - 1)) : 0.0;
-
         for (int idx = 0; idx < count; ++idx) {
-            int s = order[idx];
+            const int s = order[idx];
             // Natural slight pick-position & velocity taper across a human strum
-            double posJitter = 0.008 * (s - 2.5);
-            double velAccent = velocity01 * (downstroke ? (1.0 - 0.04 * idx) : (0.90 + 0.02 * idx));
-            PluckEvent ev = makePluckPreset(style, std::clamp(velAccent, 0.1, 1.0),
-                                            pickPosNorm_ + posJitter, downstroke);
-            int64_t delaySamples = static_cast<int64_t>(std::llround(idx * stepSec * hostFs_));
-            scheduleAction(sampleClock_ + delaySamples, s, frets[s], true, ev);
+            const double posJitter = 0.008 * (s - 2.5);
+            const double velAccent = velocity01 * (downstroke ? (1.0 - 0.04 * idx) : (0.90 + 0.02 * idx));
+            const PluckEvent ev = makePluckPreset(style, std::clamp(velAccent, 0.1, 1.0), pickPosNorm_ + posJitter, downstroke);
+            const int64_t delay = static_cast<int64_t>(std::llround(idx * stepSec * hostFs_));
+            schedulePluck(sampleClock_ + delay, s, ev);
         }
         nextDownstroke_ = !downstroke;
     }
 
-    // Automatic MIDI note -> best string & fret assignment
-    int noteOn(GuitarEngine& engine, int midiNote, double velocity01, int preferredString = -1) {
-        int bestS = -1;
-        int bestFret = 0;
-        double bestScore = 1e9;
-
-        for (int s = 0; s < kNumStrings; ++s) {
-            if (preferredString >= 0 && s != preferredString) continue;
-            int openMidi = engine.stringParams()[s].midiNoteOpen;
-            int fret = midiNote - openMidi;
-            if (fret < 0 || fret > kNumFrets) continue;
-
-            // Cost heuristic: prefer close to current hand position, prefer open strings near nut,
-            // prefer free strings over interrupting a ringing note
-            double dist = (fret == 0 && handFretPos_ <= 4.5) ? 0.5 : std::abs(fret - handFretPos_);
-            double occupiedPenalty = (stringMidi_[s] >= 0) ? 4.5 : 0.0;
-            double highFretPenalty = (fret > 15) ? 0.35 * (fret - 15) : 0.0;
-            double score = dist + occupiedPenalty + highFretPenalty;
-            if (score < bestScore) {
-                bestScore = score;
-                bestS = s;
-                bestFret = fret;
-            }
+    // ------------------------------------------------------------------ notes
+    // Returns the string the note was given to (-1 if unplayable or consumed as a keyswitch).
+    // channel: MIDI channel 0..15 (MPE member channels carry per-note bend/pressure);
+    // noteId: CLAP note id (-1 if none) for note expressions.
+    int noteOn(GuitarEngine& engine, int midiNote, double velocity01, int channel = 0, int32_t noteId = -1) {
+        if (handleKeyswitch(midiNote)) return -1;
+        const double vel = std::clamp(velocity01, 0.05, 1.0);
+        const int ch = std::clamp(channel, 0, kNumChannels - 1);
+        int s = -1;
+        switch (mode_) {
+        case PlayMode::Legato:
+        case PlayMode::Tapping:
+        case PlayMode::FrettedSlide:
+        case PlayMode::Bottleneck: s = noteOnLegato(engine, midiNote, vel); break;
+        case PlayMode::NaturalHarmonic:
+        case PlayMode::ArtificialHarmonic:
+        case PlayMode::PinchHarmonic:
+        case PlayMode::TappedHarmonic: s = noteOnHarmonic(engine, midiNote, vel); break;
+        case PlayMode::DeadNote: s = noteOnDead(engine, midiNote, vel); break;
+        case PlayMode::SlapPop: s = noteOnPlucked(engine, midiNote, vel, true); break;
+        case PlayMode::BodyTap: {
+            const BodyTapLocation loc = (midiNote < 52) ? BodyTapLocation::LowerBout
+                                      : (midiNote < 64) ? BodyTapLocation::Bridge : BodyTapLocation::Golpe;
+            engine.bodyTap(loc, vel);
+            return -1;
         }
-        if (bestS < 0) return -1;
-
-        if (bestFret > 0) {
-            handFretPos_ = 0.7 * handFretPos_ + 0.3 * bestFret;
+        default: s = noteOnPlucked(engine, midiNote, vel, false); break;
         }
-        stringMidi_[bestS] = midiNote;
-        stringFret_[bestS] = bestFret;
-        stringAge_[bestS] = sampleClock_;
-        stringMuted_[bestS] = false;
-
-        engine.setPalmMute(bestS, 0.0);
-        engine.setFret(bestS, bestFret, 1.0);
-        PluckEvent ev = makePluckPreset(pluckStyle_, velocity01, pickPosNorm_, nextDownstroke_);
-        nextDownstroke_ = !nextDownstroke_;
-        // Tiny 1.5 ms settle for finger fretting before pick strikes if changing fret
-        int64_t settle = (bestFret > 0) ? static_cast<int64_t>(0.0015 * hostFs_) : 0;
-        scheduleAction(sampleClock_ + settle, bestS, bestFret, true, ev);
-        return bestS;
-    }
-
-    void noteOff(GuitarEngine& engine, int midiNote) {
-        if (sustainPedal_) return;
-        for (int s = 0; s < kNumStrings; ++s) {
-            if (stringMidi_[s] == midiNote) {
-                // Realistic guitar release: soft left-hand damping on the released string
-                engine.setPalmMute(s, 0.75);
-                stringMidi_[s] = -1;
-            }
-        }
-    }
-
-    // Physical hammer-on / pull-off (legato without re-plucking!)
-    void legatoFret(GuitarEngine& engine, int stringIdx, int newFret) {
-        if (stringIdx < 0 || stringIdx >= kNumStrings) return;
-        stringFret_[stringIdx] = std::clamp(newFret, 0, kNumFrets);
-        engine.setFret(stringIdx, stringFret_[stringIdx], 1.0);
-        stringMidi_[stringIdx] = engine.stringParams()[stringIdx].midiNoteOpen + stringFret_[stringIdx];
-    }
-
-    // Apply pitch bend to the most recently played fretted string (or all active strings)
-    void setGlobalPitchBend(GuitarEngine& engine, double semitones) {
-        int latestS = -1;
-        int64_t latestAge = -1;
-        for (int s = 0; s < kNumStrings; ++s) {
-            if (stringMidi_[s] >= 0 && stringAge_[s] >= latestAge) {
-                latestAge = stringAge_[s];
-                latestS = s;
-            }
-        }
-        if (latestS >= 0) {
-            engine.setBendSemitones(latestS, semitones);
+        if (s < 0) return -1;
+        Voice& v = voices_[s];
+        v.channel = ch;
+        v.noteId = noteId;
+        v.key = midiNote;
+        v.held = true;
+        v.sustained = false;
+        v.age = sampleClock_;
+        // Per-note state: channel bend (MPE), lead-bend routing, pressure, vibrato
+        if (wheelMode_ == PitchWheelMode::Mpe && ch != 0) {
+            engine.setBendSemitones(s, chan_[ch].bend);
+            engine.setPressurePull(s, chan_[ch].pressure);
+        } else if (wheelMode_ == PitchWheelMode::LeadBend || !hasTremolo(engine)) {
+            if (latestString_ >= 0 && latestString_ != s) engine.setBendSemitones(latestString_, 0.0);
+            engine.setBendSemitones(s, wheelSemis_);
         } else {
-            for (int s = 0; s < kNumStrings; ++s) engine.setBendSemitones(s, semitones);
+            engine.setBendSemitones(s, 0.0);
+        }
+        latestString_ = s;
+        applyVibrato(engine, s);
+        return s;
+    }
+
+    void noteOff(GuitarEngine& engine, int midiNote, int channel = 0, int32_t noteId = -1) {
+        if (isKeyswitch(midiNote)) return;
+        if (mode_ == PlayMode::BodyTap) return;
+        const int ch = std::clamp(channel, 0, kNumChannels - 1);
+        for (int s = 0; s < kNumStrings; ++s) {
+            Voice& v = voices_[s];
+            // remove the key from this string's legato stack wherever it sits
+            const bool wasTop = (v.nHeld > 0 && v.heldNotes[v.nHeld - 1] == midiNote);
+            removeHeld(v, midiNote);
+            if (v.note < 0 || v.key != midiNote) continue;
+            if (noteId >= 0 && v.noteId >= 0 && v.noteId != noteId) continue;
+            if (noteId < 0 && v.channel != ch && wheelMode_ == PitchWheelMode::Mpe) continue;
+            if (wasTop && v.nHeld > 0) { legatoBackTo(engine, s, v.heldNotes[v.nHeld - 1]); continue; }
+            v.held = false;
+            if (sustainPedal_) { v.sustained = true; continue; }
+            releaseString(engine, s);
         }
     }
 
+    void allNotesOff(GuitarEngine& engine) {
+        for (int s = 0; s < kNumStrings; ++s) {
+            if (voices_[s].note >= 0) releaseString(engine, s);
+            voices_[s] = Voice{};
+        }
+    }
+
+    // Tablature input (a click on string s, fret f) realised with the current play mode.
+    // Natural harmonics touch the node above fret f (12 -> q 2, 7/19 -> 3, 5 -> 4, 4/9/16 -> 5).
+    void playAt(GuitarEngine& engine, int s, int fret, double vel01) {
+        if (!GuitarEngine::validString(s)) return;
+        const int f = std::clamp(fret, 0, kNumFrets);
+        const double vel = std::clamp(vel01, 0.05, 1.0);
+        const int open = engine.stringParams()[s].midiNoteOpen;
+        Voice& v = voices_[s];
+        const bool sounding = v.note >= 0;
+        switch (mode_) {
+        case PlayMode::Legato:
+        case PlayMode::Tapping:
+        case PlayMode::FrettedSlide:
+        case PlayMode::Bottleneck:
+            if (sounding && f != v.fret && (mode_ != PlayMode::Bottleneck || f > 0 || engine.art(s).bottleneckOn())) {
+                continueString(engine, s, f, vel);
+                v.note = open + f;
+                v.fret = f;
+                break;
+            }
+            beginVoice(engine, s, open + f, f);
+            if (mode_ == PlayMode::Bottleneck) {
+                if (f > 0) engine.setBottleneck(s, true, static_cast<double>(f));
+                else { engine.setBottleneck(s, false, 1.0); engine.setFret(s, 0, 1.0); }
+                schedulePluck(sampleClock_, s, makePluckPreset(pluckStyle_, vel, pickPosNorm_, true));
+            } else if (mode_ == PlayMode::Tapping && f > 0) {
+                engine.setFret(s, 0, 1.0);
+                engine.tap(s, f, vel);
+            } else {
+                engine.setFret(s, f, 1.0);
+                schedulePluck(sampleClock_ + settleSamples(f), s, makePluckPreset(pluckStyle_, vel, pickPosNorm_, true));
+            }
+            break;
+        case PlayMode::NaturalHarmonic:
+        case PlayMode::ArtificialHarmonic:
+        case PlayMode::PinchHarmonic:
+        case PlayMode::TappedHarmonic: {
+            static constexpr int kSemis[8] = {0, 0, 12, 19, 24, 28, 31, 34};
+            PendingAction a;
+            a.harmonic = true;
+            a.stringIdx = s;
+            a.vel = vel;
+            a.nodeOffset = harmOffset_;
+            a.style = pluckStyle_;
+            int stop = f;
+            if (mode_ == PlayMode::NaturalHarmonic) {
+                a.htype = HarmonicType::Natural;
+                a.q = (f == 12) ? 2 : (f == 7 || f == 19) ? 3 : (f == 5) ? 4 : (f == 4 || f == 9 || f == 16) ? 5 : harmQ_;
+                stop = 0;
+            } else if (mode_ == PlayMode::ArtificialHarmonic) {
+                a.htype = HarmonicType::Artificial;
+                a.q = std::min(harmQ_, 4);
+            } else if (mode_ == PlayMode::PinchHarmonic) {
+                a.htype = HarmonicType::Pinch;
+                a.q = harmQ_;
+                a.style = PluckStyle::StiffPick;
+            } else {
+                a.htype = HarmonicType::Tapped;
+                a.q = 2;
+            }
+            clearGestures(engine, s);
+            beginVoice(engine, s, open + stop + kSemis[a.q], stop);
+            engine.setFret(s, stop, 1.0);
+            schedule(sampleClock_ + settleSamples(stop), a);
+            break;
+        }
+        case PlayMode::DeadNote: {
+            clearGestures(engine, s);
+            engine.setFret(s, 0, 1.0);
+            const auto& sp = engine.stringParams()[s];
+            engine.setLeftHandMute(s, 1.0, (f > 0) ? sp.padPosition(f) + 4.0e-3 : 0.293 * sp.length);
+            v.note = open + f;
+            v.fret = 0;
+            v.nHeld = 0;
+            schedulePluck(sampleClock_, s, makePluckPreset(pluckStyle_, vel, pickPosNorm_, true));
+            break;
+        }
+        case PlayMode::BodyTap:
+            engine.bodyTap((s < 2) ? BodyTapLocation::LowerBout : (s < 4) ? BodyTapLocation::Bridge : BodyTapLocation::Golpe, vel);
+            return;
+        default: // Normal, SlapPop
+            clearGestures(engine, s);
+            beginVoice(engine, s, open + f, f);
+            engine.setFret(s, f, 1.0);
+            schedulePluck(sampleClock_ + settleSamples(f), s,
+                          (mode_ == PlayMode::SlapPop)
+                              ? makePluckPreset((s < 3) ? PluckStyle::Slap : PluckStyle::Pop, vel, 0.76, true)
+                              : makePluckPreset(pluckStyle_, vel, pickPosNorm_, true));
+            break;
+        }
+        v.held = false;
+        v.key = v.note;
+        v.age = sampleClock_;
+        latestString_ = s;
+        applyVibrato(engine, s);
+    }
+
+    // Physical hammer-on / pull-off on a given string (tablature API)
+    void legatoFret(GuitarEngine& engine, int stringIdx, int newFret, double vel01 = 0.7) {
+        if (!GuitarEngine::validString(stringIdx)) return;
+        const int f = std::clamp(newFret, 0, kNumFrets);
+        const int cur = engine.speakingFret(stringIdx);
+        if (f > cur) engine.hammerOn(stringIdx, f, vel01);
+        else if (f < cur) engine.pullOff(stringIdx, f, vel01);
+        Voice& v = voices_[stringIdx];
+        v.fret = f;
+        v.note = engine.stringParams()[stringIdx].midiNoteOpen + f;
+    }
+
+    // ------------------------------------------------------------------ pitch & expression
+    // Global wheel in semitones (non-MPE channels and the MPE master channel)
+    void setPitchWheel(GuitarEngine& engine, double semitones) {
+        wheelSemis_ = semitones;
+        const bool trem = hasTremolo(engine);
+        if (wheelMode_ == PitchWheelMode::LeadBend || !trem) {
+            if (wheelMode_ == PitchWheelMode::Mpe) {
+                // master-channel bend without an arm: shifts every sounding note
+                for (int s = 0; s < kNumStrings; ++s)
+                    if (voices_[s].note >= 0) engine.setBendSemitones(s, chan_[voices_[s].channel].bend + semitones);
+                return;
+            }
+            if (latestString_ >= 0) engine.setBendSemitones(latestString_, semitones);
+            return;
+        }
+        engine.setWhammy(-semitones); // wheel down = dive
+    }
+    void setGlobalPitchBend(GuitarEngine& engine, double semitones) { setPitchWheel(engine, semitones); }
+
+    // MPE member-channel pitch bend (semitones) -> the strings playing that channel's notes
+    void setChannelBend(GuitarEngine& engine, int channel, double semitones) {
+        const int ch = std::clamp(channel, 0, kNumChannels - 1);
+        if (wheelMode_ != PitchWheelMode::Mpe || ch == 0) { setPitchWheel(engine, semitones); return; }
+        chan_[ch].bend = semitones;
+        const double master = hasTremolo(engine) ? 0.0 : wheelSemis_;
+        for (int s = 0; s < kNumStrings; ++s)
+            if (voices_[s].note >= 0 && voices_[s].channel == ch) engine.setBendSemitones(s, semitones + master);
+    }
+
+    // Channel pressure: per channel in MPE, otherwise the latest string
+    void setChannelPressure(GuitarEngine& engine, int channel, double p01) {
+        const int ch = std::clamp(channel, 0, kNumChannels - 1);
+        chan_[ch].pressure = std::clamp(p01, 0.0, 1.0);
+        if (wheelMode_ == PitchWheelMode::Mpe && ch != 0) {
+            for (int s = 0; s < kNumStrings; ++s)
+                if (voices_[s].note >= 0 && voices_[s].channel == ch) engine.setPressurePull(s, chan_[ch].pressure);
+        } else if (latestString_ >= 0) {
+            engine.setPressurePull(latestString_, chan_[ch].pressure);
+        }
+    }
+    // Polyphonic key pressure -> fretting-pressure pitch pull on that key's string
+    void setPolyPressure(GuitarEngine& engine, int midiNote, double p01) {
+        for (int s = 0; s < kNumStrings; ++s)
+            if (voices_[s].note >= 0 && voices_[s].key == midiNote) engine.setPressurePull(s, p01);
+    }
+
+    // Mod wheel: vibrato depth 0..1 (0.5 st transverse / 0.3 st axial at full) on fretted strings
+    void setVibratoAmount(GuitarEngine& engine, double amount01) {
+        vibAmount_ = std::clamp(amount01, 0.0, 1.0);
+        for (int s = 0; s < kNumStrings; ++s) applyVibrato(engine, s);
+    }
+    double vibratoAmount() const { return vibAmount_; }
+
+    // CLAP note expressions, addressed by note id (if >= 0) or by key + channel
+    void noteExpression(GuitarEngine& engine, NoteExpression type, int32_t noteId, int channel, int key, double value) {
+        for (int s = 0; s < kNumStrings; ++s) {
+            const Voice& v = voices_[s];
+            if (v.note < 0) continue;
+            const bool match = (noteId >= 0) ? (v.noteId == noteId)
+                                             : ((key < 0 || v.key == key) && (channel < 0 || v.channel == channel));
+            if (!match) continue;
+            switch (type) {
+            case NoteExpression::Tuning: engine.setBendSemitones(s, std::clamp(value, -2.0, 4.0)); break;
+            case NoteExpression::Vibrato:
+                engine.setVibrato(s, (engine.speakingFret(s) > 0) ? vibDepthFor(engine, s) * std::clamp(value, 0.0, 1.0) : 0.0, vibRate_);
+                break;
+            case NoteExpression::Pressure: engine.setPressurePull(s, std::clamp(value, 0.0, 1.0)); break;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ per-sample
     // Advance one host sample, firing any due scheduled actions
     void tick(GuitarEngine& engine) {
-        for (auto& p : pending_) {
-            if (p.active && sampleClock_ >= p.triggerSample) {
-                engine.setFret(p.stringIdx, p.fret, 1.0);
-                if (p.doPluck) {
-                    engine.pluckString(p.stringIdx, p.pluck);
-                }
+        if (nPending_ > 0) {
+            for (auto& p : pending_) {
+                if (!p.active || sampleClock_ < p.triggerSample) continue;
+                if (p.harmonic) engine.playHarmonic(p.stringIdx, p.htype, p.q, p.vel, p.style, p.nodeOffset);
+                else engine.pluckString(p.stringIdx, p.pluck);
                 p.active = false;
+                --nPending_;
             }
         }
         ++sampleClock_;
     }
 
     int64_t sampleClock() const { return sampleClock_; }
+    int stringNote(int s) const { return GuitarEngine::validString(s) ? voices_[s].note : -1; }
+    int stringChannel(int s) const { return GuitarEngine::validString(s) ? voices_[s].channel : -1; }
+    int heldCount(int s) const { return GuitarEngine::validString(s) ? voices_[s].nHeld : 0; }
+    int latestString() const { return latestString_; }
 
 private:
-    void scheduleAction(int64_t atSample, int s, int fret, bool doPluck, const PluckEvent& ev) {
-        for (auto& p : pending_) {
-            if (!p.active) {
-                p.active = true;
-                p.triggerSample = atSample;
-                p.stringIdx = s;
-                p.fret = fret;
-                p.doPluck = doPluck;
-                p.pluck = ev;
-                return;
+    struct PendingAction {
+        bool active = false;
+        bool harmonic = false;
+        int64_t triggerSample = 0;
+        int stringIdx = 0;
+        PluckEvent pluck{};
+        HarmonicType htype = HarmonicType::Natural;
+        int q = 2;
+        double vel = 0.7, nodeOffset = 0.0;
+        PluckStyle style = PluckStyle::MediumPick;
+    };
+    struct Voice {
+        int note = -1;          // sounding MIDI pitch (-1 = silent / released)
+        int key = -1;           // key that started it (= note except for harmonics)
+        int fret = 0;
+        int channel = 0;
+        int32_t noteId = -1;
+        int64_t age = 0;
+        bool held = false, sustained = false;
+        int heldNotes[kMaxHeld]{};
+        int nHeld = 0;
+    };
+    struct Channel { double bend = 0.0, pressure = 0.0; };
+
+    static bool hasTremolo(const GuitarEngine& e) { return e.tremoloType() != TremoloType::Hardtail; }
+
+    double vibDepthFor(const GuitarEngine& e, int s) const { return e.stringParams()[s].isNylon ? 0.3 : 0.5; }
+    void applyVibrato(GuitarEngine& engine, int s) {
+        const bool fretted = engine.speakingFret(s) > 0 || engine.art(s).bottleneckOn();
+        const double depth = (fretted && voices_[s].note >= 0) ? vibDepthFor(engine, s) * vibAmount_ : 0.0;
+        engine.setVibrato(s, depth, vibRate_);
+    }
+
+    void releaseString(GuitarEngine& engine, int s) {
+        // Realistic release: the fretting hand relaxes onto the string (two-point flesh damper)
+        engine.setLeftHandMute(s, 0.55);
+        engine.setVibrato(s, 0.0, vibRate_);
+        engine.setPressurePull(s, 0.0);
+        Voice& v = voices_[s];
+        v.note = -1;
+        v.held = v.sustained = false;
+        v.nHeld = 0;
+    }
+
+    // Stop sliding hardware and right-hand touches before a plain fretted note
+    void clearGestures(GuitarEngine& engine, int s) {
+        if (engine.art(s).bottleneckOn()) engine.setBottleneck(s, false, 1.0);
+    }
+
+    static void pushHeld(Voice& v, int note) {
+        removeHeld(v, note);
+        if (v.nHeld == kMaxHeld) { for (int i = 1; i < kMaxHeld; ++i) v.heldNotes[i - 1] = v.heldNotes[i]; --v.nHeld; }
+        v.heldNotes[v.nHeld++] = note;
+    }
+    static void removeHeld(Voice& v, int note) {
+        int w = 0;
+        for (int i = 0; i < v.nHeld; ++i) if (v.heldNotes[i] != note) v.heldNotes[w++] = v.heldNotes[i];
+        v.nHeld = w;
+    }
+
+    // Best string for `note` sounding at fret + interval; minFret..maxFret limits the fret
+    int chooseString(const GuitarEngine& engine, int note, int interval, int minFret, int maxFret, int& fretOut) const {
+        int bestS = -1;
+        double bestScore = 1e9;
+        for (int s = 0; s < kNumStrings; ++s) {
+            const int fret = note - engine.stringParams()[s].midiNoteOpen - interval;
+            if (fret < minFret || fret > maxFret || fret > kNumFrets) continue;
+            // prefer close to the hand, open strings near the nut, free strings over ringing ones
+            const double dist = (fret == 0 && handFretPos_ <= 4.5) ? 0.5 : std::abs(fret - handFretPos_);
+            const double occupied = (voices_[s].note >= 0 && (voices_[s].held || voices_[s].sustained)) ? 4.5
+                                  : (voices_[s].note >= 0 ? 1.0 : 0.0);
+            const double high = (fret > 15) ? 0.35 * (fret - 15) : 0.0;
+            const double score = dist + occupied + high;
+            if (score < bestScore) { bestScore = score; bestS = s; fretOut = fret; }
+        }
+        return bestS;
+    }
+
+    void moveHand(int fret) { if (fret > 0) handFretPos_ = 0.7 * handFretPos_ + 0.3 * fret; }
+
+    int64_t settleSamples(int fret) const { return (fret > 0) ? static_cast<int64_t>(0.0015 * hostFs_) : 0; }
+
+    void beginVoice(GuitarEngine& engine, int s, int note, int fret) {
+        engine.setLeftHandMute(s, 0.0);
+        Voice& v = voices_[s];
+        v.note = note;
+        v.fret = fret;
+        v.nHeld = 0;
+        pushHeld(v, note);
+        moveHand(fret);
+    }
+
+    // Plain plucked note (Normal / SlapPop)
+    int noteOnPlucked(GuitarEngine& engine, int note, double vel, bool slapPop) {
+        int fret = 0;
+        const int s = chooseString(engine, note, 0, 0, kNumFrets, fret);
+        if (s < 0) return -1;
+        clearGestures(engine, s);
+        beginVoice(engine, s, note, fret);
+        engine.setFret(s, fret, 1.0);
+        PluckEvent ev;
+        if (slapPop) {
+            ev = makePluckPreset((s < 3) ? PluckStyle::Slap : PluckStyle::Pop, vel, 0.76, true);
+        } else {
+            ev = makePluckPreset(pluckStyle_, vel, pickPosNorm_, nextDownstroke_);
+            nextDownstroke_ = !nextDownstroke_;
+        }
+        schedulePluck(sampleClock_ + settleSamples(fret), s, ev);
+        return s;
+    }
+
+    // Legato / tapping / slide modes: a note reachable on a held string continues that string
+    int noteOnLegato(GuitarEngine& engine, int note, double vel) {
+        const bool tapping = (mode_ == PlayMode::Tapping);
+        const int reach = tapping ? 14 : 5;
+        int bestS = -1, bestFret = 0;
+        int64_t bestAge = -1;
+        for (int s = 0; s < kNumStrings; ++s) {
+            const Voice& v = voices_[s];
+            if (v.note < 0 || !(v.held || v.sustained)) continue;
+            const int fret = note - engine.stringParams()[s].midiNoteOpen;
+            if (fret < 0 || fret > kNumFrets || fret == v.fret || std::abs(fret - v.fret) > reach) continue;
+            if (v.age > bestAge) { bestAge = v.age; bestS = s; bestFret = fret; }
+        }
+        if (bestS >= 0) {
+            continueString(engine, bestS, bestFret, vel);
+            Voice& v = voices_[bestS];
+            pushHeld(v, note);
+            v.note = note;
+            v.fret = bestFret;
+            moveHand(bestFret);
+            return bestS;
+        }
+        // First note of a phrase on this string
+        int fret = 0;
+        const int s = chooseString(engine, note, 0, 0, kNumFrets, fret);
+        if (s < 0) return -1;
+        beginVoice(engine, s, note, fret);
+        if (mode_ == PlayMode::Bottleneck) {
+            if (fret > 0) engine.setBottleneck(s, true, static_cast<double>(fret));
+            else { engine.setBottleneck(s, false, 1.0); engine.setFret(s, 0, 1.0); }
+            schedulePluck(sampleClock_, s, makePluckPreset(pluckStyle_, vel, pickPosNorm_, nextDownstroke_));
+            nextDownstroke_ = !nextDownstroke_;
+            return s;
+        }
+        clearGestures(engine, s);
+        if (tapping && fret > 0) {
+            engine.setFret(s, 0, 1.0);
+            engine.tap(s, fret, vel); // tapped from silence: no pick
+            return s;
+        }
+        engine.setFret(s, fret, 1.0);
+        schedulePluck(sampleClock_ + settleSamples(fret), s, makePluckPreset(pluckStyle_, vel, pickPosNorm_, nextDownstroke_));
+        nextDownstroke_ = !nextDownstroke_;
+        return s;
+    }
+
+    // Move a sounding string to `fret` with the current mode's left-hand technique
+    void continueString(GuitarEngine& engine, int s, int fret, double vel) {
+        const int cur = engine.speakingFret(s);
+        switch (mode_) {
+        case PlayMode::FrettedSlide:
+            if (fret > 0 && cur > 0) engine.slideTo(s, fret, slideTime_);
+            else if (fret > cur) engine.hammerOn(s, fret, vel);
+            else engine.pullOff(s, fret, vel);
+            break;
+        case PlayMode::Bottleneck:
+            if (fret > 0 && engine.art(s).bottleneckOn()) engine.glideBottleneck(s, static_cast<double>(fret), slideTime_);
+            else if (fret > 0) engine.setBottleneck(s, true, static_cast<double>(fret));
+            else engine.setBottleneck(s, false, 1.0);
+            break;
+        case PlayMode::Tapping:
+            if (fret > cur) engine.tap(s, fret, vel);
+            else engine.pullOff(s, fret, vel);
+            break;
+        default:
+            if (fret > cur) engine.hammerOn(s, fret, vel);
+            else engine.pullOff(s, fret, vel);
+            break;
+        }
+    }
+
+    // Releasing the top note while a lower one is still held: pull-off / slide back to it
+    void legatoBackTo(GuitarEngine& engine, int s, int note) {
+        const int fret = note - engine.stringParams()[s].midiNoteOpen;
+        if (fret < 0 || fret > kNumFrets) { releaseString(engine, s); return; }
+        continueString(engine, s, fret, 0.6);
+        Voice& v = voices_[s];
+        v.note = note;
+        v.key = note;
+        v.fret = fret;
+    }
+
+    // Harmonic modes: the MIDI note is the sounding pitch
+    int noteOnHarmonic(GuitarEngine& engine, int note, double vel) {
+        // round(12 log2 q): sounding interval of harmonic q above the stopped note
+        static constexpr int kSemis[8] = {0, 0, 12, 19, 24, 28, 31, 34};
+        int s = -1, fret = 0, q = 2;
+        HarmonicType type = HarmonicType::Natural;
+        switch (mode_) {
+        case PlayMode::NaturalHarmonic:
+            // lowest q (strongest harmonic) that has this pitch on some open string
+            for (int qq = 2; qq <= 7 && s < 0; ++qq) {
+                int f = 0;
+                const int cand = chooseString(engine, note, kSemis[qq], 0, 0, f);
+                if (cand >= 0) { s = cand; q = qq; fret = 0; }
             }
+            if (s >= 0) break;
+            [[fallthrough]]; // not on an open string: play it as an artificial harmonic
+        case PlayMode::ArtificialHarmonic:
+            type = HarmonicType::Artificial;
+            for (int qq : {harmQ_ <= 4 ? harmQ_ : 2, 2, 3, 4}) {
+                int f = 0;
+                const int cand = chooseString(engine, note, kSemis[qq], 0, 15, f);
+                if (cand >= 0) { s = cand; q = qq; fret = f; break; }
+            }
+            break;
+        case PlayMode::PinchHarmonic:
+            type = HarmonicType::Pinch;
+            for (int qq : {harmQ_, 3, 4, 5, 2, 6, 7}) {
+                int f = 0;
+                const int cand = chooseString(engine, note, kSemis[qq], 0, 17, f);
+                if (cand >= 0) { s = cand; q = qq; fret = f; break; }
+            }
+            break;
+        default: // TappedHarmonic: the touch is at the half node, 12 frets up
+            type = HarmonicType::Tapped;
+            s = chooseString(engine, note, 12, 0, 10, fret);
+            q = 2;
+            break;
+        }
+        if (s < 0) return -1;
+        clearGestures(engine, s);
+        beginVoice(engine, s, note, fret);
+        engine.setFret(s, fret, 1.0);
+        PendingAction a;
+        a.harmonic = true;
+        a.stringIdx = s;
+        a.htype = type;
+        a.q = q;
+        a.vel = vel;
+        a.nodeOffset = harmOffset_;
+        a.style = (type == HarmonicType::Pinch) ? PluckStyle::StiffPick : pluckStyle_;
+        schedule(sampleClock_ + settleSamples(fret), a);
+        return s;
+    }
+
+    // Left-hand dead note: the fretting hand rests on the string at the fret without pressing
+    int noteOnDead(GuitarEngine& engine, int note, double vel) {
+        int fret = 0;
+        const int s = chooseString(engine, note, 0, 0, kNumFrets, fret);
+        if (s < 0) return -1;
+        clearGestures(engine, s);
+        engine.setFret(s, 0, 1.0);
+        const auto& sp = engine.stringParams()[s];
+        const double xHand = (fret > 0) ? sp.padPosition(fret) + 4.0e-3 : 0.293 * sp.length;
+        engine.setLeftHandMute(s, 1.0, xHand);
+        Voice& v = voices_[s];
+        v.note = note;
+        v.fret = 0;
+        v.nHeld = 0;
+        pushHeld(v, note);
+        schedulePluck(sampleClock_, s, makePluckPreset(pluckStyle_, vel, pickPosNorm_, nextDownstroke_));
+        nextDownstroke_ = !nextDownstroke_;
+        return s;
+    }
+
+    void schedulePluck(int64_t atSample, int s, const PluckEvent& ev) {
+        PendingAction a;
+        a.stringIdx = s;
+        a.pluck = ev;
+        schedule(atSample, a);
+    }
+    void schedule(int64_t atSample, const PendingAction& a) {
+        for (auto& p : pending_) {
+            if (p.active) continue;
+            p = a;
+            p.active = true;
+            p.triggerSample = atSample;
+            ++nPending_;
+            return;
         }
     }
 
@@ -216,12 +726,20 @@ private:
     bool sustainPedal_ = false;
     double pickPosNorm_ = 0.82;
     PluckStyle pluckStyle_ = PluckStyle::MediumPick;
+    PlayMode mode_ = PlayMode::Normal;
+    PitchWheelMode wheelMode_ = PitchWheelMode::LeadBend;
+    int harmQ_ = 3;
+    double harmOffset_ = 0.0;
+    double slideTime_ = 0.12;
+    double vibRate_ = 5.5, vibAmount_ = 0.0;
+    double palm_ = 0.0;
+    double wheelSemis_ = 0.0;
+    int latestString_ = -1;
 
-    std::array<int, kNumStrings> stringMidi_{};
-    std::array<int, kNumStrings> stringFret_{};
-    std::array<int64_t, kNumStrings> stringAge_{};
-    std::array<bool, kNumStrings> stringMuted_{};
+    std::array<Voice, kNumStrings> voices_{};
+    std::array<Channel, kNumChannels> chan_{};
     std::array<PendingAction, kMaxPending> pending_{};
+    int nPending_ = 0;
 };
 
 } // namespace pg

@@ -28,6 +28,10 @@ endif()
 add_executable(physguitar_tests tests/test_physics.cpp)
 target_link_libraries(physguitar_tests PRIVATE physguitar_core)
 
+# Expressive-technique verification (harmonics, legato, bends, tremolo, slides, performance layer)
+add_executable(physguitar_technique_tests tests/test_techniques.cpp)
+target_link_libraries(physguitar_technique_tests PRIVATE physguitar_core)
+
 # Headless audio showcase renderer
 add_executable(physguitar_render tools/render_demos.cpp)
 target_link_libraries(physguitar_render PRIVATE physguitar_core)

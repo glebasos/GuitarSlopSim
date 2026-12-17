@@ -58,6 +58,15 @@ struct StringParams {
     double breakAngleRad = 0.45;  // Saddle break angle psi (rad) (~26 deg)
     double maxBendSemitones = 4.0; // CFL sizing headroom
 
+    // Expressive-technique geometry (docs/expressive_techniques_research.md). Hand-set model
+    // choices, not measured: they only scale secondary effects (bend displacement, choke-out,
+    // tremolo coupling, finger squeak pitch).
+    double fretboardRadius = 0.0;  // Cylindrical fretboard radius R_fb (m); 0 = flat (classical)
+    double nutToPostLength = 0.08; // String length from nut to tuning post L_nut (m)
+    double tailLength = 0.05;      // String length from saddle to anchor L_tail (m)
+    double fretSlip = 0.5;         // eta_slip: 1 = frictionless over fret/nut, 0 = pinned at the fret
+    double windingPitch = 0.0;     // Helical wrap-wire pitch p_w (m); 0 = plain string (no squeak)
+
     // Compute derived constants and exact tuning tension T0 = 4 * L^2 * f0^2 * mu
     // (accounting for fundamental inharmonicity shift so actual f1 == f0!)
     void calibrate() {
@@ -104,6 +113,20 @@ struct StringParams {
         if (fret <= 0) return 0.0;
         return length * (1.0 - std::pow(2.0, -static_cast<double>(fret) / 12.0));
     }
+    // Continuous fret coordinate (fractional frets) -> position along the string
+    double fretPositionF(double fret) const {
+        if (fret <= 0.0) return 0.0;
+        return length * (1.0 - std::pow(2.0, -fret / 12.0));
+    }
+    // Stopping-finger pad position: just nut-side of the fret crown
+    double padPosition(int fret) const {
+        if (fret <= 0) return 0.0;
+        const double xf = fretPosition(fret);
+        const double xfPrev = (fret > 1) ? fretPosition(fret - 1) : 0.0;
+        return xf - std::min(6.0e-3, 0.30 * (xf - xfPrev));
+    }
+    // Total elastic length from tuning post to tail anchor
+    double totalElasticLength() const { return nutToPostLength + length + tailLength; }
     // Barrier profile b(x) <= 0 along [0, L]: continuous fretboard + raised fret crowns
     double barrierHeight(double x, double fretWidth = 2.0e-3) const {
         // Linear action slope from nut to bridge
@@ -133,14 +156,16 @@ inline double midiToHz(int midiNote) {
 inline std::array<StringParams, kNumStrings> makeElectricSteelSet() {
     struct Spec {
         const char* name; int midi; double mu; double coreDiaMm; bool wound;
+        double wrapMm;   // wrap-wire pitch p_w = (d_outer - d_core) / 2
+        double nutPostM; // 6-in-line headstock: nut-to-post length grows toward the treble side
     };
     constexpr Spec specs[6] = {
-        {"E2 (.046w)", 40, 8.24e-3, 0.406, true},
-        {"A2 (.036w)", 45, 5.20e-3, 0.356, true},
-        {"D3 (.026w)", 50, 2.75e-3, 0.305, true},
-        {"G3 (.017p)", 55, 1.15e-3, 0.432, false},
-        {"B3 (.013p)", 59, 0.673e-3, 0.330, false},
-        {"E4 (.010p)", 64, 0.398e-3, 0.254, false},
+        {"E2 (.046w)", 40, 8.24e-3, 0.406, true, 0.381, 0.050},
+        {"A2 (.036w)", 45, 5.20e-3, 0.356, true, 0.279, 0.072},
+        {"D3 (.026w)", 50, 2.75e-3, 0.305, true, 0.178, 0.094},
+        {"G3 (.017p)", 55, 1.15e-3, 0.432, false, 0.0, 0.116},
+        {"B3 (.013p)", 59, 0.673e-3, 0.330, false, 0.0, 0.138},
+        {"E4 (.010p)", 64, 0.398e-3, 0.254, false, 0.0, 0.160},
     };
     std::array<StringParams, kNumStrings> set{};
     for (int i = 0; i < kNumStrings; ++i) {
@@ -160,6 +185,10 @@ inline std::array<StringParams, kNumStrings> makeElectricSteelSet() {
         s.actionAt12th = 2.0e-3 - 0.08e-3 * i;
         s.nutAction = 0.45e-3;
         s.breakAngleRad = 0.35; // ~20 deg electric saddle
+        s.windingPitch = 1.0e-3 * specs[i].wrapMm;
+        s.nutToPostLength = specs[i].nutPostM;
+        s.tailLength = 0.06;           // saddle to tremolo block / ferrule
+        s.fretboardRadius = 0.2413;    // 9.5" modern Fender radius (GuitarEngine sets 12" for the Les Paul)
         s.calibrate();
     }
     return set;
@@ -178,6 +207,8 @@ inline std::array<StringParams, kNumStrings> makeAcousticSteelSet() {
         {"B3 (.016p)", 59, 1.02e-3, 0.406, false},
         {"E4 (.012p)", 64, 0.573e-3, 0.305, false},
     };
+    // Outer gauges (inch) for the wrap pitch p_w = (d_outer - d_core) / 2
+    constexpr double outerInch[6] = {0.053, 0.042, 0.032, 0.024, 0.016, 0.012};
     std::array<StringParams, kNumStrings> set{};
     for (int i = 0; i < kNumStrings; ++i) {
         auto& s = set[i];
@@ -196,6 +227,10 @@ inline std::array<StringParams, kNumStrings> makeAcousticSteelSet() {
         s.actionAt12th = 2.6e-3 - 0.12e-3 * i;
         s.nutAction = 0.55e-3;
         s.breakAngleRad = 0.56; // ~32 deg acoustic saddle
+        s.windingPitch = specs[i].wound ? 0.5 * (outerInch[i] * 25.4e-3 - 1.0e-3 * specs[i].coreDiaMm) : 0.0;
+        s.nutToPostLength = 0.08;
+        s.tailLength = 0.03;           // saddle to bridge pin
+        s.fretboardRadius = 0.4064;    // 16" steel-string acoustic radius
         s.calibrate();
     }
     return set;
@@ -235,6 +270,12 @@ inline std::array<StringParams, kNumStrings> makeClassicalNylonSet() {
         s.actionAt12th = 3.5e-3 - 0.15e-3 * i;
         s.nutAction = 0.65e-3;
         s.breakAngleRad = 0.52; // ~30 deg classical tie-block saddle
+        // Silver-plated copper wrap over a multifilament core (wrap-wire diameter, model choice)
+        constexpr double wrapMm[6] = {0.18, 0.16, 0.14, 0.0, 0.0, 0.0};
+        s.windingPitch = 1.0e-3 * wrapMm[i];
+        s.nutToPostLength = 0.12;      // slotted headstock roller
+        s.tailLength = 0.03;           // tie block
+        s.fretboardRadius = 0.0;       // flat classical fingerboard
         s.calibrate();
     }
     return set;

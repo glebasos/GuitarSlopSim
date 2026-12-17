@@ -1,5 +1,6 @@
 #pragma once
 
+#include "articulation.h"
 #include "guitar_types.h"
 #include "pluck_exciter.h"
 #include <algorithm>
@@ -67,7 +68,7 @@ public:
             fExt_[pol].assign(N_, 0.0);
             cExtra_[pol].assign(N_, 0.0);
             kExtra_[pol].assign(N_, 0.0);
-            yTgt_[pol].assign(N_, 0.0);
+            kyT_[pol].assign(N_, 0.0);
         }
 
         // Tridiagonal Thomas scratch buffers
@@ -91,17 +92,12 @@ public:
 
         // Initialize SAV scalar psi^{1/2} = sqrt(2 * (V'(0) + eps))
         psi_ = std::sqrt(2.0 * cfg_.savGaugeEps);
-        bendSemitones_ = 0.0;
         effectiveTension_ = p_.tension;
         deltaTension_ = 0.0;
 
-        // Stopping finger state
-        fretTarget_ = 0;
-        fingerPosX_ = 0.0;
-        fingerPress_ = 0.0;
-        fingerPressTarget_ = 0.0;
-        palmMute_ = 0.0;
-        pluck_.reset();
+        art_.init(p_, k_);
+        frame_ = ArticulationFrame{};
+        ctrlCount_ = 0;
     }
 
     void resetState() {
@@ -112,7 +108,7 @@ public:
         }
         psi_ = std::sqrt(2.0 * cfg_.savGaugeEps);
         deltaTension_ = 0.0;
-        pluck_.reset();
+        art_.resetTransients();
     }
 
     // Set initial displacement shape (for analytical verification tests)
@@ -129,31 +125,13 @@ public:
         psi_ = std::sqrt(2.0 * (Vp + cfg_.savGaugeEps));
     }
 
-    void setBendSemitones(double semitones) {
-        bendSemitones_ = std::clamp(semitones, -2.0, p_.maxBendSemitones);
-        effectiveTension_ = p_.tension * std::pow(2.0, bendSemitones_ / 6.0);
-    }
-
-    void setFret(int fret, double press01 = 1.0) {
-        fretTarget_ = std::clamp(fret, 0, kNumFrets);
-        if (fretTarget_ == 0) {
-            fingerPressTarget_ = 0.0;
-        } else {
-            // Finger sits slightly nut-side of the target fret crown
-            double xf = p_.fretPosition(fretTarget_);
-            double xfPrev = (fretTarget_ > 1) ? p_.fretPosition(fretTarget_ - 1) : 0.0;
-            fingerPosX_ = xf - std::min(6.0e-3, 0.30 * (xf - xfPrev));
-            fingerPressTarget_ = std::clamp(press01, 0.0, 1.0);
-        }
-    }
-
-    void setPalmMute(double mute01) {
-        palmMute_ = std::clamp(mute01, 0.0, 1.0);
-    }
-
-    void triggerPluck(const PluckEvent& ev) {
-        pluck_.trigger(ev);
-    }
+    // Gesture controls (all forwarded to the solver-independent articulation layer)
+    void setBendSemitones(double semitones) { art_.setBendSemitones(semitones); }
+    void setFret(int fret, double press01 = 1.0) { art_.setFret(fret, press01); }
+    void setPalmMute(double mute01) { art_.setPalmMute(mute01); }
+    void triggerPluck(const PluckEvent& ev) { art_.triggerPluck(ev); }
+    StringArticulation& articulation() { return art_; }
+    const StringArticulation& articulation() const { return art_; }
 
     // Add external point force (e.g., magnetic pickup pull) before step
     void addExternalPointForce(int pol, double x, double forceN) {
@@ -173,105 +151,47 @@ public:
     };
 
     BridgePrep prepareStep() {
-        // Smooth finger pressure ramp (~3 ms time constant)
-        const double fingerAlpha = 1.0 - std::exp(-k_ / 0.0025);
-        fingerPress_ += fingerAlpha * (fingerPressTarget_ - fingerPress_);
-
-        // Reset per-step local damping/stiffness/forces
+        // Reset per-step local damping/stiffness/targets (external forces from
+        // addExternalPointForce are preserved, then cleared after use)
         for (int pol = 0; pol < 2; ++pol) {
             std::fill(cExtra_[pol].begin(), cExtra_[pol].end(), 0.0);
             std::fill(kExtra_[pol].begin(), kExtra_[pol].end(), 0.0);
-            // Note: external forces from previous addExternalPointForce are preserved, then cleared after use
+            std::fill(kyT_[pol].begin(), kyT_[pol].end(), 0.0);
         }
 
-        // 1. Biomechanical pluck excitation (stick-slip force + passive re-strike contact damping)
-        if (pluck_.isActive()) {
-            auto ps = pluck_.step(k_);
-            double xp = pluck_.event().posNorm * p_.length;
-            double wp = std::max(h_, pluck_.event().widthM);
-            // Compute normalized spatial distribution weights over [xp - wp, xp + wp]
-            int iMin = std::max(0, static_cast<int>(std::floor((xp - wp) * invH_)) - 1);
-            int iMax = std::min(N_ - 1, static_cast<int>(std::ceil((xp + wp) * invH_)) - 1);
-            double wSum = 0.0;
-            for (int i = iMin; i <= iMax; ++i) {
-                double dx = ((i + 1) * h_) - xp;
-                if (std::abs(dx) < wp) {
-                    wSum += 0.5 * (1.0 + std::cos(kPi * dx / wp));
-                }
-            }
-            if (wSum > 1e-12) {
-                double invSum = 1.0 / wSum;
-                for (int i = iMin; i <= iMax; ++i) {
-                    double dx = ((i + 1) * h_) - xp;
-                    if (std::abs(dx) < wp) {
-                        double wt = 0.5 * (1.0 + std::cos(kPi * dx / wp)) * invSum;
-                        fExt_[0][i] += ps.forceV * wt;
-                        fExt_[1][i] += ps.forceH * wt;
-                        if (cfg_.enableDamping) {
-                            cExtra_[0][i] += ps.dampTouch * wt;
-                            cExtra_[1][i] += ps.dampTouch * wt;
-                        }
-                    }
-                }
-            }
+        // 1-3. Gestures: the articulation frame realized as normalized raised-cosine windows
+        //      (coefficients are TOTALS, grid-independent; springs implicit & centered)
+        Probe probe{this};
+        art_.advance(probe, frame_);
+        if (++ctrlCount_ >= kCtrlInterval) {
+            ctrlCount_ = 0;
+            if (art_.updateControl()) effectiveTension_ = art_.tension();
         }
-
-        // 2. Stopping finger (Debut & Antunes 2020 Fig. 12 parameters): stiff fret constraint
-        //    k_F1 = 1e6 N/m, c_F1 = 1 Ns/m + soft pad k = 1e4 N/m, c = 10 Ns/m behind the fret.
-        //    Coefficients are TOTALS spread over a normalized window (grid-independent), and the
-        //    springs are implicit & centered (mu_t.) so they never limit the time step.
-        if (fretTarget_ > 0 && fingerPress_ > 1e-4) {
-            const double xf = p_.fretPosition(fretTarget_);
-            const double bf = p_.barrierHeight(xf);
-            const double fretHalfW = std::max(1.2 * h_, 2.2e-3);
-            const double padHalfW = 7.0e-3;
-            auto spread = [&](double xc, double halfW, double kTot, double cTot) {
-                int iMin = std::max(0, static_cast<int>(std::floor((xc - halfW) * invH_)) - 1);
-                int iMax = std::min(N_ - 1, static_cast<int>(std::ceil((xc + halfW) * invH_)));
-                double wSum = 0.0;
-                for (int i = iMin; i <= iMax; ++i) {
-                    double dx = std::abs((i + 1) * h_ - xc);
-                    if (dx < halfW) wSum += 0.5 * (1.0 + std::cos(kPi * dx / halfW));
+        for (int i = 0; i < frame_.nOps; ++i) {
+            const OpRequest& op = frame_.ops[i];
+            const double c = cfg_.enableDamping ? op.c : 0.0;
+            spread(op.pt.x, windowHalfWidth(op.pt), [&](int idx, double wt) {
+                for (int pol = 0; pol < 2; ++pol) {
+                    if (!(op.polMask & (1u << pol))) continue;
+                    kExtra_[pol][idx] += op.kS * wt;
+                    kyT_[pol][idx] += op.kS * wt * op.yT[pol];
+                    cExtra_[pol][idx] += c * wt;
+                    fExt_[pol][idx] += c * wt * op.vT[pol]; // damper force -c (v - vT)
                 }
-                if (wSum <= 0.0) return;
-                for (int i = iMin; i <= iMax; ++i) {
-                    double dx = std::abs((i + 1) * h_ - xc);
-                    if (dx >= halfW) continue;
-                    double wt = 0.5 * (1.0 + std::cos(kPi * dx / halfW)) / wSum;
-                    for (int pol = 0; pol < 2; ++pol) {
-                        kExtra_[pol][i] += kTot * wt;
-                        yTgt_[pol][i] = (pol == 0) ? bf : 0.0;
-                        if (cfg_.enableDamping) cExtra_[pol][i] += cTot * wt;
-                    }
-                }
-            };
-            spread(xf, fretHalfW, 1.0e6 * fingerPress_, 1.0 * fingerPress_);
-            spread(fingerPosX_, padHalfW, 1.0e4 * fingerPress_, 10.0 * fingerPress_);
+            });
         }
-
-        // 3. Palm muting near the bridge: total damping of a few string wave impedances
-        if (palmMute_ > 1e-4 && cfg_.enableDamping) {
-            const double muteStart = p_.length - 0.038;
-            const double cTot = 3.0 * palmMute_ * palmMute_ * std::sqrt(effectiveTension_ * p_.linearDensity);
-            int iStart = std::max(0, static_cast<int>(std::floor(muteStart * invH_)) - 1);
-            double wSum = 0.0;
-            for (int i = iStart; i < N_; ++i) {
-                double x = (i + 1) * h_;
-                if (x >= muteStart) wSum += std::sin(kPi * std::min(1.0, (x - muteStart) / 0.038));
-            }
-            for (int i = iStart; i < N_ && wSum > 0.0; ++i) {
-                double x = (i + 1) * h_;
-                if (x >= muteStart) {
-                    double wt = std::sin(kPi * std::min(1.0, (x - muteStart) / 0.038)) / wSum;
-                    cExtra_[0][i] += cTot * wt;
-                    cExtra_[1][i] += cTot * wt;
-                }
-            }
+        for (int i = 0; i < frame_.nForces; ++i) {
+            const ForceRequest& fr = frame_.forces[i];
+            spread(fr.pt.x, windowHalfWidth(fr.pt), [&](int idx, double wt) {
+                fExt_[0][idx] += fr.F[0] * wt;
+                fExt_[1][idx] += fr.F[1] * wt;
+            });
         }
 
         // 4. Evaluate nonlinear potential V'(q^n) and SAV vector g^n = grad V' / sqrt(2*(V'+eps))
         //    Also populates Hunt-Crossley dissipative barrier damping into cExtra_[0]
-        evaluateNonlinearPotentialAndGrad();
+        const double Vp = evaluateNonlinearPotentialAndGrad();
+        if (frame_.obstacleChanged) psi_ = std::sqrt(2.0 * (Vp + cfg_.savGaugeEps)); // moving obstacle
 
         // Build beta = (k/2) * g^n and compute beta^T * v^{n-1/2}
         double betaDotVPrev = 0.0;
@@ -352,7 +272,7 @@ public:
                              - k_ * g_[pol][i] * psi_
                              - beta_[pol][i] * betaDotVPrev
                              + k_ * fExt_[pol][i]
-                             - k_ * kS * (q[i] - yTgt_[pol][i]) + 0.5 * k_ * k_ * kS * v[i];
+                             - k_ * (kS * q[i] - kyT_[pol][i]) + 0.5 * k_ * k_ * kS * v[i];
 
                 // Build tridiagonal M_d = M + (k/2)*C + (k^2/2) K_spring
                 triDiag_[i] = mass_[i] + halfK * cDiag + 0.5 * k_ * k_ * kS;
@@ -499,6 +419,7 @@ public:
     }
 
     int numActiveNodes() const { return N_; }
+    double effectiveTension() const { return effectiveTension_; }
     int numSegments() const { return M_; }
     double gridSpacing() const { return h_; }
     double deltaTension() const { return deltaTension_; }
@@ -551,8 +472,19 @@ private:
             const double alpha = cfg_.barrierAlpha;
             const double invAlphaP1 = 1.0 / (alpha + 1.0);
             const double hK = h_ * cfg_.barrierK;
+            const double chokeC = frame_.chokeCoef, xb = frame_.chokeBaseX;
+            int targetNode = -1;
+            if (frame_.extraBarrierFret > 0)
+                targetNode = std::clamp(static_cast<int>(std::lround(p_.fretPosition(frame_.extraBarrierFret) * invH_)) - 1, 0, N_ - 1);
+            bool targetContact = false;
             for (int i = 0; i < N_; ++i) {
-                double pen = barrierB_[i] - q_[0][i];
+                double lift = 0.0;
+                if (chokeC > 0.0) {
+                    const double x = (i + 1) * h_;
+                    if (x > xb) { const double lam = (p_.length - x) / (p_.length - xb); lift = lam * (1.0 - lam) * chokeC; }
+                }
+                double pen = barrierB_[i] + lift - q_[0][i];
+                if (pen > 0.0 && std::abs(i - targetNode) <= 1) targetContact = true;
                 if (pen > 0.0) {
                     double penA = (alpha == 1.5) ? (pen * std::sqrt(pen)) : std::pow(pen, alpha);
                     Vp += hK * invAlphaP1 * penA * pen;
@@ -563,6 +495,7 @@ private:
                     }
                 }
             }
+            art_.reportFretContact(targetContact);
         }
 
         const double invNorm = 1.0 / std::sqrt(2.0 * (Vp + cfg_.savGaugeEps));
@@ -573,6 +506,40 @@ private:
         }
         return Vp;
     }
+
+    // Window half-width used to realize an articulation point on the grid
+    double windowHalfWidth(const PointRef& pt) const {
+        switch (pt.kind) {
+        case PointKind::Fret: return std::max(1.2 * h_, 2.2e-3);
+        case PointKind::Pad: return 7.0e-3;
+        case PointKind::Anchor: return std::max(1.2 * h_, 3.0e-3);
+        case PointKind::Pluck: case PointKind::Aux: case PointKind::HammerPad:
+            return std::max(h_, pt.halfWidth);
+        default: return std::max(1.2 * h_, std::max(1.5e-3, pt.halfWidth));
+        }
+    }
+    // Normalized raised-cosine window over the grid nodes: fn(nodeIndex, weight), sum weights = 1
+    template <class Fn>
+    void spread(double xc, double halfW, Fn&& fn) const {
+        const int iMin = std::max(0, static_cast<int>(std::floor((xc - halfW) * invH_)) - 1);
+        const int iMax = std::min(N_ - 1, static_cast<int>(std::ceil((xc + halfW) * invH_)));
+        double wSum = 0.0;
+        for (int i = iMin; i <= iMax; ++i) {
+            const double dx = std::abs((i + 1) * h_ - xc);
+            if (dx < halfW) wSum += 0.5 * (1.0 + std::cos(kPi * dx / halfW));
+        }
+        if (wSum <= 0.0) return;
+        for (int i = iMin; i <= iMax; ++i) {
+            const double dx = std::abs((i + 1) * h_ - xc);
+            if (dx >= halfW) continue;
+            fn(i, 0.5 * (1.0 + std::cos(kPi * dx / halfW)) / wSum);
+        }
+    }
+    struct Probe {
+        const FdtdSavString* s;
+        double disp(const PointRef& pt, int pol) const { return s->displacementAt(pol, pt.x); }
+        double vel(const PointRef& pt, int pol) const { return s->velocityAt(pol, pt.x); }
+    };
 
     // Exact O(N) Thomas algorithm for symmetric positive-definite tridiagonal M_d
     void solveTridiagonal(const std::vector<double>& b, std::vector<double>& x) {
@@ -629,21 +596,18 @@ private:
     std::vector<double> mass_;
     std::vector<double> barrierB_;
     std::array<std::vector<double>, 2> q_, qPrev_, v_, g_, beta_, rhs_, v0_, w_;
-    std::array<std::vector<double>, 2> uBridge_, zBridge_, fExt_, cExtra_, kExtra_, yTgt_;
+    std::array<std::vector<double>, 2> uBridge_, zBridge_, fExt_, cExtra_, kExtra_, kyT_;
     double cU_[2]{};
     std::vector<double> triDiag_, triOff_, triCPrime_, triDPrime_;
 
     double psi_ = 0.0;
-    double bendSemitones_ = 0.0;
     double effectiveTension_ = 75.0;
     double deltaTension_ = 0.0;
 
-    int fretTarget_ = 0;
-    double fingerPosX_ = 0.0;
-    double fingerPress_ = 0.0;
-    double fingerPressTarget_ = 0.0;
-    double palmMute_ = 0.0;
-    PluckExciter pluck_{};
+    static constexpr int kCtrlInterval = 16;
+    StringArticulation art_{};
+    ArticulationFrame frame_{};
+    int ctrlCount_ = 0;
 };
 
 } // namespace pg

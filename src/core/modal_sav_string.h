@@ -1,5 +1,6 @@
 #pragma once
 
+#include "articulation.h"
 #include "guitar_types.h"
 #include "pluck_exciter.h"
 #include "simd_kernels.h"
@@ -52,7 +53,13 @@ public:
         bool staticCorrection = true;   // residual flexibility of truncated modes in series with springs
     };
 
-    static constexpr int kMaxOps = 8;
+    // Worst case per polarization: 3 fingers x (fret + pad) during a slide crossfade (8), hammer
+    // pad, harmonic pair, palm pair, mute pair, pluck + aux dampers, 4 contacts -> 16 is ample.
+    static constexpr int kMaxOps = 16;
+    // Response cache holds 2x the operator count so the LRU never has to evict a slot that the
+    // current step is still using (every H operator also exists in V, so <= kMaxOps are live).
+    static constexpr int kCache = 2 * kMaxOps;
+    static constexpr int kCtrlInterval = 16; // control-rate tension / bend-geometry update
 
     void init(const StringParams& params, double sampleRate, const Config& cfg = {}) {
         p_ = params;
@@ -106,6 +113,7 @@ public:
         w0_.assign(Np_, 0.0);
 
         fretPhi_.assign(kNumFrets, std::vector<double>(Np_, 0.0));
+        padPhi_.assign(kNumFrets, std::vector<double>(Np_, 0.0));
         fretB_.assign(kNumFrets, 0.0);
         fretX_.assign(kNumFrets + 1, 0.0);
         for (int f = 1; f <= kNumFrets; ++f) {
@@ -113,25 +121,27 @@ public:
             fretX_[f] = xf;
             fretB_[f - 1] = p_.barrierHeight(xf);
             fillPhi(xf, fretPhi_[f - 1]);
+            fillPhi(p_.padPosition(f), padPhi_[f - 1]);
         }
-        fingerPhi_.assign(Np_, 0.0);
-        pluckPhi_.assign(Np_, 0.0);
-        palmPhi_.assign(Np_, 0.0);
-        palmX_ = L_ - 0.018;
-        fillPhi(palmX_, palmPhi_);
+        art_.init(p_, k_);
+        // Bottleneck dual-anchor grid (precomputed so a moving slide only rotates cache slots)
+        const int nA = art_.numAnchors();
+        anchorPhi_.assign(nA, std::vector<double>(Np_, 0.0));
+        for (int a = 1; a < nA; ++a) fillPhi(StringArticulation::anchorPosition(a), anchorPhi_[a]);
+        for (auto& d : dynPhi_) d.assign(Np_, 0.0);
+        for (auto& v : dynVer_) v = ~0u;
+        for (auto& f : fComb_) f.assign(Np_, 0.0);
 
-        bendSemitones_ = 0.0;
         effectiveTension_ = p_.tension;
-        palmMute_ = 0.0;
-        fretTarget_ = 0;
-        fingerPress_ = 0.0;
-        fingerPressTarget_ = 0.0;
-        updateLinearModalParams();
+        updateStiffness();
+        updateDamping();
         buildResidualTables();
 
         psi_ = std::sqrt(2.0 * cfg_.savGaugeEps);
         deltaTension_ = 0.0;
-        pluck_.reset();
+        ctrlCount_ = 0;
+        droppedOps_ = 0;
+        frame_ = ArticulationFrame{};
     }
 
     void resetState() {
@@ -144,7 +154,7 @@ public:
         }
         psi_ = std::sqrt(2.0 * cfg_.savGaugeEps);
         deltaTension_ = 0.0;
-        pluck_.reset();
+        art_.resetTransients();
     }
 
     // Initial displacement of one mode at rest; psi^{1/2} set from Bilbao Eq. 28 (zero velocity).
@@ -158,52 +168,13 @@ public:
         psi_ = std::sqrt(2.0 * (Vp + cfg_.savGaugeEps));
     }
 
-    void setBendSemitones(double semitones) {
-        double clamped = std::clamp(semitones, -2.0, p_.maxBendSemitones);
-        if (std::abs(clamped - bendSemitones_) < 1e-6) return;
-        bendSemitones_ = clamped;
-        effectiveTension_ = p_.tension * std::pow(2.0, bendSemitones_ / 6.0);
-        updateLinearModalParams();
-    }
-
-    void setFret(int fret, double press01 = 1.0) {
-        int newFret = std::clamp(fret, 0, kNumFrets);
-        if (newFret == 0) {
-            fretTarget_ = 0;
-            fingerPressTarget_ = 0.0;
-            return;
-        }
-        if (newFret != fretTarget_) {
-            fretTarget_ = newFret;
-            double xf = p_.fretPosition(fretTarget_);
-            double xfPrev = (fretTarget_ > 1) ? p_.fretPosition(fretTarget_ - 1) : 0.0;
-            fingerPosX_ = xf - std::min(6.0e-3, 0.30 * (xf - xfPrev));
-            fillPhi(fingerPosX_, fingerPhi_);
-            updateFretResiduals();
-            invalidateCache(fingerPhi_.data());
-        }
-        fingerPressTarget_ = std::clamp(press01, 0.0, 1.0);
-    }
-
-    void setPalmMute(double mute01) { palmMute_ = std::clamp(mute01, 0.0, 1.0); }
-
-    void triggerPluck(const PluckEvent& ev) {
-        pluck_.trigger(ev);
-        pluckX_ = ev.posNorm * L_;
-        double wp = std::max(1.0e-3, ev.widthM);
-        const double norm = std::sqrt(2.0 / L_);
-        for (int m = 0; m < Nm_; ++m) {
-            // Modal projection of a raised-cosine force window of half-width wp
-            double arg = pWave_[m] * wp;
-            double lp = 1.0;
-            if (arg > 1e-6) {
-                double denom = 1.0 - (arg / kPi) * (arg / kPi);
-                lp = (std::abs(denom) > 1e-4) ? (std::sin(arg) / (arg * denom)) : 0.5;
-            }
-            pluckPhi_[m] = norm * std::sin(pWave_[m] * pluckX_) * lp;
-        }
-        invalidateCache(pluckPhi_.data());
-    }
+    // Gesture controls (all forwarded to the solver-independent articulation layer)
+    void setBendSemitones(double semitones) { art_.setBendSemitones(semitones); }
+    void setFret(int fret, double press01 = 1.0) { art_.setFret(fret, press01); }
+    void setPalmMute(double mute01) { art_.setPalmMute(mute01); }
+    void triggerPluck(const PluckEvent& ev) { art_.triggerPluck(ev); }
+    StringArticulation& articulation() { return art_; }
+    const StringArticulation& articulation() const { return art_; }
 
     // Bridge interface for the joint 6-string solve. Velocities and mobilities refer to the
     // saddle displacement u_p; F is the force the string exerts ON the body (string feels -F).
@@ -220,59 +191,66 @@ public:
     // point operators (cached M_d^{-1} a_i), Sherman-Morrison for beta (Bilbao Eq. 29).
     // Every solution vector is kept as a scalar combination of invD r0, invD g, w0 and t_i,
     // so the state is touched in three fused passes per step.
-    BridgePrep prepareStep() {
-        if (std::abs(fingerPressTarget_ - fingerPress_) > 1e-7) {
-            const double fingerAlpha = 1.0 - std::exp(-k_ / 0.0025);
-            fingerPress_ += fingerAlpha * (fingerPressTarget_ - fingerPress_);
-        }
+    PG_NOINLINE BridgePrep prepareStep() {
         const double k = k_;
         const double halfK = 0.5 * k;
         const double a = mu_ * L_ / 3.0;
 
-        // 1. External pluck force and finger-contact damping
-        double pluckDamp = 0.0;
-        double Fp[2] = {0.0, 0.0};
-        if (pluck_.isActive()) {
-            auto ps = pluck_.step(k);
-            Fp[0] = ps.forceV;
-            Fp[1] = ps.forceH;
-            if (cfg_.enableDamping) pluckDamp = ps.dampTouch;
+        // 0. Gestures: articulation frame (fingers, hammer ODE, exciters, harmonics, mutes, slides)
+        //    and the control-rate tension update (bends, vibrato, tremolo; no cache flush)
+        Probe probe{this};
+        art_.advance(probe, frame_);
+        if (++ctrlCount_ >= kCtrlInterval) {
+            ctrlCount_ = 0;
+            if (art_.updateControl()) applyTension(art_.tension());
+        }
+
+        // 1. External point forces (pluck, pull-off hook / tap, friction squeak): one modal force
+        //    vector per polarization plus the ramp (bridge) component sum F x/L.
+        const double* fPhi[2] = {zeros_.data(), zeros_.data()};
+        double fScale[2] = {0.0, 0.0};
+        double fRamp[2] = {0.0, 0.0};
+        if (frame_.nForces == 1) {
+            double resid;
+            const ForceRequest& fr = frame_.forces[0];
+            const double* phi = resolvePhi(fr.pt, resid);
+            for (int pol = 0; pol < 2; ++pol) {
+                fPhi[pol] = phi;
+                fScale[pol] = k * fr.F[pol];
+                fRamp[pol] = fr.F[pol] * fr.pt.x / L_;
+            }
+        } else if (frame_.nForces > 1) {
+            for (int i = 0; i < frame_.nForces; ++i) {
+                double resid;
+                const ForceRequest& fr = frame_.forces[i];
+                const double* phi = resolvePhi(fr.pt, resid);
+                for (int pol = 0; pol < 2; ++pol) {
+                    if (i == 0) msimd::scale(fComb_[pol].data(), fr.F[pol], phi, Np_);
+                    else msimd::axpy(fComb_[pol].data(), fr.F[pol], phi, Np_);
+                    fRamp[pol] += fr.F[pol] * fr.pt.x / L_;
+                }
+            }
+            for (int pol = 0; pol < 2; ++pol) { fPhi[pol] = fComb_[pol].data(); fScale[pol] = k; }
         }
 
         // 2. Pass A: nonlinear potential V'(z^n), Kirchhoff-Carrier tension, contact gradients
         const double Vp = evaluateNonlinearPotential();
+        // A moving obstacle (choke-out lift, barrier candidate set change) changes V at fixed z:
+        // restart the SAV scalar so psi^2/2 = V + eps again.
+        if (frame_.obstacleChanged) psi_ = std::sqrt(2.0 * (Vp + cfg_.savGaugeEps));
         const double gScale = 1.0 / std::sqrt(2.0 * (Vp + cfg_.savGaugeEps)); // g = gScale grad
         const double bS = halfK * gScale;                                       // beta = bS grad
 
-        // 3. Point operators (centered springs / dampers)
+        // 3. Point operators (centered springs / dampers): stiff clamps, then the fret contacts,
+        //    then the soft dampers, so the contacts are never the ones dropped at capacity.
         nOps_[0] = nOps_[1] = 0;
-        const bool isFretted = (fretTarget_ > 0 && fingerPress_ > 1e-4);
-        if (isFretted) {
-            const int fi = fretTarget_ - 1;
-            const double xf = fretX_[fretTarget_];
-            const double kF = springWithStaticCorrection(cfg_.fretK * fingerPress_, residFret_);
-            const double kP = springWithStaticCorrection(cfg_.padK * fingerPress_, residPad_);
-            const double cF = cfg_.enableDamping ? cfg_.fretC * fingerPress_ : 0.0;
-            const double cP = cfg_.enableDamping ? cfg_.padC * fingerPress_ : 0.0;
-            const double bf = fretB_[fi];
-            addOp(0, xf / L_, fretPhi_[fi].data(), kF, cF, bf);
-            addOp(1, xf / L_, fretPhi_[fi].data(), kF, cF, 0.0);
-            addOp(0, fingerPosX_ / L_, fingerPhi_.data(), kP, cP, bf);
-            addOp(1, fingerPosX_ / L_, fingerPhi_.data(), kP, cP, 0.0);
-        }
-        if (pluckDamp > 1e-9) {
-            addOp(0, pluckX_ / L_, pluckPhi_.data(), 0.0, pluckDamp, 0.0);
-            addOp(1, pluckX_ / L_, pluckPhi_.data(), 0.0, pluckDamp, 0.0);
-        }
-        if (palmMute_ > 1e-4 && cfg_.enableDamping) {
-            // Palm ~18 mm from the saddle: damper of a few string wave impedances sqrt(T mu) (model choice)
-            const double cPalm = 3.0 * palmMute_ * palmMute_ * std::sqrt(effectiveTension_ * mu_);
-            addOp(0, palmX_ / L_, palmPhi_.data(), 0.0, cPalm, 0.0);
-            addOp(1, palmX_ / L_, palmPhi_.data(), 0.0, cPalm, 0.0);
-        }
+        for (int i = 0; i < frame_.nOps; ++i)
+            if (frame_.ops[i].beforeContacts) realizeOp(frame_.ops[i]);
         for (int b = 0; b < numContacts_; ++b) {
-            addOp(0, contactAu_[b], fretPhi_[contactFret_[b]].data(), 0.0, contactC_[b], 0.0);
+            addOp(0, contactAu_[b], fretPhi_[contactFret_[b]].data(), 0.0, contactC_[b], 0.0, 0.0);
         }
+        for (int i = 0; i < frame_.nOps; ++i)
+            if (!frame_.ops[i].beforeContacts) realizeOp(frame_.ops[i]);
         prepareWoodbury(0);
         if (nOps_[1] > 0 && sameOpsAsV()) {
             for (int i = 0; i < nOps_[1]; ++i) ops_[1][i].ci = ops_[0][i].ci;
@@ -290,8 +268,8 @@ public:
         double gDotVPrev = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
             PolSolve& s = sol_[pol];
-            passB(pol, k * Fp[pol]);
-            s.r0u = a * vu_[pol] + mu_ * s.gamV - k * kuu_ * u_[pol] + k * Fp[pol] * pluckX_ / L_;
+            passB(pol, fPhi[pol], fScale[pol]);
+            s.r0u = a * vu_[pol] + mu_ * s.gamV - k * kuu_ * u_[pol] + k * fRamp[pol];
             gDotVPrev += s.gv + gu_[pol] * vu_[pol];
             for (int i = 0; i < nOps_[pol]; ++i) {
                 const Op& op = ops_[pol][i];
@@ -322,7 +300,7 @@ public:
                 aG[i] = gt[i];                                       // a_i^T M_d^{-1} grad
                 const double yN = s.pq[i] + op.au * u_[pol];
                 const double vN = s.pv[i] + op.au * vu_[pol];
-                s.c[i] = -k * op.kS * (yN - op.yT) + (0.5 * k * k * op.kS - halfK * op.c) * vN;
+                s.c[i] = -k * op.kS * (yN - op.yT) + (0.5 * k * k * op.kS - halfK * op.c) * vN + k * op.c * op.vT;
             }
             // Woodbury right-hand sides: A^T M_d^{-1} r
             for (int j = 0; j < K; ++j) {
@@ -554,6 +532,16 @@ public:
     }
 
     int numModes() const { return Nm_; }
+    // Diagnostics for the expressive-technique tests
+    int dampingVersion() const { return dVersion_; }   // bumps only on a damping (M_d) refresh
+    unsigned droppedOps() const { return droppedOps_ + art_.droppedRequests_; }
+    int activeOps(int pol) const { return nOps_[pol]; }
+    double effectiveTension() const { return effectiveTension_; }
+    double contactEnergy() const { return contactEnergy_; } // accumulated barrier potential (J*steps)
+    double modalAmplitude(int pol, int m) const { return (m >= 0 && m < Nm_) ? q_[pol][m] : 0.0; }
+    double modalVelocity(int pol, int m) const { return (m >= 0 && m < Nm_) ? v_[pol][m] : 0.0; }
+    double modalStiffness(int m) const { return (m >= 0 && m < Nm_) ? kMode_[m] : 0.0; }
+    double linearDensity() const { return mu_; }
     double deltaTension() const { return deltaTension_; }
     double bridgeDisplacement(int pol) const { return u_[pol]; }
     const StringParams& params() const { return p_; }
@@ -565,6 +553,7 @@ private:
         double kS = 0.0;           // spring stiffness (N/m)
         double c = 0.0;            // damping (Ns/m)
         double yT = 0.0;           // spring rest position (m)
+        double vT = 0.0;           // damper reference velocity (m/s): force -c (v - vT)
         double W = 0.0;            // coefficient in P: k c/2 + k^2 kS/2
         int ci = -1;               // response cache slot
     };
@@ -593,11 +582,11 @@ private:
     }
 
     void invalidateCache(const double* phi) {
-        for (int i = 0; i < kMaxOps; ++i) {
+        for (int i = 0; i < kCache; ++i) {
             if (cache_[i].phi == phi) {
                 cache_[i].ver = -1;
                 ++cacheEpoch_;
-                for (int j = 0; j < kMaxOps; ++j) gramOk_[i][j] = gramOk_[j][i] = false;
+                for (int j = 0; j < kCache; ++j) gramOk_[i][j] = gramOk_[j][i] = false;
             }
         }
     }
@@ -619,14 +608,19 @@ private:
         return false;
     }
 
-    int cacheSlot(const double* phi, double au) {
-        for (int i = 0; i < kMaxOps; ++i) {
+    int cacheSlot(const double* phi, double au, int hint) {
+        // Fast path: the operator at this position used the same slot last step
+        if (hint >= 0) {
+            CacheEntry& c = cache_[hint];
+            if (c.phi == phi && c.au == au && c.ver == dVersion_) { c.stamp = ++stampCounter_; return hint; }
+        }
+        for (int i = 0; i < kCache; ++i) {
             CacheEntry& c = cache_[i];
             if (c.phi == phi && c.au == au && c.ver == dVersion_) { c.stamp = ++stampCounter_; return i; }
         }
         // Evict the least recently used slot not already used by the current operator set
         int victim = -1;
-        for (int i = 0; i < kMaxOps; ++i) {
+        for (int i = 0; i < kCache; ++i) {
             if (inUseThisStep(i)) continue;
             if (victim < 0 || cache_[i].stamp < cache_[victim].stamp) victim = i;
         }
@@ -635,16 +629,78 @@ private:
         c.phi = phi; c.au = au; c.ver = dVersion_; c.stamp = ++stampCounter_;
         c.tu = applyMdInv(au, phi, c.t.data());
         ++cacheEpoch_;
-        for (int j = 0; j < kMaxOps; ++j) gramOk_[victim][j] = gramOk_[j][victim] = false;
+        for (int j = 0; j < kCache; ++j) gramOk_[victim][j] = gramOk_[j][victim] = false;
         return victim;
     }
 
-    void addOp(int pol, double au, const double* phi, double kS, double c, double yT) {
-        if (nOps_[pol] >= kMaxOps) return;
+    void addOp(int pol, double au, const double* phi, double kS, double c, double yT, double vT) {
         const double W = 0.5 * k_ * c + 0.5 * k_ * k_ * kS;
         if (W <= 0.0) return;
-        ops_[pol][nOps_[pol]++] = Op{au, phi, kS, c, yT, W, -1};
+        if (nOps_[pol] >= kMaxOps) { ++droppedOps_; return; }
+        ops_[pol][nOps_[pol]++] = Op{au, phi, kS, c, yT, vT, W, -1};
     }
+
+    // Map an articulation point to its mode-shape vector. Static points (frets, pads, bottleneck
+    // anchors) are precomputed with exact static-correction residuals; dynamic points have one
+    // preallocated buffer each, rebuilt (and its cached M_d^-1 response invalidated) only when
+    // the articulation moved it. resid < 0: no static correction (soft springs / dampers).
+    const double* resolvePhi(const PointRef& pt, double& resid) {
+        switch (pt.kind) {
+        case PointKind::Fret: resid = residFretTab_[pt.idx]; return fretPhi_[pt.idx - 1].data();
+        case PointKind::Pad: resid = residPadTab_[pt.idx]; return padPhi_[pt.idx - 1].data();
+        case PointKind::Anchor: resid = residAnchorTab_[pt.idx]; return anchorPhi_[pt.idx].data();
+        default: break;
+        }
+        resid = -1.0;
+        const int di = dynIndex(pt.kind);
+        const auto& d = art_.dyn(pt.kind);
+        std::vector<double>& buf = dynPhi_[di];
+        if (dynVer_[di] != d.version) {
+            dynVer_[di] = d.version;
+            if (d.halfWidth > 0.0) fillWindowedPhi(d.x, d.halfWidth, buf);
+            else fillPhi(d.x, buf);
+            invalidateCache(buf.data());
+        }
+        return buf.data();
+    }
+
+    void realizeOp(const OpRequest& op) {
+        double resid;
+        const double* phi = resolvePhi(op.pt, resid);
+        const double au = op.pt.x / L_;
+        double kS = op.kS;
+        if (kS > 0.0 && resid >= 0.0) kS = springWithStaticCorrection(kS, resid);
+        const double c = cfg_.enableDamping ? op.c : 0.0;
+        for (int pol = 0; pol < 2; ++pol)
+            if (op.polMask & (1u << pol)) addOp(pol, au, phi, kS, c, op.yT[pol], op.vT[pol]);
+    }
+
+    // Modal projection of a raised-cosine force window of half-width wp centred at x
+    void fillWindowedPhi(double x, double wp, std::vector<double>& phi) const {
+        const double norm = std::sqrt(2.0 / L_);
+        for (int m = 0; m < Nm_; ++m) {
+            double arg = pWave_[m] * wp;
+            double lp = 1.0;
+            if (arg > 1e-6) {
+                double denom = 1.0 - (arg / kPi) * (arg / kPi);
+                lp = (std::abs(denom) > 1e-4) ? (std::sin(arg) / (arg * denom)) : 0.5;
+            }
+            phi[m] = norm * std::sin(pWave_[m] * x) * lp;
+        }
+    }
+
+    // Probe used by the articulation (hammering fingertip): y^n and v^{n-1/2} at a point
+    struct Probe {
+        ModalSavString* s;
+        double disp(const PointRef& pt, int pol) const {
+            double r; const double* phi = s->resolvePhi(pt, r);
+            return (pt.x / s->L_) * s->u_[pol] + msimd::dot(phi, s->q_[pol].data(), s->Np_);
+        }
+        double vel(const PointRef& pt, int pol) const {
+            double r; const double* phi = s->resolvePhi(pt, r);
+            return (pt.x / s->L_) * s->vu_[pol] + msimd::dot(phi, s->v_[pol].data(), s->Np_);
+        }
+    };
 
     // Static correction (residual flexibility): a point spring k at x acting on a truncated basis
     // is over-stiff by the static compliance of the discarded modes,
@@ -669,8 +725,7 @@ private:
 
     void updateStaticCorrection() { staticR_ = averagedResidual(Nm_ + 0.5); }
 
-    double exactResidual(double x) const {
-        constexpr int kTail = 4000;
+    double exactResidual(double x, int kTail = 4000) const {
         const double T = effectiveTension_, EI = p_.bendingStiffness;
         const double th = kPi * x / L_;
         const double c2 = 2.0 * std::cos(th);
@@ -697,25 +752,24 @@ private:
             residFretTab_[f] = exactResidual(xf);
             residPadTab_[f] = exactResidual(xf - std::min(6.0e-3, 0.30 * (xf - xfPrev)));
         }
+        // Bottleneck anchors: 1000 exact tail modes + averaged remainder (init only, never on the
+        // audio path; a 4e5 N/m slide is in the regime where the correction matters, cf. Test 11)
+        const int nA = static_cast<int>(anchorPhi_.size());
+        residAnchorTab_.assign(nA, 0.0);
+        for (int a = 1; a < nA; ++a) residAnchorTab_[a] = exactResidual(StringArticulation::anchorPosition(a), 1000);
         staticRRef_ = staticR_;
-    }
-
-    void updateFretResiduals() {
-        if (fretTarget_ <= 0) return;
-        residFret_ = residFretTab_[fretTarget_];
-        residPad_ = residPadTab_[fretTarget_];
     }
 
     // Pass B: g = dT p^2 q (+ contact gradient), r0 = (M - k/2 C)_qq v + M_qu vu - k K q + k F phi_pluck,
     // and the dot products gamma.v, g.v, (invD g).r0, (invD g).g, w0.r0, w0.g
-    void passB(int pol, double kFpluck) {
+    void passB(int pol, const double* fPhi, double kF) {
 #if defined(__AVX2__)
         const bool gc = (pol == 0 && hasContactGrad_);
-        const bool pl = (kFpluck != 0.0);
-        if (gc) { if (pl) passBImpl<true, true>(pol, kFpluck); else passBImpl<true, false>(pol, kFpluck); }
-        else    { if (pl) passBImpl<false, true>(pol, kFpluck); else passBImpl<false, false>(pol, kFpluck); }
+        const bool pl = (kF != 0.0);
+        if (gc) { if (pl) passBImpl<true, true>(pol, fPhi, kF); else passBImpl<true, false>(pol, fPhi, kF); }
+        else    { if (pl) passBImpl<false, true>(pol, fPhi, kF); else passBImpl<false, false>(pol, fPhi, kF); }
 #else
-        passBScalar(pol, kFpluck);
+        passBScalar(pol, fPhi, kF);
 #endif
     }
 
@@ -723,13 +777,13 @@ private:
     // Load-port bound: zero streams are compiled out, and mu*gamma and w0 = invD*mu*gamma are
     // recomputed from gamma (bitwise identical to the stored muGamma_ / w0_).
     template <bool kGc, bool kPl>
-    void passBImpl(int pol, double kFpluck) {
+    void passBImpl(int pol, const double* fPhi, double kFpluck) {
         PolSolve& s = sol_[pol];
         const int N = Np_;
         const double* qP = q_[pol].data();
         const double* vP = v_[pol].data();
         const double* gc = gC_.data();
-        const double* pl = pluckPhi_.data();
+        const double* pl = fPhi;
         double* gP = g_[pol].data();
         double* rP = r0_[pol].data();
         const double* pSq = pWaveSq_.data();
@@ -769,7 +823,7 @@ private:
     }
 #endif
 
-    void passBScalar(int pol, double kFpluck) {
+    void passBScalar(int pol, const double* fPhi, double kFpluck) {
         PolSolve& s = sol_[pol];
         const int N = Np_;
         const double vu = vu_[pol];
@@ -777,7 +831,7 @@ private:
         const double* qP = q_[pol].data();
         const double* vP = v_[pol].data();
         const double* gc = (pol == 0 && hasContactGrad_) ? gC_.data() : zeros_.data();
-        const double* pl = pluckPhi_.data();
+        const double* pl = fPhi;
         double* gP = g_[pol].data();
         double* rP = r0_[pol].data();
         double gamV = 0, gv = 0, dr = 0, dg = 0, wr = 0, wg = 0;
@@ -807,7 +861,11 @@ private:
     void prepareWoodbury(int pol) {
         const int K = nOps_[pol];
         if (K == 0) return;
-        for (int i = 0; i < K; ++i) ops_[pol][i].ci = cacheSlot(ops_[pol][i].phi, ops_[pol][i].au);
+        for (int i = 0; i < K; ++i) {
+            const int ci = cacheSlot(ops_[pol][i].phi, ops_[pol][i].au, lastCi_[pol][i]);
+            ops_[pol][i].ci = ci;
+            lastCi_[pol][i] = ci;
+        }
         if (factorMatches(pol)) return;
         for (int i = 0; i < K; ++i) {
             for (int j = 0; j <= i; ++j) {
@@ -864,24 +922,51 @@ private:
         }
     }
 
-    void updateLinearModalParams() {
+    // Stiffness only (bends, vibrato, tremolo). M_d = M + k/2 C contains no K, so the cached
+    // Woodbury responses M_d^-1 a_i and the Gram matrix stay valid: only the K x K factor is
+    // refreshed (through W via the static correction). The Verlet pre-warp
+    //   omega_d^2 = (2/k^2)(1 - cos(k omega)) = omega^2 sum_n (-1)^n 2 (k omega)^{2n} / (2n+2)!
+    // is evaluated as a polynomial in (k omega)^2 (k omega <= 1.8 by the CFL sizing at T_max;
+    // 6 terms -> relative error < 3e-8, i.e. < 0.0001 cents) so no sqrt/sin per mode.
+    void updateStiffness() {
+        const double T = effectiveTension_;
+        const double EI = p_.bendingStiffness;
+        const double k2 = k_ * k_;
+        for (int m = 0; m < Nm_; ++m) {
+            const double p2 = pWaveSq_[m];
+            const double om2 = p2 * (T + EI * p2) / mu_;
+            const double x2 = k2 * om2;
+            const double ser = 1.0 + x2 * (-1.0 / 12.0 + x2 * (1.0 / 360.0 + x2 * (-1.0 / 20160.0
+                             + x2 * (1.0 / 1814400.0 + x2 * (-1.0 / 239500800.0)))));
+            kMode_[m] = mu_ * om2 * ser;
+            kKMode_[m] = k_ * kMode_[m];
+        }
+        kuu_ = T / L_;
+        updateStaticCorrection();
+    }
+
+    // Woodhouse (2004) / Debut & Antunes (2020) Eq. 49 loss at the current tension. A +2 semitone
+    // bend changes C_m by only a few percent, so this is refreshed lazily (it flushes the cache).
+    void updateDamping() {
         const double T = effectiveTension_;
         for (int m = 0; m < Nm_; ++m) {
             double pm = pWave_[m];
             double omExact = pm * std::sqrt((T + p_.bendingStiffness * pm * pm) / mu_);
-            // Pre-warp so the leapfrog oscillation frequency equals omExact
-            double arg = std::min(0.95 * (kPi * 0.5), 0.5 * k_ * omExact);
-            double omDiscrete = (2.0 / k_) * std::sin(arg);
-            // Woodhouse (2004) / Debut & Antunes (2020) Eq. 49
             double zeta = 0.5 * (T * (p_.etaF + p_.etaA / omExact) + p_.etaB * p_.bendingStiffness * pm * pm)
                         / (T + p_.bendingStiffness * pm * pm);
-            kMode_[m] = mu_ * omDiscrete * omDiscrete;
-            kKMode_[m] = k_ * kMode_[m];
             cMode_[m] = 2.0 * mu_ * zeta * omExact;
         }
-        kuu_ = T / L_;
-        updateStaticCorrection();
+        dampTension_ = T;
         updateDampingPrecomp();
+    }
+
+    void applyTension(double T) {
+        if (T == effectiveTension_) return;
+        effectiveTension_ = T;
+        updateStiffness();
+        // Lazy damping refresh once the tension has drifted by >= 1.5 semitones (2^(1.5/6))
+        const double r = T / dampTension_;
+        if (r > 1.189207 || r < 1.0 / 1.189207) updateDamping();
     }
 
     void updateDampingPrecomp() {
@@ -905,53 +990,36 @@ private:
     // the ramp gradient gu_, the contact gradient gC_ and the contact dampers.
     double evaluateNonlinearPotential() {
         double Vp = 0.0;
-        const int N = Np_;
         gu_[0] = gu_[1] = 0.0;
         dTGrad_ = 0.0;
         deltaTension_ = 0.0;
 
-        // Candidate contact frets: just beyond the stopping fret (and the 12th fret for low frets /
-        // open strings). No amplitude gating, so V' is a genuine function of the state.
-        int frets[3]; int nf = 0;
+        // Candidate contact frets: just beyond the speaking fret (and the 12th fret for low frets /
+        // open strings), plus the hammer-on target while the finger is still driving the string
+        // onto it. No amplitude gating, so V' is a genuine function of the state.
+        int frets[4]; int nf = 0;
         if (cfg_.enableBarriers) {
             auto addFret = [&](int f) {
                 if (f < 1 || f > kNumFrets) return;
                 for (int i = 0; i < nf; ++i) if (frets[i] == f) return;
                 frets[nf++] = f;
             };
-            addFret(fretTarget_ + 1);
-            addFret(fretTarget_ + 2);
-            if (fretTarget_ + 2 < 12) addFret(12);
+            const int base = frame_.barrierBaseFret;
+            addFret(base + 1);
+            addFret(base + 2);
+            if (base + 2 < 12) addFret(12);
+            addFret(frame_.extraBarrierFret);
         }
-        const double* ph[3] = {zeros_.data(), zeros_.data(), zeros_.data()};
+        const double* ph[4] = {zeros_.data(), zeros_.data(), zeros_.data(), zeros_.data()};
         for (int c = 0; c < nf; ++c) ph[c] = fretPhi_[frets[c] - 1].data();
 
         // A. Kirchhoff-Carrier: S = 1/2 int (y_V'^2 + y_H'^2) dx = 1/2 (sum_p u_p^2/L + sum p^2 q^2)
         //    fused with the fret-crown displacements y_V(x_f)
         const double eaMinusT = std::max(0.0, p_.axialStiffness - effectiveTension_);
         const bool kc = cfg_.enableNonlinearity && eaMinusT > 0.0;
-        const double* q0 = q_[0].data();
-        const double* q1 = q_[1].data();
-        double S = 0.0, yq[3] = {0.0, 0.0, 0.0};
+        double S = 0.0, yq[4] = {0.0, 0.0, 0.0, 0.0};
         if (kc || nf > 0) {
-#if defined(__AVX2__)
-            __m256d acc = _mm256_setzero_pd(), d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd(), d2 = _mm256_setzero_pd();
-            for (int m = 0; m < N; m += 4) {
-                __m256d a0 = _mm256_loadu_pd(q0 + m), a1 = _mm256_loadu_pd(q1 + m);
-                acc = _mm256_fmadd_pd(_mm256_loadu_pd(pWaveSq_.data() + m),
-                                      _mm256_fmadd_pd(a0, a0, _mm256_mul_pd(a1, a1)), acc);
-                d0 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[0] + m), a0, d0);
-                d1 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[1] + m), a0, d1);
-                d2 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[2] + m), a0, d2);
-            }
-            S = 0.5 * msimd::hsum(acc);
-            yq[0] = msimd::hsum(d0); yq[1] = msimd::hsum(d1); yq[2] = msimd::hsum(d2);
-#else
-            for (int m = 0; m < N; ++m) {
-                S += 0.5 * pWaveSq_[m] * (q0[m] * q0[m] + q1[m] * q1[m]);
-                yq[0] += ph[0][m] * q0[m]; yq[1] += ph[1][m] * q0[m]; yq[2] += ph[2][m] * q0[m];
-            }
-#endif
+            if (nf > 3) passA<4>(ph, S, yq); else passA<3>(ph, S, yq);
         }
         if (kc) {
             S += 0.5 * (u_[0] * u_[0] + u_[1] * u_[1]) / L_;
@@ -961,26 +1029,32 @@ private:
             for (int pol = 0; pol < 2; ++pol) gu_[pol] = deltaTension_ * u_[pol] / L_;
         }
 
-        // B. Unilateral Hunt-Crossley fret contacts (vertical polarization)
+        // B. Unilateral Hunt-Crossley fret contacts (vertical polarization). Under a bend on a
+        //    radiused board the crowns beyond the speaking fret rise by the choke-out lift.
         numContacts_ = 0;
         hasContactGrad_ = false;
+        bool targetContact = false;
+        double vBar = 0.0;
         for (int c = 0; c < nf; ++c) {
             const int fi = frets[c] - 1;
             const double au = fretX_[frets[c]] / L_;
             const double yF = au * u_[0] + yq[c];
-            const double pen = fretB_[fi] - yF;
+            const double pen = fretB_[fi] + art_.chokeLift(frets[c]) - yF;
             if (pen > 0.0) {
+                if (frets[c] == frame_.extraBarrierFret) targetContact = true;
                 const double* phi = ph[c];
                 const double penA = (cfg_.barrierAlpha == 1.5) ? pen * std::sqrt(pen)
                                                                : std::pow(pen, cfg_.barrierAlpha);
-                Vp += cfg_.barrierK * penA * pen / (cfg_.barrierAlpha + 1.0);
+                const double vb = cfg_.barrierK * penA * pen / (cfg_.barrierAlpha + 1.0);
+                Vp += vb;
+                vBar += vb;
                 const double fGrad = -cfg_.barrierK * penA;
                 gu_[0] += fGrad * au;
                 if (!hasContactGrad_) {
-                    msimd::scale(gC_.data(), fGrad, phi, N);
+                    msimd::scale(gC_.data(), fGrad, phi, Np_);
                     hasContactGrad_ = true;
                 } else {
-                    msimd::axpy(gC_.data(), fGrad, phi, N);
+                    msimd::axpy(gC_.data(), fGrad, phi, Np_);
                 }
                 if (cfg_.enableDamping && cfg_.barrierGamma > 0.0) {
                     contactFret_[numContacts_] = fi;
@@ -990,7 +1064,38 @@ private:
                 }
             }
         }
+        contactEnergy_ += vBar;
+        art_.reportFretContact(targetContact);
         return Vp;
+    }
+
+    template <int NS>
+    void passA(const double* const* ph, double& S, double* yq) const {
+        const int N = Np_;
+        const double* q0 = q_[0].data();
+        const double* q1 = q_[1].data();
+#if defined(__AVX2__)
+        __m256d acc = _mm256_setzero_pd(), d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
+        __m256d d2 = _mm256_setzero_pd(), d3 = _mm256_setzero_pd();
+        for (int m = 0; m < N; m += 4) {
+            __m256d a0 = _mm256_loadu_pd(q0 + m), a1 = _mm256_loadu_pd(q1 + m);
+            acc = _mm256_fmadd_pd(_mm256_loadu_pd(pWaveSq_.data() + m),
+                                  _mm256_fmadd_pd(a0, a0, _mm256_mul_pd(a1, a1)), acc);
+            d0 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[0] + m), a0, d0);
+            d1 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[1] + m), a0, d1);
+            d2 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[2] + m), a0, d2);
+            if constexpr (NS > 3) d3 = _mm256_fmadd_pd(_mm256_loadu_pd(ph[3] + m), a0, d3);
+        }
+        S = 0.5 * msimd::hsum(acc);
+        yq[0] = msimd::hsum(d0); yq[1] = msimd::hsum(d1); yq[2] = msimd::hsum(d2);
+        if constexpr (NS > 3) yq[3] = msimd::hsum(d3);
+#else
+        S = 0.0;
+        for (int m = 0; m < N; ++m) {
+            S += 0.5 * pWaveSq_[m] * (q0[m] * q0[m] + q1[m] * q1[m]);
+            for (int c = 0; c < NS; ++c) yq[c] += ph[c][m] * q0[m];
+        }
+#endif
     }
 
     StringParams p_{};
@@ -1002,7 +1107,6 @@ private:
     std::vector<double> kMode_, kKMode_, cMode_, invD_, mMinusHalfKC_, w0_;
     std::vector<double> gC_, zeros_, extra_;
     double kuu_ = 0.0, schur_ = 1.0, invSchur_ = 1.0, staticR_ = 0.0, staticRRef_ = 1.0;
-    double residFret_ = 0.0, residPad_ = 0.0;
     std::vector<double> residFretTab_, residPadTab_;
     int dVersion_ = 0;
 
@@ -1016,36 +1120,39 @@ private:
     double lastBridgeForce_[2]{};
 
     Op ops_[2][kMaxOps]{};
+    int lastCi_[2][kMaxOps] = {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1},
+                               {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
     int nOps_[2]{};
     double chol_[2][kMaxOps][kMaxOps]{};
     double cholInvDiag_[2][kMaxOps]{};
     struct FactorSig { unsigned epoch = ~0u; int n = -1; int ci[kMaxOps]{}; double W[kMaxOps]{}; };
     FactorSig sig_[2]{};
     unsigned cacheEpoch_ = 0;
-    std::array<CacheEntry, kMaxOps> cache_{};
+    std::array<CacheEntry, kCache> cache_{};
     unsigned stampCounter_ = 0;
-    double gram_[kMaxOps][kMaxOps]{};
-    bool gramOk_[kMaxOps][kMaxOps]{};
+    double gram_[kCache][kCache]{};
+    bool gramOk_[kCache][kCache]{};
 
-    std::vector<std::vector<double>> fretPhi_;
-    std::vector<double> fretB_, fretX_, fingerPhi_, pluckPhi_, palmPhi_;
-    double pluckX_ = 0.0, palmX_ = 0.0;
+    std::vector<std::vector<double>> fretPhi_, padPhi_, anchorPhi_;
+    std::vector<double> fretB_, fretX_, residAnchorTab_;
+    std::array<std::vector<double>, kNumDynPoints> dynPhi_;
+    std::array<unsigned, kNumDynPoints> dynVer_{};
+    std::array<std::vector<double>, 2> fComb_;
 
     int numContacts_ = 0;
-    int contactFret_[3]{};
-    double contactAu_[3]{}, contactC_[3]{};
+    int contactFret_[4]{};
+    double contactAu_[4]{}, contactC_[4]{};
+    double contactEnergy_ = 0.0;
 
     double psi_ = 0.0;
-    double bendSemitones_ = 0.0;
     double effectiveTension_ = 75.0;
+    double dampTension_ = 75.0;
     double deltaTension_ = 0.0;
 
-    int fretTarget_ = 0;
-    double fingerPosX_ = 0.0;
-    double fingerPress_ = 0.0;
-    double fingerPressTarget_ = 0.0;
-    double palmMute_ = 0.0;
-    PluckExciter pluck_{};
+    StringArticulation art_{};
+    ArticulationFrame frame_{};
+    int ctrlCount_ = 0;
+    unsigned droppedOps_ = 0;
 };
 
 } // namespace pg
