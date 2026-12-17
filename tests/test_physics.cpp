@@ -522,7 +522,7 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
         auto runVPluckHDisp = [&](bool hCoup, double& outMaxRelInc, double& outMs) {
             auto eng = std::make_unique<GuitarEngine>();
             eng->init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
-            eng->setHorizontalBridgeCoupling(hCoup);
+            eng->setHorizontalBridgeCoupling(hCoup, true);
             eng->setBreakAngleForcing(false);
             // Fret A2 (string 1) at fret 13 (Bb3 = 233.1 Hz, right beside T(2,1) = 229.9 Hz)
             // or open B3 (string 4, 246.9 Hz, strong phi_V = +0.70 on T(2,1)); use open B3 for exact passivity!
@@ -562,6 +562,58 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
             "Yxy/Yxx(T21)=" + std::to_string(yRatioT21) + ", (T22)=" + std::to_string(yRatioT22) +
             ", H_rms=" + fmtSci(hDispCoup) + " (rigid " + fmtSci(hDispRigid) + "), maxRelInc=" +
             fmtSci(relIncH) + ", 1s_CPU=" + std::to_string(msH) + " ms (vs 6x6 " + std::to_string(msRigid) + " ms)");
+
+        // 20A-3: Toggling H coupling mid-note glides (no body reset, no click) and stays passive.
+        //   Classical, open B3 sounding; toggle on at 0.10 s and off at 0.30 s. Compared with the
+        //   same note left untoggled, the largest output second difference (a click detector) in
+        //   each 30 ms window after a toggle may not grow by more than 1.5x; energy never rises.
+        {
+            const double tOn = 0.10, tOff = 0.30, tEnd = 0.50;
+            auto runToggle = [&](int mode /*0 none, 1 glide, 2 snap*/, double& maxRelInc, double& maxD2On,
+                                 double& maxD2Off, double& eEnd, double& gainEnd) {
+                auto eng = std::make_unique<GuitarEngine>();
+                eng->init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
+                eng->setBreakAngleForcing(false);
+                PluckEvent ev = makePluckPreset(PluckStyle::StiffPick, 0.9, 0.82, true);
+                eng->pluckString(4, ev);
+                double l = 0.0, r = 0.0, y1 = 0.0, y2 = 0.0;
+                for (int n = 0; n < static_cast<int>(0.02 * fs); ++n) { eng->stepPhysicsTick(l, r); y2 = y1; y1 = l; }
+                double ePrev = eng->totalMechanicalEnergy();
+                const double e0 = std::max(1e-30, ePrev);
+                maxRelInc = maxD2On = maxD2Off = 0.0;
+                const int nOn = static_cast<int>(tOn * fs), nOff = static_cast<int>(tOff * fs);
+                const int nWin = static_cast<int>(0.03 * fs), nEnd = static_cast<int>(tEnd * fs);
+                for (int n = static_cast<int>(0.02 * fs); n < nEnd; ++n) {
+                    if (mode != 0 && n == nOn) eng->setHorizontalBridgeCoupling(true, mode == 2);
+                    if (mode != 0 && n == nOff) eng->setHorizontalBridgeCoupling(false, mode == 2);
+                    eng->stepPhysicsTick(l, r);
+                    const double e = eng->totalMechanicalEnergy();
+                    maxRelInc = std::max(maxRelInc, (e - ePrev) / e0);
+                    ePrev = e;
+                    const double d2 = std::abs(l - 2.0 * y1 + y2);
+                    y2 = y1; y1 = l;
+                    if (n >= nOn && n < nOn + nWin) maxD2On = std::max(maxD2On, d2);
+                    if (n >= nOff && n < nOff + nWin) maxD2Off = std::max(maxD2Off, d2);
+                }
+                eEnd = ePrev;
+                gainEnd = eng->horizontalBridgeGain();
+            };
+            double riRef, d2OnRef, d2OffRef, eRef, gRef;
+            double riG, d2OnG, d2OffG, eG, gG;
+            double riS, d2OnS, d2OffS, eS, gS;
+            runToggle(0, riRef, d2OnRef, d2OffRef, eRef, gRef);
+            runToggle(1, riG, d2OnG, d2OffG, eG, gG);
+            runToggle(2, riS, d2OnS, d2OffS, eS, gS);
+            const double clickOn = d2OnG / std::max(1e-30, d2OnRef);
+            const double clickOff = d2OffG / std::max(1e-30, d2OffRef);
+            allPass &= assertNear(
+                "H coupling toggled on/off mid-note glides: no click (<1.5x untoggled), passive (<1e-12), gain back to exactly 0, body not reset",
+                clickOn < 1.5 && clickOff < 1.5 && riG < 1e-12 && gG == 0.0 && eG > 0.5 * eRef,
+                "click on " + std::to_string(clickOn) + "x / off " + std::to_string(clickOff) +
+                    "x (instant switch: " + std::to_string(d2OnS / std::max(1e-30, d2OnRef)) + "x / " +
+                    std::to_string(d2OffS / std::max(1e-30, d2OffRef)) + "x), maxRelInc=" + fmtSci(riG) +
+                    ", E_end/E_untoggled=" + std::to_string(eG / std::max(1e-30, eRef)));
+        }
 
         // 20B: Electric Neck Mobility Dead Spot (Strat G3 fret 7 = D4 293.7 Hz near 293 Hz mode-2 antinode)
         //      Measure fundamental partial decay (Fleischer & Zwicker / Pate et al. protocol) vs Neck OFF

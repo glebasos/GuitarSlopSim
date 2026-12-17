@@ -163,8 +163,10 @@ public:
 
         // 3. Initialize active output path (Path A Acoustic or Path B Electric)
         horizontalBridgeCoupling_ = false;
+        hGain_ = hGainFrom_ = hGainTarget_ = 0.0;
+        hPhase_ = 1.0;
         if (!isElectric_) {
-            acousticBody_.init(instrument, physFs_, horizontalBridgeCoupling_);
+            acousticBody_.init(instrument, physFs_, false);
             neckDeadSpotsEnabled_ = false;
         } else {
             electricPath_.init(instrument, physFs_);
@@ -369,17 +371,28 @@ public:
     // Toggle acoustic in-plane horizontal dipole bridge coupling (Perry 2015; Wright Ch. 6.3.3).
     // Off by default (D&A Eq. 21b rigid-H 6x6 fast path); on enables 12x12 joint solve with
     // symmetric dipole energy sinks on T(2,1), T(1,2)_1, T(2,2), T(4,1), T(3,2).
-    void setHorizontalBridgeCoupling(bool on) {
-        if (isElectric_ || horizontalBridgeCoupling_ == on) return;
+    // The coupling gain glides 0 <-> 1 (smoothstep, kHBridgeGlideSec, updated every physics
+    // step) so a ringing body is never reset and nothing clicks; allocation-free. The 6x6 path
+    // returns once the gain is back at exactly 0. immediate = true snaps (setup, tests).
+    static constexpr double kHBridgeGlideSec = 0.05;
+    void setHorizontalBridgeCoupling(bool on, bool immediate = false) {
+        if (isElectric_) return;
         horizontalBridgeCoupling_ = on;
-        const Vec3 keepL = acousticBody_.micLeft();
-        const Vec3 keepR = acousticBody_.micRight();
-        const auto keepPreset = acousticBody_.micPreset();
-        acousticBody_.init(instrument_, physFs_, on);
-        acousticBody_.setVirtualMicPreset(keepPreset);
-        acousticBody_.setVirtualMics(keepL, keepR);
-        updateHRigidFlag();
+        const double target = on ? 1.0 : 0.0;
+        if (immediate) {
+            hGainFrom_ = hGainTarget_ = target;
+            hPhase_ = 1.0;
+            applyHGain(target);
+            return;
+        }
+        if (target == hGainTarget_) return;
+        hGainTarget_ = target;
+        hGainFrom_ = hGain_;
+        hPhase_ = 0.0;
+        hPhaseInc_ = 1.0 / (kHBridgeGlideSec * physFs_);
     }
+    // Current in-plane coupling gain (0..1; mid-glide values while a toggle is fading)
+    double horizontalBridgeGain() const { return hGain_; }
     bool horizontalBridgeCoupling() const { return horizontalBridgeCoupling_; }
 
     // Electric-specific controls
@@ -434,6 +447,7 @@ public:
     // where A_s is each string's exact 2x2 saddle mobility (incl. the SAV cross-polarization
     // term) and G_B the body mobility. No one-sample lag; the coupling does no net work.
     void stepPhysicsTick(double& outL, double& outR) {
+        if (hGain_ != hGainTarget_) advanceHGlide();
         if (trem_.type != TremoloType::Hardtail) stepTremolo();
         std::array<double, kNumBridgeCh> vFreeS{};
         std::array<double, kNumStrings> deltaT{};
@@ -688,6 +702,17 @@ private:
         }
     }
 
+    void advanceHGlide() {
+        hPhase_ = std::min(1.0, hPhase_ + hPhaseInc_);
+        const double w = hPhase_ * hPhase_ * (3.0 - 2.0 * hPhase_); // smoothstep
+        applyHGain(hPhase_ >= 1.0 ? hGainTarget_ : hGainFrom_ + (hGainTarget_ - hGainFrom_) * w);
+    }
+    void applyHGain(double g) {
+        hGain_ = g;
+        acousticBody_.setHorizontalCouplingGain(g);
+        hRigid_ = (g == 0.0); // the acoustic G_B has H rows exactly when the gain is nonzero
+    }
+
     void updateHRigidFlag() {
         const auto& G = isElectric_ ? electricPath_.bridgeMobility() : acousticBody_.bridgeMobility();
         hRigid_ = true;
@@ -765,6 +790,8 @@ private:
     double invDiag12_[kNumBridgeCh]{};
     bool hRigid_ = true;
     bool horizontalBridgeCoupling_ = false;
+    double hGain_ = 0.0, hGainFrom_ = 0.0, hGainTarget_ = 0.0;
+    double hPhase_ = 1.0, hPhaseInc_ = 0.0;
     bool neckDeadSpotsEnabled_ = false;
     std::array<double, kNumBridgeCh> lastBridgeForce_{};
     bool enableBreakAngle_ = true;

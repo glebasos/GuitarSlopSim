@@ -339,7 +339,7 @@ void audioThreadMain() {
     auto reinitEngine = [&](double sr) {
         engineSampleRate = sr;
         engine.init(static_cast<pg::InstrumentType>(curInstrument), sr, pg::StringSolverType::ModalSav, &tuning);
-        engine.setHorizontalBridgeCoupling(curHBridge);
+        engine.setHorizontalBridgeCoupling(curHBridge, true);
         engine.setVirtualMicPreset(static_cast<pg::VirtualMicPreset>(curMicPreset));
         engine.setPickupSelector(static_cast<pg::ElectricPath::PickupSelector>(curPickup));
         engine.setElectricKnobs(curElecVol, curElecTone);

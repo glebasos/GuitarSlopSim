@@ -111,6 +111,10 @@ public:
         // (Carruth String Theory pp. 13-17; strongest on classical T(1,2) ~350-440 Hz)
         double rockCoupling = 0.0;
 
+        // In-plane energy-sink mode (Perry 2015 Ch. 5): exists only through the horizontal
+        // bridge coupling, so all of its saddle coupling scales with the coupling gain.
+        bool hSink = false;
+
         // Projected per-mic scalar radiation weights (computed from g00, g1 and mic positions):
         //   p_mic(t) ~ radAcc * a(t) + d/dt(radDip * a(t))
         double radAccL = 0.0, radDipL = 0.0;
@@ -288,11 +292,12 @@ public:
     // horizontalRocking = false follows Debut & Antunes (2020) Eq. 21b: the string polarization
     // parallel to the top sees a rigid saddle (Z_s(x_b) = 0). Set true to include in-plane
     // bridge-rocking modes (which also absorb in-plane energy on symmetric modes per Perry 2015).
+    // The in-plane modes are always built; setHorizontalCouplingGain() fades them in and out
+    // without rebuilding (allocation-free), and init only picks the starting gain (0 or 1).
     void init(InstrumentType type, double sampleRate, bool horizontalRocking = false) {
         type_ = type;
         fs_ = sampleRate;
         dt_ = 1.0 / sampleRate;
-        horizontalRocking_ = horizontalRocking;
         modes_.clear();
 
         // Bandlimited bilinear differentiator for far-field dipole pressure (1/c * d/dt):
@@ -475,30 +480,9 @@ public:
             const double eta = isDread ? md.etaDr : md.etaCl;
             const double dip = isDread ? md.dipDr : md.dipCl;
             const double rock = isDread ? md.rockDr : md.rockCl;
-            const double* sh = (horizontalRocking && md.hasH) ? md.shapeH : nullptr;
+            const double* sh = md.hasH ? md.shapeH : nullptr;
             addMode(md.f * freqScale, md.zetaPct * 0.01 * dampScale, md.m * massScale,
                     md.shape, sh, eta, dip, md.monoSign, md.dipDir, rock);
-        }
-
-        if (horizontalRocking) {
-            // Additional in-plane symmetric dipole energy-sink modes (Perry 2015 Ch. 5):
-            //   - T(1,2)_1 (~368 Hz, anti-phase with 2nd internal air mode, eta ~ 0.12, low monopole)
-            //   - Upper in-plane bridge-rocking sinks (860 Hz, 1120 Hz, eta ~ 0.03)
-            constexpr double rock[][4] = {
-                {368.0, 0.80, 1.35, 0.12},
-                {860.0, 0.90, 1.50, 0.03},
-                {1120.0, 1.05, 1.80, 0.03},
-            };
-            for (const auto& r : rock) {
-                double sv[6], sh[6];
-                for (int s = 0; s < kNumStrings; ++s) {
-                    double u = (s - 2.5) / 2.5;
-                    sv[s] = 0.16 * u;
-                    sh[s] = 1.0 - 0.16 * u * u;
-                }
-                addMode(r[0] * freqScale, r[1] * 0.01 * dampScale, r[2] * massScale,
-                        sv, sh, r[3], 0.90, -1.0, {0.10, 0.85, 0.50}, 0.0);
-            }
         }
 
         // Statistical extension above the measured band (0.9-6.2 kHz, 47 modes):
@@ -539,11 +523,68 @@ public:
             addMode(f, zeta, mass, sv, nullptr, etaHF, dipFracHF, mSign, dDir, 0.0);
         }
 
-        computeBridgeMobilityMatrix();
+        // Additional in-plane symmetric dipole energy-sink modes (Perry 2015 Ch. 5), kept last so
+        // the bank loops can stop short of them while the coupling is off:
+        //   - T(1,2)_1 (~368 Hz, anti-phase with 2nd internal air mode, eta ~ 0.12, low monopole)
+        //   - Upper in-plane bridge-rocking sinks (860 Hz, 1120 Hz, eta ~ 0.03)
+        nCore_ = static_cast<int>(modes_.size());
+        {
+            constexpr double rock[][4] = {
+                {368.0, 0.80, 1.35, 0.12},
+                {860.0, 0.90, 1.50, 0.03},
+                {1120.0, 1.05, 1.80, 0.03},
+            };
+            for (const auto& r : rock) {
+                double sv[6], sh[6];
+                for (int s = 0; s < kNumStrings; ++s) {
+                    double u = (s - 2.5) / 2.5;
+                    sv[s] = 0.16 * u;
+                    sh[s] = 1.0 - 0.16 * u * u;
+                }
+                const size_t before = modes_.size();
+                addMode(r[0] * freqScale, r[1] * 0.01 * dampScale, r[2] * massScale,
+                        sv, sh, r[3], 0.90, -1.0, {0.10, 0.85, 0.50}, 0.0);
+                if (modes_.size() > before) modes_.back().hSink = true;
+            }
+        }
+
+        computeBridgeMobilityParts();
         buildSoA();
         rebuildRadiationWeights();
+        hGain_ = -1.0;
+        setHorizontalCouplingGain(horizontalRocking ? 1.0 : 0.0);
         reset();
     }
+
+    // In-plane (horizontal) bridge coupling gain in [0, 1]: scales the H saddle shapes of the
+    // dipole modes and all saddle coupling of the in-plane sink modes. The modal state is
+    // untouched (energy lives in q, v, not in phi), so changing the gain between steps keeps the
+    // coupled system passive; at exactly 0 the H rows of G are exactly zero (6x6 fast path).
+    // Allocation-free: O(modes x channels), cheap enough to call every step of a glide.
+    void setHorizontalCouplingGain(double g) {
+        g = std::clamp(g, 0.0, 1.0);
+        if (g == hGain_) return;
+        hGain_ = g;
+        const double g2 = g * g;
+        for (int i = 0; i < kNumBridgeCh; ++i)
+            for (int j = 0; j < kNumBridgeCh; ++j)
+                G_[i][j] = G0_[i][j] + g * G1_[i][j] + g2 * G2_[i][j];
+        const int n = bank_.n;
+        bank_.nActive = 0;
+        for (int ch = 0; ch < kNumBridgeCh; ++ch) {
+            bool any = false;
+            double* dst = bank_.phiT[ch].data();
+            for (int i = 0; i < n; ++i) {
+                const double scale = (modes_[i].hSink || ch >= kNumStrings) ? g : 1.0;
+                dst[i] = modes_[i].phi[ch] * scale;
+                any |= (dst[i] != 0.0);
+            }
+            if (any) bank_.activeCh[bank_.nActive++] = ch;
+        }
+        if (g > 0.0) sinkRinging_ = true;
+        updateRunLength();
+    }
+    double horizontalCouplingGain() const { return hGain_; }
 
     // Reposition the two virtual microphones in 3D Perry coordinates (allocation-free).
     void setVirtualMics(Vec3 leftPos, Vec3 rightPos) {
@@ -559,7 +600,7 @@ public:
     }
 
     VirtualMicPreset micPreset() const { return micPreset_; }
-    bool isHorizontalRocking() const { return horizontalRocking_; }
+    bool isHorizontalRocking() const { return hGain_ > 0.0; }
     Vec3 micLeft() const { return micL_; }
     Vec3 micRight() const { return micR_; }
 
@@ -584,6 +625,8 @@ public:
         diffOutPrevL_ = diffOutPrevR_ = 0.0;
         hpStateL_ = hpStateR_ = 0.0;
         hpPrevL_ = hpPrevR_ = 0.0;
+        sinkRinging_ = hGain_ > 0.0;
+        updateRunLength();
     }
 
     // Read-only access to 12x12 symmetric positive semi-definite body mobility matrix G_B
@@ -599,7 +642,7 @@ public:
             vFree[ch] += lf_.phi[ch] * lf_.vFree[0];
         }
         // Modal bank (structure-of-arrays, only channels with a nonzero mode shape)
-        const int np = bank_.np;
+        const int np = bank_.npRun;
         double* vf = bank_.vFree.data();
         const double* v = bank_.v.data();
         const double* q = bank_.q.data();
@@ -641,7 +684,7 @@ public:
         // 2. Modal body bank: advance state and project 4-component multipole radiation
         double pAccL = 0.0, pDipL = 0.0, pAccR = 0.0, pDipR = 0.0;
         {
-            const int np = bank_.np;
+            const int np = bank_.npRun;
             double* fm = bank_.fm.data();
             std::fill(bank_.fm.begin(), bank_.fm.end(), 0.0);
             for (int c = 0; c < bank_.nActive; ++c) {
@@ -664,6 +707,19 @@ public:
             }
             msimd::dot2(fm, bank_.radAccL.data(), bank_.radDipL.data(), np, pAccL, pDipL);
             msimd::dot2(fm, bank_.radAccR.data(), bank_.radDipR.data(), np, pAccR, pDipR);
+
+            // Coupling faded out: the decoupled sink modes ring down on their own; once they are
+            // inaudible (< 1e-24 J), park them at rest and stop stepping them.
+            if (hGain_ == 0.0 && sinkRinging_) {
+                double eSink = 0.0;
+                for (int i = nCore_; i < bank_.n; ++i)
+                    eSink += 0.5 * modes_[i].mass * v[i] * v[i] + 0.5 * modes_[i].k * q[i] * q[i];
+                if (eSink < 1e-24) {
+                    for (int i = nCore_; i < bank_.n; ++i) q[i] = v[i] = 0.0;
+                    sinkRinging_ = false;
+                    updateRunLength();
+                }
+            }
         }
 
         // 3. Combine monopole + near-field dipole with far-field dipole (bandlimited d/dt)
@@ -712,30 +768,43 @@ public:
         // Approximate bridge effective mass of T(1,1)_2 (~0.080 kg classical, ~0.167 kg dreadnought)
         const double mT11 = (type_ == InstrumentType::AcousticDreadnought) ? 0.167 : 0.080;
         double sum = lf_.radSP / mT11;
-        for (const auto& m : modes_) sum += m.g00 / m.mass;
+        for (size_t i = 0; i < numModes(); ++i) sum += modes_[i].g00 / modes_[i].mass;
         return sum;
     }
 
     const LowFreqTriplet& lowFreqTriplet() const { return lf_; }
-    size_t numModes() const { return modes_.size(); }
+    // Modes coupled to the bridge right now (the in-plane sink modes only while the gain > 0)
+    size_t numModes() const { return hGain_ > 0.0 ? modes_.size() : static_cast<size_t>(nCore_); }
     const BodyMode& mode(size_t idx) const { return modes_[idx]; }
 
 private:
-    void computeBridgeMobilityMatrix() {
+    // G_B(g) = G0 + g G1 + g^2 G2, split by how many factors of the coupling gain g each entry
+    // carries: V-V of the dipole modes (and the LF triplet) none, V-H one, H-H two; every entry
+    // of an in-plane sink mode two.
+    void computeBridgeMobilityParts() {
         for (int i = 0; i < kNumBridgeCh; ++i)
             for (int j = 0; j < kNumBridgeCh; ++j)
-                G_[i][j] = 0.0;
+                G0_[i][j] = G1_[i][j] = G2_[i][j] = 0.0;
 
         double gLF = lf_.topMobility();
         for (int i = 0; i < kNumBridgeCh; ++i)
             for (int j = 0; j < kNumBridgeCh; ++j)
-                G_[i][j] += gLF * lf_.phi[i] * lf_.phi[j];
+                G0_[i][j] += gLF * lf_.phi[i] * lf_.phi[j];
 
         for (const auto& m : modes_) {
             for (int i = 0; i < kNumBridgeCh; ++i)
-                for (int j = 0; j < kNumBridgeCh; ++j)
-                    G_[i][j] += m.gamma * m.phi[i] * m.phi[j];
+                for (int j = 0; j < kNumBridgeCh; ++j) {
+                    const double e = m.gamma * m.phi[i] * m.phi[j];
+                    const int deg = m.hSink ? 2 : (i >= kNumStrings) + (j >= kNumStrings);
+                    (deg == 0 ? G0_ : deg == 1 ? G1_ : G2_)[i][j] += e;
+                }
         }
+    }
+
+    // Bank loops run over every mode while the sink modes are coupled or still ringing, else
+    // only up to the (4-padded) core modes.
+    void updateRunLength() {
+        bank_.npRun = sinkRinging_ ? bank_.np : std::min(bank_.np, (nCore_ + 3) & ~3);
     }
 
     // Project 4-component multipole vectors (g00, g1) onto Left and Right 3D virtual microphones
@@ -800,7 +869,7 @@ private:
     }
 
     struct Bank {
-        int n = 0, np = 0;
+        int n = 0, np = 0, npRun = 0;
         std::vector<double> aV, aQ, gamma;
         std::vector<double> radAccL, radDipL, radAccR, radDipR;
         std::vector<double> rock;
@@ -814,11 +883,14 @@ private:
     InstrumentType type_ = InstrumentType::ClassicalSpruce;
     double fs_ = 96000.0;
     double dt_ = 1.0 / 96000.0;
-    bool horizontalRocking_ = false;
+    double hGain_ = 0.0;     // in-plane bridge coupling gain (0 = rigid-H, 1 = full)
+    int nCore_ = 0;          // modes before the in-plane sink modes
+    bool sinkRinging_ = false;
     VirtualMicPreset micPreset_ = VirtualMicPreset::StudioStereo;
     LowFreqTriplet lf_{};
     std::vector<BodyMode> modes_;
     std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh> G_{};
+    std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh> G0_{}, G1_{}, G2_{};
 
     // 3D virtual microphones
     Vec3 micL_{0.45, -0.05, 0.24};

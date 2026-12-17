@@ -158,8 +158,9 @@ struct PluginInstance {
         if (changed(kParamWheelMode, p(kParamWheelMode)))
             perf.setPitchWheelMode(static_cast<pg::PitchWheelMode>(roundIdx(p(kParamWheelMode), 0, 2)));
         if (changed(kParamVibRateHz, p(kParamVibRateHz), 1e-4)) perf.setVibratoRate(p(kParamVibRateHz));
+        const bool hBridgeFresh = applied[kParamHBridge] < -1e8; // right after engine.init: snap, don't glide
         if (changed(kParamHBridge, p(kParamHBridge)))
-            engine.setHorizontalBridgeCoupling(roundIdx(p(kParamHBridge), 0, 1) != 0);
+            engine.setHorizontalBridgeCoupling(roundIdx(p(kParamHBridge), 0, 1) != 0, hBridgeFresh);
         if (changed(kParamMicPreset, p(kParamMicPreset)))
             engine.setVirtualMicPreset(static_cast<pg::VirtualMicPreset>(roundIdx(p(kParamMicPreset), 0, pg::kNumVirtualMicPresets - 1)));
         if (changed(kParamTrebleBleed, p(kParamTrebleBleed), 1e-2))
