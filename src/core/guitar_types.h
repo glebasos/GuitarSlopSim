@@ -11,16 +11,41 @@ namespace pg {
 
 constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr double kTwoPi = 2.0 * kPi;
-constexpr int kNumStrings = 6;
+constexpr int kMaxStrings = 12; // physical strings (a 12-string is 6 courses x 2)
+constexpr int kStdStrings = 6;  // the standard guitar layout of the calibrated string sets
 constexpr int kNumFrets = 22;
 
+// New instruments are appended (plugin state and automation store the index).
 enum class InstrumentType {
     ClassicalSpruce,
     ClassicalCedar,
     AcousticDreadnought,
     ElectricStrat,
-    ElectricLesPaulPAF
+    ElectricLesPaulPAF,
+    ElectricBass4,      // 34" Jazz-style 4-string bass (E1 A1 D2 G2, .045-.105)
+    ElectricBass5,      // 34" 5-string bass (B0 E1 A1 D2 G2, .045-.130)
+    Electric7String,    // 25.5" 7-string, humbuckers (B1 E2 A2 D3 G3 B3 E4)
+    Electric8String,    // 27" 8-string, humbuckers (F#1 B1 E2 A2 D3 G3 B3 E4)
+    Acoustic12String,   // dreadnought body, 6 courses: octave pairs on E A D G, unison B E
+    Count
 };
+constexpr int kNumInstruments = static_cast<int>(InstrumentType::Count);
+
+inline const char* instrumentName(InstrumentType t) {
+    static const char* const kNames[kNumInstruments] = {
+        "Classical Spruce", "Classical Cedar", "Acoustic Dreadnought", "Clean Strat", "Clean Les Paul PAF",
+        "Electric Bass 4", "Electric Bass 5", "Electric 7-String", "Electric 8-String", "Acoustic 12-String"};
+    const int i = static_cast<int>(t);
+    return (i >= 0 && i < kNumInstruments) ? kNames[i] : "?";
+}
+inline bool isElectricInstrument(InstrumentType t) {
+    return t == InstrumentType::ElectricStrat || t == InstrumentType::ElectricLesPaulPAF ||
+           t == InstrumentType::ElectricBass4 || t == InstrumentType::ElectricBass5 ||
+           t == InstrumentType::Electric7String || t == InstrumentType::Electric8String;
+}
+inline bool isBassInstrument(InstrumentType t) {
+    return t == InstrumentType::ElectricBass4 || t == InstrumentType::ElectricBass5;
+}
 
 enum class StringSolverType {
     FdtdSav,
@@ -67,6 +92,7 @@ struct StringParams {
     double axialStiffness = 0.0;    // EA (N)
     bool isWound = false;
     bool isNylon = false;
+    bool fretless = false;       // no fret crowns: the board itself is the barrier (roadmap 2.2)
 
     // Woodhouse (2004) / Debut & Antunes (2020) Eq. 49 3-parameter physical loss:
     // zeta_m = 0.5 * (T0*(etaF + etaA/omega_m) + etaB*EI*p_m^2) / (T0 + EI*p_m^2)
@@ -92,6 +118,11 @@ struct StringParams {
     double fretboardRadius = 0.0;  // Cylindrical fretboard radius R_fb (m); 0 = flat (classical)
     double nutToPostLength = 0.08; // String length from nut to tuning post L_nut (m)
     double tailLength = 0.05;      // String length from saddle to anchor L_tail (m)
+    // Intonation setback of the saddle behind the nominal scale (m): frets are laid out on
+    // the scale (length - saddleSetback), the string vibrates over the full length. 0 for the
+    // guitar presets; the bass presets use it as real basses do (thick, stiff wound strings
+    // fret sharp).
+    double saddleSetback = 0.0;
     double fretSlip = 0.5;         // eta_slip: 1 = frictionless over fret/nut, 0 = pinned at the fret
     double windingPitch = 0.0;     // Helical wrap-wire pitch p_w (m); 0 = plain string (no squeak)
 
@@ -140,12 +171,12 @@ struct StringParams {
     }
     double fretPosition(int fret) const {
         if (fret <= 0) return 0.0;
-        return length * (1.0 - std::pow(2.0, -static_cast<double>(fret) / 12.0));
+        return (length - saddleSetback) * (1.0 - std::pow(2.0, -static_cast<double>(fret) / 12.0));
     }
     // Continuous fret coordinate (fractional frets) -> position along the string
     double fretPositionF(double fret) const {
         if (fret <= 0.0) return 0.0;
-        return length * (1.0 - std::pow(2.0, -fret / 12.0));
+        return (length - saddleSetback) * (1.0 - std::pow(2.0, -fret / 12.0));
     }
     // Stopping-finger pad position: just nut-side of the fret crown
     double padPosition(int fret) const {
@@ -167,6 +198,8 @@ struct StringParams {
         // Linear action slope from nut to bridge
         double t = std::clamp(x / length, 0.0, 1.0);
         double crownLine = -(nutAction + 2.0 * t * (actionAt12th - nutAction));
+        // Fretless: the action is measured to the (smooth) board itself
+        if (fretless) return crownLine;
         double woodLine = crownLine - fretCrownHeight;
         // Check proximity to each fret crown (smooth raised-cosine bump)
         double h = woodLine;
@@ -188,7 +221,7 @@ inline double midiToHz(int midiNote) {
 }
 
 // Calibrated Electric Steel .010-.046 (D'Addario EXL110, 25.5" scale)
-inline std::array<StringParams, kNumStrings> makeElectricSteelSet() {
+inline std::array<StringParams, kStdStrings> makeElectricSteelSet() {
     struct Spec {
         const char* name; int midi; double mu; double coreDiaMm; bool wound;
         double wrapMm;   // wrap-wire pitch p_w = (d_outer - d_core) / 2
@@ -202,8 +235,8 @@ inline std::array<StringParams, kNumStrings> makeElectricSteelSet() {
         {"B3 (.013p)", 59, 0.673e-3, 0.330, false, 0.0, 0.138},
         {"E4 (.010p)", 64, 0.398e-3, 0.254, false, 0.0, 0.160},
     };
-    std::array<StringParams, kNumStrings> set{};
-    for (int i = 0; i < kNumStrings; ++i) {
+    std::array<StringParams, kStdStrings> set{};
+    for (int i = 0; i < kStdStrings; ++i) {
         auto& s = set[i];
         s.name = specs[i].name;
         s.midiNoteOpen = specs[i].midi;
@@ -230,7 +263,7 @@ inline std::array<StringParams, kNumStrings> makeElectricSteelSet() {
 }
 
 // Calibrated Acoustic Steel .012-.053 Phosphor Bronze (25.4" scale)
-inline std::array<StringParams, kNumStrings> makeAcousticSteelSet() {
+inline std::array<StringParams, kStdStrings> makeAcousticSteelSet() {
     struct Spec {
         const char* name; int midi; double mu; double coreDiaMm; bool wound;
     };
@@ -244,8 +277,8 @@ inline std::array<StringParams, kNumStrings> makeAcousticSteelSet() {
     };
     // Outer gauges (inch) for the wrap pitch p_w = (d_outer - d_core) / 2
     constexpr double outerInch[6] = {0.053, 0.042, 0.032, 0.024, 0.016, 0.012};
-    std::array<StringParams, kNumStrings> set{};
-    for (int i = 0; i < kNumStrings; ++i) {
+    std::array<StringParams, kStdStrings> set{};
+    for (int i = 0; i < kStdStrings; ++i) {
         auto& s = set[i];
         s.name = specs[i].name;
         s.midiNoteOpen = specs[i].midi;
@@ -276,7 +309,7 @@ inline std::array<StringParams, kNumStrings> makeAcousticSteelSet() {
 }
 
 // Calibrated Classical Nylon Normal-High Tension (650 mm scale)
-inline std::array<StringParams, kNumStrings> makeClassicalNylonSet() {
+inline std::array<StringParams, kStdStrings> makeClassicalNylonSet() {
     struct Spec {
         const char* name; int midi; double mu; double diaMm; double ea; double ei; bool wound;
     };
@@ -290,8 +323,8 @@ inline std::array<StringParams, kNumStrings> makeClassicalNylonSet() {
         {"B3 (Nylon Plain)", 59, 0.59e-3, 0.81, 3442.0, 9.51e-5, false},
         {"E4 (Nylon Plain)", 64, 0.45e-3, 0.71, 4432.0, 5.61e-5, false},
     };
-    std::array<StringParams, kNumStrings> set{};
-    for (int i = 0; i < kNumStrings; ++i) {
+    std::array<StringParams, kStdStrings> set{};
+    for (int i = 0; i < kStdStrings; ++i) {
         auto& s = set[i];
         s.name = specs[i].name;
         s.midiNoteOpen = specs[i].midi;
@@ -321,5 +354,230 @@ inline std::array<StringParams, kNumStrings> makeClassicalNylonSet() {
     }
     return set;
 }
+
+// ------------------------------------------------------------------------------------------
+// Variable string layouts (roadmap 2.2). Gauges are standard catalogue sets; linear densities
+// are computed from the gauges: plain steel rho = 7850 kg/m^3; round-wound mu ~ k d^2 kg/m with d
+// in inches, k = 4.1 (phosphor bronze: the calibrated acoustic set above to 2%), 4.0 (electric
+// nickel: the EXL110 set to 3%), 3.1 (long-scale bass, from EXL170 catalogue tensions, +-10%).
+// Hand-set from catalogue data, not measured.
+
+// Plain steel string of gauge g (inches)
+inline double plainSteelMu(double gaugeInch) {
+    const double r = 0.5 * gaugeInch * 25.4e-3;
+    return 7850.0 * kPi * r * r;
+}
+// Round-wound steel/nickel string of outer gauge g (inches); k as above
+inline double woundSteelMu(double gaugeInch, double k = 4.1) { return k * gaugeInch * gaugeInch; }
+
+struct StringSpec {
+    const char* name;
+    int midi;
+    double gaugeInch;
+    bool wound;
+    double coreInch;   // core wire diameter (wound) / gauge (plain)
+};
+
+// Fill one steel string from a catalogue spec (electric/acoustic steel loss model)
+inline StringParams makeSteelString(const StringSpec& sp, double scaleM, double action12, double nutAction,
+                                    bool acoustic, double centsDetune = 0.0, double woundK = 0.0) {
+    StringParams s;
+    s.name = sp.name;
+    s.midiNoteOpen = sp.midi;
+    s.f0 = midiToHz(sp.midi) * std::pow(2.0, centsDetune / 1200.0);
+    s.length = scaleM;
+    if (woundK <= 0.0) woundK = acoustic ? 4.1 : 4.0;
+    s.linearDensity = sp.wound ? woundSteelMu(sp.gaugeInch, woundK) : plainSteelMu(sp.gaugeInch);
+    s.youngsModulus = 200.0e9;
+    s.coreRadius = 0.5 * 25.4e-3 * (sp.wound ? sp.coreInch : sp.gaugeInch);
+    s.isWound = sp.wound;
+    s.isNylon = false;
+    s.etaF = sp.wound ? (acoustic ? 2.8e-4 : 2.4e-4) : (acoustic ? 1.7e-4 : 1.5e-4);
+    s.etaA = acoustic ? 0.95 : 0.85;
+    s.etaB = sp.wound ? (acoustic ? 4.0e-3 : 3.5e-3) : (acoustic ? 2.0e-3 : 1.8e-3);
+    s.actionAt12th = action12;
+    s.nutAction = nutAction;
+    s.breakAngleRad = acoustic ? 0.56 : 0.35;
+    s.saddleHeightM = acoustic ? 0.011 : 0.010;
+    s.windingPitch = sp.wound ? 0.5 * 25.4e-3 * (sp.gaugeInch - sp.coreInch) : 0.0;
+    s.nutToPostLength = 0.08;
+    s.tailLength = acoustic ? 0.03 : 0.06;
+    s.fretboardRadius = acoustic ? 0.4064 : 0.3048;
+    s.maxBendSemitones = sp.gaugeInch > 0.06 ? 2.0 : 4.0; // bass strings: smaller bend range
+    s.calibrate();
+    return s;
+}
+
+// Physical string layout of an instrument: strings (low string first), and the courses the
+// player sees (a 12-string pairs strings; everything else has one string per course).
+struct StringLayout {
+    std::array<StringParams, kMaxStrings> strings{};
+    int numStrings = kStdStrings;
+    int numCourses = kStdStrings;
+    std::array<std::array<int, 2>, kMaxStrings> course{}; // physical strings of course c
+    std::array<int, kMaxStrings> courseSize{};
+    // Bridge position of each physical string in "6-string index units" (0 = low E saddle,
+    // 5 = high E saddle): where the body's measured 6-point saddle shapes are sampled.
+    std::array<double, kMaxStrings> bridgePos{};
+
+    void singleCourses() {
+        numCourses = numStrings;
+        for (int c = 0; c < numStrings; ++c) { course[c] = {c, -1}; courseSize[c] = 1; }
+        for (int s = 0; s < numStrings; ++s)
+            bridgePos[s] = (numStrings > 1) ? (kStdStrings - 1) * static_cast<double>(s) / (numStrings - 1) : 0.0;
+    }
+};
+
+// 34" long-scale electric bass (Jazz-style), 4 or 5 strings. Long-scale nickel round-wound
+// .045-.105 (+ .130 B). Core diameters give open-string inharmonicity B ~ 2.5e-4 on the E
+// (thicker cores fret far sharper than real basses do). Saddles are set back for intonation
+// as on a real bass (12 mm B .. 4.5 mm G; with them frets 3-17 of the E land within ~10 cents).
+// Bends limited to 2 semitones. Hand-set, not measured.
+inline StringLayout makeBassLayout(int numStrings) {
+    static constexpr StringSpec k5[5] = {
+        {"B0 (.130w)", 23, 0.130, true, 0.036},
+        {"E1 (.105w)", 28, 0.105, true, 0.030},
+        {"A1 (.085w)", 33, 0.085, true, 0.026},
+        {"D2 (.065w)", 38, 0.065, true, 0.022},
+        {"G2 (.045w)", 43, 0.045, true, 0.018},
+    };
+    static constexpr double kSetback[5] = {12.0e-3, 10.0e-3, 8.0e-3, 6.0e-3, 4.5e-3};
+    static constexpr double kAction12[5] = {2.3e-3, 2.2e-3, 2.1e-3, 2.0e-3, 1.9e-3};
+    StringLayout lay;
+    lay.numStrings = (numStrings >= 5) ? 5 : 4;
+    const int first = (lay.numStrings == 5) ? 0 : 1;
+    for (int i = 0; i < lay.numStrings; ++i) {
+        const auto& sp = k5[first + i];
+        StringParams s = makeSteelString(sp, 0.8636 + kSetback[first + i], kAction12[first + i], 0.60e-3, false, 0.0, 3.1);
+        s.saddleSetback = kSetback[first + i];
+        s.etaF = 3.0e-4;       // heavier nickel wrap: a little more internal friction
+        s.etaA = 0.70;         // relatively less air drag on the thick strings
+        s.etaB = 5.0e-3;
+        s.fretboardRadius = 0.3048;
+        s.tailLength = 0.05;
+        s.nutToPostLength = 0.06 + 0.035 * i; // 4-in-line headstock
+        s.calibrate();
+        lay.strings[i] = s;
+    }
+    lay.singleCourses();
+    return lay;
+}
+
+// Extended-range electric (humbuckers): 7-string 25.5" (B1 ..) or 8-string 27" (F#1 B1 ..)
+inline StringLayout makeExtendedLayout(int numStrings) {
+    static constexpr StringSpec k8[8] = {
+        {"F#1 (.074w)", 30, 0.074, true, 0.026},
+        {"B1 (.059w)", 35, 0.059, true, 0.022},
+        {"E2 (.046w)", 40, 0.046, true, 0.016},
+        {"A2 (.036w)", 45, 0.036, true, 0.014},
+        {"D3 (.026w)", 50, 0.026, true, 0.012},
+        {"G3 (.017p)", 55, 0.017, false, 0.017},
+        {"B3 (.013p)", 59, 0.013, false, 0.013},
+        {"E4 (.010p)", 64, 0.010, false, 0.010},
+    };
+    StringLayout lay;
+    lay.numStrings = (numStrings >= 8) ? 8 : 7;
+    const int first = 8 - lay.numStrings;
+    const double scale = (lay.numStrings == 8) ? 0.6858 : 0.6477;
+    for (int i = 0; i < lay.numStrings; ++i) {
+        StringParams s = makeSteelString(k8[first + i], scale, 2.0e-3 - 0.06e-3 * i, 0.45e-3, false);
+        s.nutToPostLength = 0.05 + 0.022 * i;
+        s.fretboardRadius = 0.4064; // flatter 16" radius on wide extended-range necks
+        s.calibrate();
+        lay.strings[i] = s;
+    }
+    lay.singleCourses();
+    return lay;
+}
+
+// 12-string acoustic (light 12-string set .010-.047): octave string first (bass side) on the
+// E A D G courses, unison pairs on B and E. The second string of each pair sits +1.5 cents
+// (a typical setup offset: the slight mistuning is part of the 12-string chorus).
+inline StringLayout makeTwelveStringLayout() {
+    static constexpr StringSpec k[12] = {
+        {"E3 (.027w oct)", 52, 0.027, true, 0.012}, {"E2 (.047w)", 40, 0.047, true, 0.016},
+        {"A3 (.018p oct)", 57, 0.018, false, 0.018}, {"A2 (.039w)", 45, 0.039, true, 0.014},
+        {"D4 (.012p oct)", 62, 0.012, false, 0.012}, {"D3 (.030w)", 50, 0.030, true, 0.013},
+        {"G4 (.008p oct)", 67, 0.008, false, 0.008}, {"G3 (.023w)", 55, 0.023, true, 0.012},
+        {"B3 (.014p)", 59, 0.014, false, 0.014},      {"B3 (.014p)", 59, 0.014, false, 0.014},
+        {"E4 (.010p)", 64, 0.010, false, 0.010},      {"E4 (.010p)", 64, 0.010, false, 0.010},
+    };
+    StringLayout lay;
+    lay.numStrings = 12;
+    lay.numCourses = 6;
+    for (int c = 0; c < 6; ++c) {
+        for (int j = 0; j < 2; ++j) {
+            const int idx = 2 * c + j;
+            lay.strings[idx] = makeSteelString(k[idx], 0.645, 2.6e-3 - 0.12e-3 * c, 0.55e-3, true, j == 1 ? 1.5 : 0.0);
+            lay.bridgePos[idx] = std::clamp(c + (j == 0 ? -0.18 : 0.18), 0.0, 5.0);
+        }
+        // The fundamental string carries the course's name and pitch: octave courses list the
+        // octave string first physically, so the course's primary is the lower one.
+        const bool octave = lay.strings[2 * c].midiNoteOpen != lay.strings[2 * c + 1].midiNoteOpen;
+        lay.course[c] = octave ? std::array<int, 2>{2 * c + 1, 2 * c} : std::array<int, 2>{2 * c, 2 * c + 1};
+        lay.courseSize[c] = 2;
+    }
+    return lay;
+}
+
+// Player-facing courses of an instrument preset (without building its strings)
+inline int instrumentNumCoursesHint(InstrumentType t) {
+    switch (t) {
+    case InstrumentType::ElectricBass4: return 4;
+    case InstrumentType::ElectricBass5: return 5;
+    case InstrumentType::Electric7String: return 7;
+    case InstrumentType::Electric8String: return 8;
+    default: return 6;
+    }
+}
+
+// The physical strings and player-facing courses of each instrument preset (roadmap 2.2)
+inline StringLayout makeStringLayout(InstrumentType instrument) {
+    StringLayout lay;
+    auto six = [&](const std::array<StringParams, kStdStrings>& set) {
+        lay.numStrings = kStdStrings;
+        for (int s = 0; s < kStdStrings; ++s) lay.strings[s] = set[s];
+        lay.singleCourses();
+    };
+    switch (instrument) {
+    case InstrumentType::ClassicalSpruce:
+    case InstrumentType::ClassicalCedar: six(makeClassicalNylonSet()); break;
+    case InstrumentType::AcousticDreadnought: six(makeAcousticSteelSet()); break;
+    case InstrumentType::ElectricBass4: lay = makeBassLayout(4); break;
+    case InstrumentType::ElectricBass5: lay = makeBassLayout(5); break;
+    case InstrumentType::Electric7String: lay = makeExtendedLayout(7); break;
+    case InstrumentType::Electric8String: lay = makeExtendedLayout(8); break;
+    case InstrumentType::Acoustic12String: lay = makeTwelveStringLayout(); break;
+    default: six(makeElectricSteelSet()); break;
+    }
+    // Les Paul: 12" fretboard radius, 3+3 headstock
+    if (instrument == InstrumentType::ElectricLesPaulPAF)
+        for (int s = 0; s < lay.numStrings; ++s) { lay.strings[s].fretboardRadius = 0.3048; lay.strings[s].nutToPostLength = 0.08; }
+    return lay;
+}
+
+// Deep instrument build ("Guitar Builder", roadmap 2.4). Applied by GuitarEngine::init on top of
+// the instrument preset; 0 keeps the preset value. Tensions are recalibrated so every string
+// still lands on its note.
+struct BuildOverrides {
+    double scaleLength = 0.0;                  // m, nut to (compensated) saddle; setbacks are kept
+    std::array<double, kMaxStrings> gauge{};   // per course: core radius x g (density x g^2, EI x g^4)
+    double actionAt12th = 0.0;                 // m, average 12th-fret action (per-string profile kept)
+    double nutAction = 0.0;                    // m
+    double fretCrownHeight = 0.0;              // m
+    // electric
+    double pickupPos[3] = {0.0, 0.0, 0.0};     // x / L of the bridge, middle and neck pickups
+    double pickupHeight[3] = {0.0, 0.0, 0.0};  // resting string-to-pole distance z0 (m)
+    double coilL = 0.0, coilR = 0.0, coilC = 0.0; // H, Ohm, F
+    double volPot = 0.0, tonePot = 0.0, toneCap = 0.0; // Ohm, Ohm, F
+
+    bool any() const {
+        bool a = scaleLength > 0.0 || actionAt12th > 0.0 || nutAction > 0.0 || fretCrownHeight > 0.0 ||
+                 coilL > 0.0 || coilR > 0.0 || coilC > 0.0 || volPot > 0.0 || tonePot > 0.0 || toneCap > 0.0;
+        for (double g : gauge) a = a || (g > 0.0 && g != 1.0);
+        for (int i = 0; i < 3; ++i) a = a || pickupPos[i] > 0.0 || pickupHeight[i] > 0.0;
+        return a;
+    }
+};
 
 } // namespace pg

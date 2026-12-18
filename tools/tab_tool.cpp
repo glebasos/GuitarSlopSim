@@ -2,7 +2,7 @@
 // physical engine.
 //   physguitar_tabtool scan <dir>                     parse every file, print a summary line each
 //   physguitar_tabtool info <file>                    tracks, tunings, bars, tempo
-//   physguitar_tabtool render <file> <out.wav> [--track N] [--seconds S] [--instrument 0-4]
+//   physguitar_tabtool render <file> <out.wav> [--track N] [--seconds S] [--instrument 0-9]
 
 #include "core/wav_writer.h"
 #include "tab/gp_reader.h"
@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -139,8 +140,14 @@ int render(const fs::path& file, const fs::path& outWav, int track, double secon
                 counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], tab.curves.size());
 
     const int fs = 48000;
-    pg::GuitarEngine engine;
-    engine.init(static_cast<pg::InstrumentType>(std::clamp(instrument, 0, 4)), fs, pg::StringSolverType::ModalSav, &tab.engineTuning);
+    auto enginePtr = std::make_unique<pg::GuitarEngine>(); // large: keep it off the 1 MB stack
+    pg::GuitarEngine& engine = *enginePtr;
+    // 4/5/7/8-string tracks need their native instrument; 6-string tracks play on the chosen one
+    pg::InstrumentType inst = static_cast<pg::InstrumentType>(std::clamp(instrument, 0, pg::kNumInstruments - 1));
+    if (tab.nativeInstrument != pg::InstrumentType::Count) inst = tab.nativeInstrument;
+    else if (pg::instrumentNumCoursesHint(inst) != 6) inst = pg::InstrumentType::ElectricStrat;
+    std::printf("instrument: %s\n", pg::instrumentName(inst));
+    engine.init(inst, fs, pg::StringSolverType::ModalSav, &tab.engineTuning);
     TabPlayer player;
     player.init(fs);
     player.setTab(engine, &tab);

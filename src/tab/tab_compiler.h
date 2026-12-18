@@ -49,7 +49,7 @@ struct Action {
     int32_t idx = -1;
     float a = 0.0f;
     Op op = Op::Fret;
-    int8_t s = 0;          // engine string 0 (low E) .. 5
+    int8_t s = 0;          // engine course 0 (lowest) .. engineCourses - 1
     int8_t fret = 0;
     uint8_t style = 0;     // PluckStyle
     uint8_t flag = 0;
@@ -117,7 +117,13 @@ struct CompiledTab {
     bool legacyEncoding = false;
     int trackIndex = 0, stringRows = 6;
     // engine set-up
-    std::array<int, kNumStrings> engineTuning{40, 45, 50, 55, 59, 64};
+    // Open note per engine course, low course first (entries past engineCourses are 0)
+    std::array<int, kMaxStrings> engineTuning{40, 45, 50, 55, 59, 64};
+    int engineCourses = 6;
+    // The instrument a native layout needs (roadmap 2.2): 4/5-string tracks play on the electric
+    // bass, 7/8-string tracks on the extended-range electrics. InstrumentType::Count = any
+    // 6-string preset (the player's choice).
+    InstrumentType nativeInstrument = InstrumentType::Count;
     bool retuned = false, remapped = false;
     int unplayableNotes = 0;
     // performance
@@ -160,7 +166,11 @@ private:
     }
 };
 
-struct CompileOptions {};
+struct CompileOptions {
+    // Play 4-, 5-, 7- and 8-string tracks on the matching native instrument instead of folding
+    // them by pitch onto a 6-string guitar
+    bool nativeLayouts = true;
+};
 
 // Tracks worth offering in a player: not drums, 3..10 strings, with at least one note
 inline std::vector<int> playableTracks(const Song& song) {
@@ -314,17 +324,34 @@ private:
     // ------------------------------------------------------------------ string mapping
     void setupMapping() {
         const int n = tr_.stringCount();
-        static constexpr int kStd[kNumStrings] = {40, 45, 50, 55, 59, 64};
-        bool direct = (n == 6);
+        // Engine layout: a native instrument for 4/5/7/8 strings, else the 6-string guitar
+        InstrumentType native = InstrumentType::Count;
+        if (opt_.nativeLayouts) {
+            if (n == 4) native = InstrumentType::ElectricBass4;
+            else if (n == 5) native = InstrumentType::ElectricBass5;
+            else if (n == 7) native = InstrumentType::Electric7String;
+            else if (n == 8) native = InstrumentType::Electric8String;
+        }
+        int kStd[kMaxStrings] = {40, 45, 50, 55, 59, 64};
+        int nE = kStdStrings;
+        if (native != InstrumentType::Count) {
+            const StringLayout lay = makeStringLayout(native);
+            nE = lay.numCourses;
+            for (int e = 0; e < nE; ++e) kStd[e] = lay.strings[lay.course[e][0]].midiNoteOpen;
+        }
+        out_.nativeInstrument = native;
+        out_.engineCourses = nE;
+        bool direct = (n == nE);
         if (direct) {
-            for (int e = 0; e < 6; ++e) {
-                const int open = tr_.tuning[5 - e];
+            for (int e = 0; e < nE; ++e) {
+                const int open = tr_.tuning[nE - 1 - e];
                 if (open < kStd[e] - 7 || open > kStd[e] + 4) direct = false;
             }
         }
         direct_ = direct;
-        for (int e = 0; e < 6; ++e) out_.engineTuning[e] = direct ? tr_.tuning[5 - e] : kStd[e];
-        for (int e = 0; e < 6; ++e) if (out_.engineTuning[e] != kStd[e]) out_.retuned = true;
+        out_.engineTuning.fill(0);
+        for (int e = 0; e < nE; ++e) out_.engineTuning[e] = direct ? tr_.tuning[nE - 1 - e] : kStd[e];
+        for (int e = 0; e < nE; ++e) if (out_.engineTuning[e] != kStd[e]) out_.retuned = true;
         out_.remapped = !direct;
         std::string t;
         for (int i = n - 1; i >= 0; --i) t += midiNoteName(tr_.tuning[i]) + (i ? " " : "");
@@ -337,20 +364,21 @@ private:
         if (stringNum < 1 || stringNum > n) return false;
         int pitch = tr_.tuning[stringNum - 1] + tr_.capo + fret;
         const int hint = fret + tr_.capo;
+        const int nE = out_.engineCourses;
         if (direct_) {
-            eS = 6 - stringNum;
+            eS = nE - stringNum;
             eF = hint;
             if (eF >= 0 && eF <= kNumFrets) return true;
         }
         while (pitch < out_.engineTuning[0]) pitch += 12;
-        while (pitch > out_.engineTuning[5] + kNumFrets) pitch -= 12;
-        const int pref = (n >= 6) ? 6 - stringNum : n - stringNum;
-        if (pref >= 0 && pref < 6) {
+        while (pitch > out_.engineTuning[nE - 1] + kNumFrets) pitch -= 12;
+        const int pref = (n >= nE) ? nE - stringNum : n - stringNum;
+        if (pref >= 0 && pref < nE) {
             const int f = pitch - out_.engineTuning[pref];
             if (f >= 0 && f <= kNumFrets) { eS = pref; eF = f; return true; }
         }
         int best = -1, bestCost = 1 << 30, bestF = 0;
-        for (int e = 0; e < 6; ++e) {
+        for (int e = 0; e < nE; ++e) {
             const int f = pitch - out_.engineTuning[e];
             if (f < 0 || f > kNumFrets) continue;
             const int cost = std::abs(f - hint) + std::abs(e - pref) * 2;
@@ -585,7 +613,7 @@ private:
     // ------------------------------------------------------------------ per-string resolution
     void resolveStrings() {
         std::stable_sort(insts_.begin(), insts_.end(), [](const Inst& a, const Inst& b) { return a.t0 < b.t0; });
-        std::array<int, kNumStrings> last;
+        std::array<int, kMaxStrings> last;
         last.fill(-1);
         for (int i = 0; i < static_cast<int>(insts_.size()); ++i) {
             Inst& cur = insts_[i];
@@ -718,7 +746,7 @@ private:
         // next sounding instance on the same string, for releases and slides
         std::vector<int> next(insts_.size(), -1);
         {
-            std::array<int, kNumStrings> lastIdx;
+            std::array<int, kMaxStrings> lastIdx;
             lastIdx.fill(-1);
             for (int i = 0; i < static_cast<int>(insts_.size()); ++i) {
                 if (insts_[i].merged) continue;

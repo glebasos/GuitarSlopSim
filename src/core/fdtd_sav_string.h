@@ -142,6 +142,17 @@ public:
         for (int i = 0; i < N_; ++i) barrierB_[i] = p_.actionLine((i + 1) * h_) + crownProfile_[i];
         art_.setActionHeights(nutAction, actionAt12th);
     }
+    // Fretless board on/off (roadmap 2.2): re-derive the barrier profile; allocation-free
+    void setFretless(bool on) {
+        if (p_.fretless == on) return;
+        p_.fretless = on;
+        for (int i = 0; i < N_; ++i) {
+            const double x = (i + 1) * h_;
+            barrierB_[i] = p_.barrierHeight(x);
+            crownProfile_[i] = barrierB_[i] - p_.actionLine(x);
+        }
+        art_.setFretless(on);
+    }
     double contactEnergy() const { return contactEnergy_; } // accumulated barrier potential (J*steps)
     StringArticulation& articulation() { return art_; }
     const StringArticulation& articulation() const { return art_; }

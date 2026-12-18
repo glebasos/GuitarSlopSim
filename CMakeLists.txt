@@ -32,6 +32,18 @@ target_link_libraries(physguitar_tests PRIVATE physguitar_core)
 add_executable(physguitar_technique_tests tests/test_techniques.cpp)
 target_link_libraries(physguitar_technique_tests PRIVATE physguitar_core)
 
+# DSP verification: partitioned convolver, user IR slot, WAV I/O, mic/piezo filter design
+add_executable(physguitar_dsp_tests tests/test_dsp.cpp)
+target_link_libraries(physguitar_dsp_tests PRIVATE physguitar_core)
+
+# Feature tests: strum mode & chord voicing, string counts / bass / fretless, presets, visualizer
+add_executable(physguitar_feature_tests tests/test_features.cpp)
+target_link_libraries(physguitar_feature_tests PRIVATE physguitar_core)
+
+# Offline mic/piezo transfer-filter designer for the acoustic user IR slot
+add_executable(physguitar_irtool tools/ir_tool.cpp)
+target_link_libraries(physguitar_irtool PRIVATE physguitar_core)
+
 # Headless audio showcase renderer
 add_executable(physguitar_render tools/render_demos.cpp)
 target_link_libraries(physguitar_render PRIVATE physguitar_core)

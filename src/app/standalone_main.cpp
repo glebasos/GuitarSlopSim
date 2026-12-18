@@ -23,7 +23,10 @@ using std::min;
 #include <gdiplus.h>
 
 #include "core/guitar_engine.h"
+#include "core/guitar_preset.h"
 #include "core/performance_layer.h"
+#include "core/string_vis.h"
+#include "core/triple_buffer.h"
 #include "tab/gp_reader.h"
 #include "tab/tab_compiler.h"
 #include "tab/tab_player.h"
@@ -80,14 +83,18 @@ enum class CmdType : uint8_t {
     SetPlayMode,
     RawMidi,   // a = status byte (with channel), b = data1, y = data2
     ResetAll,
-    TabLoad,   // ptr = const CompiledTab* (or nullptr), a = autoplay, x = start time
+    TabLoad,   // ptr = const CompiledTab* (or nullptr), a = autoplay, x = start time, b = instrument (-1 keep)
     TabPlay,
     TabPause,
     TabStop,
     TabSeek,   // x = song seconds
     TabSpeed,  // x = playback speed factor
     TabLoop,   // loop = LoopSettings, a = resetProgress
-    TabResetTrainer
+    TabResetTrainer,
+    ApplyPreset,   // ptr = const pg::GuitarPreset* (kept alive by gApp)
+    SetFretless,   // a = 0/1
+    SetStrum,      // x = strum speed (ms), a = alternate down/up
+    SetBodyOutput  // a = pg::BodyOutputMode (acoustic: modal radiation or piezo through the user IR)
 };
 
 struct AudioCmd {
@@ -155,7 +162,19 @@ struct AppState {
     std::atomic<double> cpuPct{0.0};
     std::atomic<double> masterPeak{0.0};
     std::atomic<int> playModeVis{0};   // performance-layer mode (also changed by MIDI keyswitches)
-    std::atomic<double> stringEnergyVis[6]{};
+    std::atomic<double> stringEnergyVis[pg::kMaxStrings]{};
+    // The engine outlives the audio thread (created before it starts, freed after it joins) so
+    // the UI thread can load a body IR into its lock-free IR slot
+    std::unique_ptr<pg::GuitarEngine> engine;
+    std::atomic<double> audioRate{0.0}; // host rate the engine runs at (0 = not started)
+    // Live string shapes (roadmap 2.5): written by the audio thread at ~60 Hz, read by WM_PAINT
+    pg::TripleBuffer<pg::StringVisSnapshot> vis;
+    bool sideProfile = false; // scope area shows the side profile of the most active string
+    // JSON presets (roadmap 2.4). `preset` mirrors the last loaded / saved one so fields the UI
+    // does not show (build overrides, technique details) survive a save. Presets handed to the
+    // audio thread stay alive here (a handful of small structs per session).
+    pg::GuitarPreset preset{};
+    std::vector<std::unique_ptr<pg::GuitarPreset>> sentPresets;
 
     // Scope ring buffer (mono visualization)
     static constexpr int kScopeN = 512;
@@ -163,7 +182,14 @@ struct AppState {
     std::atomic<int> scopeWrite{0};
 
     // UI state (main thread only)
-    int instrumentIdx = 0; // 0..4
+    int instrumentIdx = 0; // 0..kNumInstruments-1
+    int lastSixIdx = 0;    // last 6-course instrument picked (restored after a bass / 7 / 8-string tab)
+    int numCourses = 6;    // courses drawn on the fretboard
+    bool fretless = false;
+    int strumSpeedIdx = 1; // kStrumSpeeds
+    bool strumAlt = true;
+    bool bodyIrMode = false;
+    double irPreparedRate = 0.0;
     int pickupIdx = 4;     // 0..4
     int micPresetIdx = 0;  // 0..4 (VirtualMicPreset)
     int pluckStyleIdx = 1; // 0..5 (Stiff, Medium, Nail, Flesh, Slap, Pop)
@@ -180,7 +206,7 @@ struct AppState {
     double palmMute = 0.0;
     double actionScale = 1.0;
     double pitchBend = 0.0;
-    std::array<int, 6> displayFrets{0, 0, 0, 0, 0, 0};
+    std::array<int, pg::kMaxStrings> displayFrets{};
 
     bool draggingStrum = false;
     int lastStrumString = -1;
@@ -201,7 +227,7 @@ struct AppState {
     std::atomic<double> tabLiveSpeed{1.0};
     std::atomic<int> tabLoopPass{0};
     std::atomic<const void*> tabActive{nullptr};
-    std::atomic<int> tabFrets[6]{};
+    std::atomic<int> tabFrets[pg::kMaxStrings]{};
     // lock-free seqlock snapshot for smooth VSync UI playhead PLL
     std::atomic<uint32_t> tabClockSeq{0};
     double tabClockTime = 0.0;
@@ -223,7 +249,7 @@ struct AppState {
     std::unique_ptr<pg::tab::CompiledTab> tab;
     std::vector<std::unique_ptr<pg::tab::CompiledTab>> retiredTabs;
     std::wstring fileName, titleW, artistW, trackW;
-    std::array<int, 6> engineTuning{40, 45, 50, 55, 59, 64};
+    std::array<int, pg::kMaxStrings> engineTuning{40, 45, 50, 55, 59, 64}; // open note per course (labels)
     double tabSpeed = 1.0;
 
     // ---- Top-level navigation & TabView ----
@@ -310,7 +336,7 @@ void audioThreadMain() {
         return;
     }
 
-    pg::GuitarEngine engine;
+    pg::GuitarEngine& engine = *gApp.engine; // ~0.45 MB: owned by gApp, not on this stack
     pg::PerformanceLayer perf;
     MidiRouter midi;
     pg::tab::TabPlayer tabPlayer;
@@ -331,7 +357,11 @@ void audioThreadMain() {
     double curPoleOffsetM = 0.0;
     bool curNeckDeadSpots = true;
     int curInstrument = 0;
-    std::array<int, pg::kNumStrings> tuning{40, 45, 50, 55, 59, 64};
+    std::array<int, pg::kMaxStrings> tuning{}; // per course; 0 = the instrument's standard note
+    bool curFretless = false;
+    int curBodyOut = 0;
+    double curStrumMs = 22.0;
+    bool curStrumAlt = true;
     const pg::tab::CompiledTab* curTab = nullptr;
     double engineSampleRate = 0.0;
     uint32_t seenCheckTone = 0;
@@ -349,8 +379,14 @@ void audioThreadMain() {
         engine.setElectricPoleOffsetY(curPoleOffsetM);
         engine.setNeckDeadSpotsEnabled(curNeckDeadSpots);
         engine.setActionScale(curAction, true);
+        engine.setFretless(curFretless);
+        engine.setBodyOutputMode(static_cast<pg::BodyOutputMode>(curBodyOut));
+        gApp.audioRate.store(sr);
         const pg::PlayMode keepMode = perf.playMode();
         perf.init(sr);
+        perf.syncEngine(engine);
+        perf.setStrumSpeedMs(curStrumMs);
+        perf.setStrumAlternate(curStrumAlt);
         perf.setPlayMode(keepMode);
         perf.setPluckStyle(curStyle);
         perf.setPickPosition(curPickPos);
@@ -393,11 +429,88 @@ void audioThreadMain() {
                 perf.playAt(engine, cmd.a, cmd.b, std::clamp(cmd.x, 0.15, 1.0));
                 break;
             case CmdType::StrumChord:
-                perf.strumChord(engine, cmd.chordFrets, cmd.a != 0, 26.0, std::clamp(cmd.x, 0.2, 1.0), curStyle);
+                if (engine.numCourses() == pg::kStdStrings) {
+                    perf.strumChord(engine, cmd.chordFrets, cmd.a != 0, 26.0, std::clamp(cmd.x, 0.2, 1.0), curStyle);
+                } else {
+                    // Chord pads hold 6-string shapes: re-voice their notes for this instrument
+                    static constexpr int kStd[pg::kStdStrings] = {40, 45, 50, 55, 59, 64};
+                    int notes[pg::kStdStrings];
+                    int nn = 0;
+                    for (int s = 0; s < pg::kStdStrings; ++s) if (cmd.chordFrets[s] >= 0) notes[nn++] = kStd[s] + cmd.chordFrets[s];
+                    int open[pg::kMaxStrings];
+                    const int nc = engine.numCourses();
+                    for (int c = 0; c < nc; ++c) open[c] = engine.courseParams(c).midiNoteOpen;
+                    const pg::ChordVoicing v = pg::voiceChord(open, nc, notes, nn, 2.0);
+                    std::array<int, pg::kMaxStrings> fr;
+                    fr.fill(-1);
+                    for (int c = 0; c < nc; ++c) fr[c] = v.valid ? v.frets[c] : 0;
+                    perf.strumCourses(engine, fr, cmd.a != 0, 26.0, std::clamp(cmd.x, 0.2, 1.0), curStyle);
+                }
                 break;
             case CmdType::SetInstrument:
-                curInstrument = std::clamp(cmd.a, 0, 4);
+                curInstrument = std::clamp(cmd.a, 0, pg::kNumInstruments - 1);
+                engine.setBuildOverrides(pg::BuildOverrides{}); // a preset's build belongs to its instrument
+                // keep a loaded tab's tuning only on an instrument with its course count
+                if (curTab && pg::instrumentNumCoursesHint(static_cast<pg::InstrumentType>(curInstrument)) == curTab->engineCourses)
+                    tuning = curTab->engineTuning;
+                else
+                    tuning.fill(0);
                 reinitEngine(engineSampleRate > 0.0 ? engineSampleRate : 48000.0);
+                break;
+            case CmdType::ApplyPreset: {
+                const auto* pr = static_cast<const pg::GuitarPreset*>(cmd.ptr);
+                if (!pr) break;
+                curInstrument = static_cast<int>(pr->instrument);
+                tuning = pr->tuning;
+                curFretless = pr->fretless;
+                curBodyOut = pr->bodyOutput;
+                curStrumMs = pr->strumMs;
+                curStrumAlt = pr->strumAlternate;
+                curStyle = static_cast<pg::PluckStyle>(pr->pluckStyle);
+                tabPlayer.setPluckStyle(curStyle);
+                curPickPos = pr->pickPosition;
+                curPalmMute = pr->palmMute;
+                curAction = pr->actionScale;
+                curElecVol = pr->elecVolume;
+                curElecTone = pr->elecTone;
+                curPickup = pr->pickupSelector;
+                curMicPreset = pr->micPreset;
+                curHBridge = pr->hBridge;
+                curTrebleBleedPf = pr->trebleBleedPf;
+                curAmpOhms = pr->ampInputOhms;
+                curCableCapPf = pr->cableCapPf;
+                curPoleOffsetM = 1.0e-3 * pr->poleOffsetMm;
+                curNeckDeadSpots = pr->neckDeadSpots;
+                engine.setBuildOverrides(pr->build); // POD copy: no allocation
+                reinitEngine(engineSampleRate > 0.0 ? engineSampleRate : 48000.0);
+                // the real-time app always runs the modal solver; the rest has no app control yet
+                engine.setFretboardRadius(pr->fretboardRadiusM > 0.0 ? pr->fretboardRadiusM : engine.instrumentFretboardRadius());
+                engine.setTremoloType(static_cast<pg::TremoloType>(pr->tremolo));
+                engine.setSqueakLevel(pr->squeak);
+                perf.setPlayMode(static_cast<pg::PlayMode>(pr->playMode));
+                perf.setPalmDistance(engine, 1.0e-3 * pr->palmDistanceMm);
+                perf.setHarmonicNumber(pr->harmonicNumber);
+                perf.setHarmonicOffset(1.0e-3 * pr->harmonicOffsetMm);
+                perf.setSlideTime(1.0e-3 * pr->slideMs);
+                perf.setPitchWheelMode(static_cast<pg::PitchWheelMode>(pr->pitchWheel));
+                perf.setVibratoRate(pr->vibratoRateHz);
+                perf.setStrumTriggerKey(pr->strumTriggerKey);
+                gApp.playModeVis.store(pr->playMode);
+                break;
+            }
+            case CmdType::SetFretless:
+                curFretless = cmd.a != 0;
+                engine.setFretless(curFretless);
+                break;
+            case CmdType::SetStrum:
+                curStrumMs = cmd.x;
+                curStrumAlt = cmd.a != 0;
+                perf.setStrumSpeedMs(curStrumMs);
+                perf.setStrumAlternate(curStrumAlt);
+                break;
+            case CmdType::SetBodyOutput:
+                curBodyOut = std::clamp(cmd.a, 0, 1);
+                engine.setBodyOutputMode(static_cast<pg::BodyOutputMode>(curBodyOut));
                 break;
             case CmdType::SetPickup:
                 curPickup = std::clamp(cmd.a, 0, 4);
@@ -475,8 +588,12 @@ void audioThreadMain() {
                 const auto* tab = static_cast<const pg::tab::CompiledTab*>(cmd.ptr);
                 curTab = tab;
                 tabPlayer.setTab(engine, nullptr);
-                const std::array<int, pg::kNumStrings> want = tab ? tab->engineTuning : std::array<int, pg::kNumStrings>{40, 45, 50, 55, 59, 64};
-                if (want != tuning) { tuning = want; reinitEngine(engineSampleRate > 0.0 ? engineSampleRate : 48000.0); }
+                const std::array<int, pg::kMaxStrings> want = tab ? tab->engineTuning : std::array<int, pg::kMaxStrings>{};
+                // a bass / 7 / 8-string track brings its native instrument (b), a 6-string track
+                // the user's 6-string instrument
+                const bool instChange = cmd.b >= 0 && cmd.b != curInstrument;
+                if (instChange) curInstrument = std::clamp(cmd.b, 0, pg::kNumInstruments - 1);
+                if (want != tuning || instChange) { tuning = want; reinitEngine(engineSampleRate > 0.0 ? engineSampleRate : 48000.0); }
                 else perf.allNotesOff(engine);
                 tabPlayer.setTab(engine, tab);
                 tabPlayer.setPluckStyle(curStyle);
@@ -596,6 +713,16 @@ void audioThreadMain() {
             gApp.masterPeak.store(std::max(blkPeak, 0.85 * gApp.masterPeak.load()), std::memory_order_relaxed);
 
             gApp.playModeVis.store(static_cast<int>(perf.playMode()), std::memory_order_relaxed);
+            {
+                static auto lastVis = std::chrono::steady_clock::time_point{};
+                if (t1 - lastVis >= std::chrono::milliseconds(16)) {
+                    lastVis = t1;
+                    pg::StringVisSnapshot& vs = gApp.vis.back();
+                    engine.captureVis(vs);
+                    for (int s = 0; s < vs.numStrings; ++s) vs.str[s].energy = engine.stringEnergy(s);
+                    gApp.vis.publish();
+                }
+            }
             gApp.tabTime.store(tabPlayer.time(), std::memory_order_relaxed);
             gApp.tabPlaying.store(tabPlayer.playing(), std::memory_order_relaxed);
             gApp.tabLiveSpeed.store(tabPlayer.speed(), std::memory_order_relaxed);
@@ -641,10 +768,14 @@ void audioThreadMain() {
                 gApp.tabClockLoopEnd = le;
                 gApp.tabClockSeq.fetch_add(1, std::memory_order_release);
             }
-            for (int s = 0; s < 6; ++s) gApp.tabFrets[s].store(tabPlayer.playing() ? tabPlayer.stringFret(s) : -1, std::memory_order_relaxed);
-            for (int s = 0; s < 6; ++s) {
-                double e = std::max(0.0, engine.stringEnergy(s) - 1.0e-4);
-                gApp.stringEnergyVis[s].store(e, std::memory_order_relaxed);
+            const int nVis = engine.numCourses();
+            for (int s = 0; s < pg::kMaxStrings; ++s)
+                gApp.tabFrets[s].store((s < nVis && tabPlayer.playing()) ? tabPlayer.stringFret(s) : -1, std::memory_order_relaxed);
+            for (int s = 0; s < pg::kMaxStrings; ++s) {
+                double e = 0.0;
+                if (s < nVis)
+                    for (int j = 0; j < engine.courseSize(s); ++j) e += engine.stringEnergy(engine.courseString(s, j));
+                gApp.stringEnergyVis[s].store(std::max(0.0, e - 1.0e-4), std::memory_order_relaxed);
             }
         }
         stream.close();
@@ -674,7 +805,10 @@ inline RECT getTopStatusRect(RECT clientRc) {
 }
 
 inline RECT getFretRect() { return {gApp.simOffsetX + 40, kTopBarH + 158, gApp.simOffsetX + 1020, kTopBarH + 378}; }
-inline RECT getInstBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 198, kTopBarH + 20, gApp.simOffsetX + 40 + i * 198 + 188, kTopBarH + 54}; }
+inline RECT getInstBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 99, kTopBarH + 20, gApp.simOffsetX + 40 + i * 99 + 93, kTopBarH + 54}; }
+// Tool row under the scope: fretless, strum speed, strum alternate, body output, load IR
+constexpr int kNumToolBtns = 5;
+inline RECT getToolBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 198, kTopBarH + 588, gApp.simOffsetX + 40 + i * 198 + 188, kTopBarH + 612}; }
 inline RECT getPickupBtnRect(int i) { return {gApp.simOffsetX + 40 + i * 102, kTopBarH + 68, gApp.simOffsetX + 40 + i * 102 + 94, kTopBarH + 98}; }
 inline RECT getPluckBtnRect(int i) { return {gApp.simOffsetX + 580 + i * 74, kTopBarH + 68, gApp.simOffsetX + 580 + i * 74 + 68, kTopBarH + 98}; }
 constexpr int kNumSliders = 5;
@@ -765,6 +899,37 @@ void pushCmd(const AudioCmd& c) {
     for (int i = 0; i < 200 && !gApp.queue.push(c); ++i) Sleep(1);
 }
 
+inline bool isElecIdx(int i) { return pg::isElectricInstrument(static_cast<pg::InstrumentType>(i)); }
+inline int coursesOfIdx(int i) { return pg::instrumentNumCoursesHint(static_cast<pg::InstrumentType>(i)); }
+// Standard open notes per course of an instrument (fretboard labels)
+std::array<int, pg::kMaxStrings> standardTuningOf(int i) {
+    const pg::StringLayout lay = pg::makeStringLayout(static_cast<pg::InstrumentType>(i));
+    std::array<int, pg::kMaxStrings> t{};
+    for (int c = 0; c < lay.numCourses; ++c) t[c] = lay.strings[lay.course[c][0]].midiNoteOpen;
+    return t;
+}
+// UI side of an instrument change (the engine follows via SetInstrument or TabLoad)
+void setUiInstrument(int i) {
+    gApp.instrumentIdx = i;
+    if (coursesOfIdx(i) == 6) gApp.lastSixIdx = i;
+    gApp.numCourses = coursesOfIdx(i);
+    gApp.engineTuning = (gApp.tab && gApp.tab->engineCourses == gApp.numCourses) ? gApp.tab->engineTuning : standardTuningOf(i);
+    gApp.displayFrets.fill(0);
+}
+void selectInstrument(int i) {
+    setUiInstrument(std::clamp(i, 0, pg::kNumInstruments - 1));
+    gApp.preset.build = pg::BuildOverrides{};
+    gApp.preset.tuning.fill(0);
+    AudioCmd c{CmdType::SetInstrument, gApp.instrumentIdx, 0, 0, 0, {}};
+    gApp.queue.push(c);
+}
+// Chord-pad shape shown on the fretboard (6-course instruments only; others are re-voiced)
+void showChordShape(const std::array<int, 6>& frets) {
+    gApp.displayFrets.fill(0);
+    if (gApp.numCourses == 6) for (int s = 0; s < 6; ++s) gApp.displayFrets[s] = frets[s];
+}
+constexpr double kStrumSpeeds[4] = {12.0, 22.0, 35.0, 60.0};
+
 // Free retired compiled tabs once the audio thread has switched to the newest one (a retired
 // tab may still sit in the command queue until then)
 void purgeRetiredTabs() {
@@ -782,8 +947,14 @@ void sendSelectedTrack(bool autoplay, double startTime) {
     c.ptr = tab.get();
     c.a = autoplay ? 1 : 0;
     c.x = std::clamp(startTime, 0.0, tab->duration);
+    // native bass / 7 / 8-string tracks need their instrument; 6-string tracks the user's guitar
+    int inst = gApp.instrumentIdx;
+    if (tab->nativeInstrument != pg::InstrumentType::Count) inst = static_cast<int>(tab->nativeInstrument);
+    else if (coursesOfIdx(inst) != 6) inst = gApp.lastSixIdx;
+    c.b = inst;
     if (gApp.tab) gApp.retiredTabs.push_back(std::move(gApp.tab));
     gApp.tab = std::move(tab);
+    setUiInstrument(inst);
     gApp.engineTuning = gApp.tab->engineTuning;
     std::wstring name = widen(gApp.tab->trackName, gApp.tab->legacyEncoding);
     if (name.empty()) name = L"Track " + std::to_wstring(track + 1);
@@ -848,6 +1019,231 @@ void openTabDialog(HWND hwnd) {
     ofn.nMaxFile = static_cast<DWORD>(std::size(file));
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     if (GetOpenFileNameW(&ofn)) loadTabFile(hwnd, file);
+}
+
+// Side profile of the most active string (vertical polarization, nut to saddle): the string
+// against the fret crowns / board, the stopping position and the saddle. Vertical scale is
+// exaggerated (stated in the panel) so a few mm of action stay visible over 65 cm of string.
+void drawSideProfile(HDC hdc, const RECT& r, const pg::StringVisSnapshot& vis) {
+    int best = 0;
+    for (int s = 1; s < vis.numStrings; ++s) if (vis.str[s].energy > vis.str[best].energy) best = s;
+    const pg::StringVisSnapshot::Str& st = vis.str[best];
+    const double L = st.L;
+    const pg::StringParams geo = st.geometry();
+    const int x0 = r.left + 12, x1 = r.right - 12;
+    const int yTop = r.top + 26, yBot = r.bottom - 22;
+    constexpr int kN = 360;
+    double yS[kN + 1], yB[kN + 1];
+    double lo = 0.0, hi = 0.0;
+    for (int i = 0; i <= kN; ++i) {
+        const double x = L * i / kN;
+        yS[i] = st.displacement(0, x);
+        yB[i] = geo.barrierHeight(x);
+        lo = std::min({lo, yS[i], yB[i]});
+        hi = std::max(hi, yS[i]);
+    }
+    lo = std::min(lo, -1.0e-3);
+    hi = std::max(hi, 0.5e-3);
+    const double span = (hi - lo) * 1.1;
+    const double pxPerM = (yBot - yTop) / span;
+    auto toY = [&](double v) { return yTop + static_cast<int>(std::lround((hi + 0.05 * span - v) * pxPerM)); };
+    auto toX = [&](int i) { return x0 + (x1 - x0) * i / kN; };
+
+    // board + crowns
+    HPEN bPen = CreatePen(PS_SOLID, 2, geo.fretless ? RGB(150, 120, 90) : RGB(185, 188, 196));
+    SelectObject(hdc, bPen);
+    for (int i = 0; i <= kN; ++i) {
+        if (i == 0) MoveToEx(hdc, toX(i), toY(yB[i]), nullptr);
+        else LineTo(hdc, toX(i), toY(yB[i]));
+    }
+    DeleteObject(bPen);
+    // rest line of the open string
+    HPEN rPen = CreatePen(PS_DOT, 1, RGB(70, 78, 92));
+    SelectObject(hdc, rPen);
+    MoveToEx(hdc, x0, toY(0.0), nullptr);
+    LineTo(hdc, x1, toY(0.0));
+    DeleteObject(rPen);
+    // stopping position
+    if (st.speakingFret > 0) {
+        const int fx = x0 + static_cast<int>((x1 - x0) * geo.padPosition(st.speakingFret) / L);
+        HBRUSH fBr = CreateSolidBrush(RGB(65, 185, 255));
+        SelectObject(hdc, fBr);
+        Ellipse(hdc, fx - 5, toY(0.0) - 14, fx + 5, toY(0.0) - 4);
+        DeleteObject(fBr);
+    }
+    // the string
+    HPEN sPen = CreatePen(PS_SOLID, 2, RGB(255, 210, 110));
+    SelectObject(hdc, sPen);
+    for (int i = 0; i <= kN; ++i) {
+        if (i == 0) MoveToEx(hdc, toX(i), toY(yS[i]), nullptr);
+        else LineTo(hdc, toX(i), toY(yS[i]));
+    }
+    DeleteObject(sPen);
+
+    char lbl[160];
+    const double exag = pxPerM / ((x1 - x0) / L);
+    std::snprintf(lbl, sizeof(lbl), "Side profile: string %d, vertical polarization, nut -> saddle  (vertical x%.0f)%s",
+                  best + 1, exag, st.modal ? "  [first 24 modes]" : "");
+    SetTextColor(hdc, RGB(200, 206, 220));
+    TextOutA(hdc, r.right - 520, r.top + 6, lbl, static_cast<int>(std::strlen(lbl)));
+}
+
+// ---- JSON presets (roadmap 2.4) ----------------------------------------------------------
+std::string narrowUtf8(const wchar_t* w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(std::max(0, n)), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    while (!s.empty() && s.back() == '\0') s.pop_back();
+    return s;
+}
+
+template <size_t N>
+int nearestIdx(const double (&vals)[N], double v) {
+    int best = 0;
+    for (size_t i = 1; i < N; ++i) if (std::abs(vals[i] - v) < std::abs(vals[best] - v)) best = static_cast<int>(i);
+    return best;
+}
+
+// Current app settings as a preset (fields the app has no control for keep the last preset's)
+pg::GuitarPreset currentPreset() {
+    pg::GuitarPreset p = gApp.preset;
+    p.instrument = static_cast<pg::InstrumentType>(gApp.instrumentIdx);
+    p.solver = pg::StringSolverType::ModalSav;
+    p.fretless = gApp.fretless;
+    p.bodyOutput = gApp.bodyIrMode ? 1 : 0;
+    p.irPath = gApp.engine->bodyIrSlot().path();
+    p.actionScale = gApp.actionScale;
+    p.hBridge = gApp.hBridgeOn;
+    p.micPreset = gApp.micPresetIdx;
+    p.neckDeadSpots = gApp.neckDeadSpotsOn;
+    p.pickupSelector = gApp.pickupIdx;
+    p.elecVolume = gApp.elecVol;
+    p.elecTone = gApp.elecTone;
+    static constexpr double kBleed[4] = {0.0, 470.0, 680.0, 1000.0};
+    static constexpr double kCab[4] = {250.0, 450.0, 750.0, 1000.0};
+    static constexpr double kOff[4] = {0.0, 0.5, 1.0, 1.5};
+    p.trebleBleedPf = kBleed[gApp.trebleBleedIdx];
+    p.ampInputOhms = gApp.ampLoInput ? 68.0e3 : 1.0e6;
+    p.cableCapPf = kCab[gApp.cableCapIdx];
+    p.poleOffsetMm = kOff[gApp.poleOffsetIdx];
+    p.pluckStyle = gApp.pluckStyleIdx;
+    p.pickPosition = gApp.pickPos;
+    p.palmMute = gApp.palmMute;
+    p.playMode = gApp.playModeVis.load();
+    p.strumMs = kStrumSpeeds[gApp.strumSpeedIdx];
+    p.strumAlternate = gApp.strumAlt;
+    return p;
+}
+
+void applyPresetUi(HWND hwnd, const pg::GuitarPreset& pr) {
+    gApp.preset = pr;
+    setUiInstrument(static_cast<int>(pr.instrument));
+    gApp.engineTuning = standardTuningOf(gApp.instrumentIdx);
+    for (int c = 0; c < gApp.numCourses; ++c) if (pr.tuning[c] > 0) gApp.engineTuning[c] = pr.tuning[c];
+    gApp.fretless = pr.fretless;
+    gApp.bodyIrMode = pr.bodyOutput != 0;
+    gApp.actionScale = pr.actionScale;
+    gApp.hBridgeOn = pr.hBridge;
+    gApp.micPresetIdx = pr.micPreset;
+    gApp.neckDeadSpotsOn = pr.neckDeadSpots;
+    gApp.pickupIdx = pr.pickupSelector;
+    gApp.elecVol = pr.elecVolume;
+    gApp.elecTone = pr.elecTone;
+    static constexpr double kBleed[4] = {0.0, 470.0, 680.0, 1000.0};
+    static constexpr double kCab[4] = {250.0, 450.0, 750.0, 1000.0};
+    static constexpr double kOff[4] = {0.0, 0.5, 1.0, 1.5};
+    gApp.trebleBleedIdx = nearestIdx(kBleed, pr.trebleBleedPf);
+    gApp.ampLoInput = pr.ampInputOhms < 200.0e3;
+    gApp.cableCapIdx = nearestIdx(kCab, pr.cableCapPf);
+    gApp.poleOffsetIdx = nearestIdx(kOff, std::abs(pr.poleOffsetMm));
+    gApp.pluckStyleIdx = pr.pluckStyle;
+    gApp.pickPos = pr.pickPosition;
+    gApp.palmMute = pr.palmMute;
+    gApp.strumSpeedIdx = nearestIdx(kStrumSpeeds, pr.strumMs);
+    gApp.strumAlt = pr.strumAlternate;
+    // the IR is decoded here on the UI thread (the audio thread only swaps a pointer)
+    pg::BodyIrSlot& slot = gApp.engine->bodyIrSlot();
+    if (pr.irPath.empty()) slot.clear();
+    else {
+        double rate = gApp.audioRate.load();
+        if (rate <= 0.0) rate = 48000.0;
+        std::string err;
+        if (slot.loadWav(pr.irPath, rate, {}, &err)) gApp.irPreparedRate = rate;
+        else {
+            slot.clear();
+            MessageBoxA(hwnd, ("The preset's body IR could not be loaded:\n" + err).c_str(), "Preset", MB_OK | MB_ICONWARNING);
+        }
+    }
+    gApp.sentPresets.push_back(std::make_unique<pg::GuitarPreset>(pr));
+    AudioCmd c{};
+    c.type = CmdType::ApplyPreset;
+    c.ptr = gApp.sentPresets.back().get();
+    pushCmd(c);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+bool loadPresetPath(HWND hwnd, const wchar_t* path) {
+    pg::GuitarPreset pr;
+    std::string err;
+    if (!pg::loadPresetFile(narrowUtf8(path), pr, &err)) {
+        MessageBoxA(hwnd, ("Could not load the preset:\n" + err).c_str(), "Preset", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    applyPresetUi(hwnd, pr);
+    return true;
+}
+
+void openPresetDialog(HWND hwnd, bool save) {
+    wchar_t file[MAX_PATH * 4] = L"";
+    if (save) wcscpy_s(file, L"MyGuitar.json");
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"PhysicalGuitar presets (*.json)\0*.json\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file));
+    ofn.lpstrDefExt = L"json";
+    if (save) {
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+        if (!GetSaveFileNameW(&ofn)) return;
+        pg::GuitarPreset p = currentPreset();
+        std::string err;
+        if (!pg::savePresetFile(narrowUtf8(file), p, &err))
+            MessageBoxA(hwnd, ("Could not save the preset:\n" + err).c_str(), "Preset", MB_OK | MB_ICONWARNING);
+        else gApp.preset = p;
+    } else {
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+        if (GetOpenFileNameW(&ofn)) loadPresetPath(hwnd, file);
+    }
+}
+
+// Load a mic/piezo transfer-filter IR (designed with physguitar_irtool) into the engine's
+// lock-free IR slot: decoded and prepared here on the UI thread, picked up by the audio thread
+void openBodyIrDialog(HWND hwnd) {
+    wchar_t file[MAX_PATH * 4] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Impulse responses (*.wav)\0*.wav\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file));
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&ofn)) return;
+    const int n = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
+    std::string path(static_cast<size_t>(std::max(0, n)), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, file, -1, path.data(), n, nullptr, nullptr);
+    if (!path.empty() && path.back() == '\0') path.pop_back();
+    double rate = gApp.audioRate.load();
+    if (rate <= 0.0) rate = 48000.0;
+    std::string err;
+    if (!gApp.engine->bodyIrSlot().loadWav(path, rate, {}, &err)) {
+        MessageBoxA(hwnd, ("Could not load the IR:\n" + err).c_str(), "Body IR", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    gApp.irPreparedRate = rate;
+    gApp.bodyIrMode = true;
+    AudioCmd c{CmdType::SetBodyOutput, 1, 0, 0, 0, {}};
+    gApp.queue.push(c);
 }
 
 void tabTogglePlay() {
@@ -1215,12 +1611,12 @@ void paintUI(HWND hwnd) {
 
     // ---- Tab 0: Guitar Simulator ----
     // 1. Instrument Preset Buttons
-    static const char* kInstNames[5] = {
-        "[1] Classical Spruce", "[2] Classical Cedar", "[3] Steel Dreadnought",
-        "[4] Clean Strat", "[5] Les Paul PAF"
+    static const char* kInstNames[pg::kNumInstruments] = {
+        "1 Spruce", "2 Cedar", "3 Dread", "4 Strat", "5 LP PAF",
+        "6 Bass 4", "7 Bass 5", "8 7-String", "9 8-String", "0 12-String"
     };
-    SelectObject(hdc, fontUi);
-    for (int i = 0; i < 5; ++i) {
+    SelectObject(hdc, fontSmall);
+    for (int i = 0; i < pg::kNumInstruments; ++i) {
         bool sel = (gApp.instrumentIdx == i);
         drawRoundedRect(hdc, getInstBtnRect(i),
                         sel ? RGB(45, 118, 210) : RGB(34, 38, 46),
@@ -1231,7 +1627,7 @@ void paintUI(HWND hwnd) {
     // 2. Context-aware Left Selector: Pickup Selector (Electric) or 3D Virtual Mic Presets (Acoustic)
     static const char* kPuNames[5] = {"Bridge", "Br+Mid", "Middle", "Mid+Nk", "Neck"};
     SelectObject(hdc, fontSmall);
-    const bool isElec = (gApp.instrumentIdx >= 3);
+    const bool isElec = isElecIdx(gApp.instrumentIdx);
     for (int i = 0; i < 5; ++i) {
         if (isElec) {
             bool sel = (gApp.pickupIdx == i);
@@ -1279,7 +1675,7 @@ void paintUI(HWND hwnd) {
 
     // 4. Interactive 6-String x 15-Fret Visual Fretboard
     const RECT fretRect = getFretRect();
-    COLORREF woodCol = (gApp.instrumentIdx == 3) ? RGB(175, 140, 95) : RGB(52, 34, 24);
+    COLORREF woodCol = (gApp.instrumentIdx == 3 || gApp.instrumentIdx == 5 || gApp.instrumentIdx == 6) ? RGB(175, 140, 95) : RGB(52, 34, 24);
     drawRoundedRect(hdc, fretRect, woodCol, RGB(120, 95, 70), 8);
 
     const int numFretsVis = 15;
@@ -1299,7 +1695,8 @@ void paintUI(HWND hwnd) {
     LineTo(hdc, nutX, fretRect.bottom - 4);
     DeleteObject(nutPen);
 
-    HPEN fretPen = CreatePen(PS_SOLID, 2, RGB(195, 198, 205));
+    // fretless: only faint position lines on the board
+    HPEN fretPen = gApp.fretless ? CreatePen(PS_DOT, 1, RGB(150, 130, 105)) : CreatePen(PS_SOLID, 2, RGB(195, 198, 205));
     SelectObject(hdc, fretPen);
     for (int f = 1; f <= numFretsVis; ++f) {
         int x = fretX(f);
@@ -1322,20 +1719,54 @@ void paintUI(HWND hwnd) {
     }
     DeleteObject(fretPen);
 
-    // Draw 6 strings (high E4 at top, low E2 at bottom like guitar tab!)
+    // Draw the courses (highest at top, lowest at bottom like tab)
     const bool tabFrets = gApp.tabPlaying.load(std::memory_order_relaxed);
-    for (int s = 0; s < 6; ++s) {
-        int visualRow = 5 - s; // high E4 at top
-        int y = fretRect.top + 22 + visualRow * 35;
+    const int nC = std::clamp(gApp.numCourses, 1, pg::kMaxStrings);
+    const double rowGap = (nC > 1) ? 175.0 / (nC - 1) : 0.0;
+    gApp.vis.acquire();
+    const pg::StringVisSnapshot& vis = gApp.vis.front();
+    const bool visOk = vis.frame > 0 && vis.numCourses == nC;
+    const double boardFrac = 1.0 - std::pow(2.0, -static_cast<double>(numFretsVis) / 12.0);
+    for (int s = 0; s < nC; ++s) {
+        int visualRow = nC - 1 - s;
+        int y = fretRect.top + 22 + static_cast<int>(std::lround(visualRow * rowGap));
         double e = gApp.stringEnergyVis[s].load(std::memory_order_relaxed);
         if (!std::isfinite(e) || e < 0.0) e = 0.0;
         int glow = static_cast<int>(std::clamp(std::sqrt(e * 4000.0) * 180.0, 0.0, 180.0));
         COLORREF strCol = RGB(std::min(255, 180 + glow), std::min(255, 175 + glow / 2), std::max(70, 150 - glow / 2));
-        int thick = std::max(1, 4 - s / 2);
+        int thick = std::max(1, 4 - (s * 6 / nC) / 2 + (coursesOfIdx(gApp.instrumentIdx) < 6 ? 1 : 0));
         HPEN sPen = CreatePen(PS_SOLID, thick, strCol);
         SelectObject(hdc, sPen);
-        MoveToEx(hdc, fretRect.left + 8, y, nullptr);
-        LineTo(hdc, fretRect.right - 8, y);
+        // Live shape of the course's first string, in-plane (H) polarization: what a view from
+        // above the top sees. Screen x is linear in physical x (frets are drawn to scale).
+        int phys = -1;
+        if (visOk) for (int k = 0; k < vis.numStrings; ++k) if (vis.courseOf[k] == s) { phys = k; break; }
+        if (phys < 0) {
+            MoveToEx(hdc, fretRect.left + 8, y, nullptr);
+            LineTo(hdc, fretRect.right - 8, y);
+        } else {
+            const pg::StringVisSnapshot::Str& vs = vis.str[phys];
+            const double Ls = vs.L - vs.setback;
+            constexpr int kSeg = 72;
+            double disp[kSeg + 1];
+            double peak = 0.0;
+            const int x0 = fretRect.left + 8, x1 = fretRect.right - 8;
+            for (int i = 0; i <= kSeg; ++i) {
+                const int px = x0 + (x1 - x0) * i / kSeg;
+                const double xPhys = static_cast<double>(px - nutX) / boardW * boardFrac * Ls;
+                disp[i] = (xPhys > 0.0) ? vs.displacement(1, xPhys) : 0.0;
+                peak = std::max(peak, std::abs(disp[i]));
+            }
+            // 1 mm -> 7 px, limited to just under half the row gap
+            const double maxPx = std::max(3.0, 0.45 * (nC > 1 ? rowGap : 40.0));
+            const double gain = std::min(7000.0, peak > 1e-12 ? maxPx / peak : 7000.0);
+            for (int i = 0; i <= kSeg; ++i) {
+                const int px = x0 + (x1 - x0) * i / kSeg;
+                const int py = y - static_cast<int>(std::lround(disp[i] * gain));
+                if (i == 0) MoveToEx(hdc, px, py, nullptr);
+                else LineTo(hdc, px, py);
+            }
+        }
         DeleteObject(sPen);
 
         RECT lblR = {fretRect.left + 6, y - 10, nutX - 6, y + 10};
@@ -1411,19 +1842,23 @@ void paintUI(HWND hwnd) {
     // 6. Real-Time Stereo Oscilloscope & Keybinding Legend
     const RECT rScope = getScopeRect();
     drawRoundedRect(hdc, rScope, RGB(14, 16, 20), RGB(50, 56, 68), 6);
-    HPEN wavePen = CreatePen(PS_SOLID, 2, RGB(80, 225, 165));
-    SelectObject(hdc, wavePen);
-    int sw = gApp.scopeWrite.load(std::memory_order_relaxed);
-    int midY = (rScope.top + rScope.bottom) / 2;
-    int ampY = (rScope.bottom - rScope.top) / 2 - 8;
-    for (int i = 0; i < AppState::kScopeN; ++i) {
-        int idx = (sw + i) % AppState::kScopeN;
-        int x = rScope.left + 8 + (i * (rScope.right - rScope.left - 16)) / AppState::kScopeN;
-        int y = midY - static_cast<int>(std::clamp(gApp.scopeBuf[idx], -1.0f, 1.0f) * ampY);
-        if (i == 0) MoveToEx(hdc, x, y, nullptr);
-        else LineTo(hdc, x, y);
+    if (gApp.sideProfile && vis.frame > 0 && vis.numStrings > 0) {
+        drawSideProfile(hdc, rScope, vis);
+    } else {
+        HPEN wavePen = CreatePen(PS_SOLID, 2, RGB(80, 225, 165));
+        SelectObject(hdc, wavePen);
+        int sw = gApp.scopeWrite.load(std::memory_order_relaxed);
+        int midY = (rScope.top + rScope.bottom) / 2;
+        int ampY = (rScope.bottom - rScope.top) / 2 - 8;
+        for (int i = 0; i < AppState::kScopeN; ++i) {
+            int idx = (sw + i) % AppState::kScopeN;
+            int x = rScope.left + 8 + (i * (rScope.right - rScope.left - 16)) / AppState::kScopeN;
+            int y = midY - static_cast<int>(std::clamp(gApp.scopeBuf[idx], -1.0f, 1.0f) * ampY);
+            if (i == 0) MoveToEx(hdc, x, y, nullptr);
+            else LineTo(hdc, x, y);
+        }
+        DeleteObject(wavePen);
     }
-    DeleteObject(wavePen);
 
     SelectObject(hdc, fontUi);
     SetTextColor(hdc, RGB(255, 205, 120));
@@ -1435,8 +1870,29 @@ void paintUI(HWND hwnd) {
     SelectObject(hdc, fontSmall);
     SetTextColor(hdc, RGB(145, 152, 168));
     const char* legend =
-        "Click fretboard to play | Drag to STRUM | L/R-click chord pads | Z-M & Q-I notes, Space=Strum, 1-5=Guitar, Up/Down=Bend, F1-F12=Technique | Ctrl+O Tab";
-    TextOutA(hdc, gApp.simOffsetX + 40, rScope.bottom + 12, legend, static_cast<int>(std::strlen(legend)));
+        "Click fretboard to play | Drag to STRUM | Z-M & Q-I notes, Space=Strum, 1-9,0=Instrument, F=Fretless, P=Side profile, Up/Down=Bend, F1-F12=Technique | Ctrl+O Tab";
+    // keybinding legend inside the bottom of the scope (the tool row sits under it)
+    SetTextColor(hdc, RGB(110, 118, 134));
+    TextOutA(hdc, rScope.left + 10, rScope.bottom - 18, legend, static_cast<int>(std::strlen(legend)));
+
+    // 6b. Tool row: fretless board, strum-mode speed / alternation, acoustic body output + IR
+    {
+        char lbl[kNumToolBtns][96];
+        std::snprintf(lbl[0], 96, "Fretless [F]: %s", gApp.fretless ? "On" : "Off");
+        std::snprintf(lbl[1], 96, "Strum Speed: %.0f ms", kStrumSpeeds[gApp.strumSpeedIdx]);
+        std::snprintf(lbl[2], 96, "Strum Alternate: %s", gApp.strumAlt ? "On" : "Off");
+        const pg::BodyIrSlot& slot = gApp.engine->bodyIrSlot();
+        std::snprintf(lbl[3], 96, "Body: %s", gApp.bodyIrMode ? (slot.hasIr() ? "Piezo + IR" : "Piezo + IR (none)") : "Modal");
+        std::snprintf(lbl[4], 96, "%s", slot.hasIr() ? ("IR: " + slot.name()).substr(0, 40).c_str() : "Load Body IR...");
+        const bool lit[kNumToolBtns] = {gApp.fretless, gApp.strumSpeedIdx != 1, !gApp.strumAlt, gApp.bodyIrMode, slot.hasIr()};
+        for (int i = 0; i < kNumToolBtns; ++i) {
+            const bool acousticOnly = (i >= 3);
+            if (acousticOnly && isElec) continue;
+            drawRoundedRect(hdc, getToolBtnRect(i), lit[i] ? RGB(58, 46, 78) : RGB(28, 31, 38),
+                            lit[i] ? RGB(175, 140, 235) : RGB(56, 62, 74), 5);
+            drawTextCentered(hdc, getToolBtnRect(i), lbl[i], lit[i] ? RGB(240, 230, 255) : RGB(180, 186, 198));
+        }
+    }
 
     // Subtle clickable Tab Player quick-status strip at the bottom of Guitar Simulator
     const RECT rBanner = getSimTabBannerRect();
@@ -1461,8 +1917,10 @@ void paintUI(HWND hwnd) {
 bool hitTestFretboard(int mx, int my, int& outStr, int& outFret) {
     const RECT fretRect = getFretRect();
     if (mx < fretRect.left || mx > fretRect.right || my < fretRect.top || my > fretRect.bottom) return false;
-    int row = std::clamp<int>(static_cast<int>(my - fretRect.top - 5) / 35, 0, 5);
-    outStr = 5 - row;
+    const int nC = std::clamp(gApp.numCourses, 1, pg::kMaxStrings);
+    const double rowGap = (nC > 1) ? 175.0 / (nC - 1) : 175.0;
+    const int row = std::clamp<int>(static_cast<int>(std::lround((my - fretRect.top - 22) / rowGap)), 0, nC - 1);
+    outStr = nC - 1 - row;
     const int nutX = fretRect.left + 44;
     const int boardW = fretRect.right - nutX - 18;
     if (mx <= nutX) { outFret = 0; return true; }
@@ -1525,6 +1983,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER:
         purgeRetiredTabs();
+        if (gApp.engine) {
+            // keep the body IR prepared for the running host rate (allocates: UI thread only)
+            pg::BodyIrSlot& slot = gApp.engine->bodyIrSlot();
+            const double rate = gApp.audioRate.load();
+            if (slot.hasIr() && rate > 0.0 && std::abs(rate - gApp.irPreparedRate) > 1.0) {
+                slot.prepareForRate(rate);
+                gApp.irPreparedRate = rate;
+            }
+            slot.collect();
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_PAINT:
@@ -1585,15 +2053,39 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < pg::kNumInstruments; ++i) {
             if (inRect(getInstBtnRect(i))) {
-                gApp.instrumentIdx = i;
-                AudioCmd c{CmdType::SetInstrument, i, 0, 0, 0, {}};
-                gApp.queue.push(c);
+                selectInstrument(i);
                 return 0;
             }
+        }
+        for (int i = 0; i < kNumToolBtns; ++i) {
+            if (!inRect(getToolBtnRect(i))) continue;
+            if (i >= 3 && isElecIdx(gApp.instrumentIdx)) break;
+            if (i == 0) {
+                gApp.fretless = !gApp.fretless;
+                AudioCmd c{CmdType::SetFretless, gApp.fretless ? 1 : 0, 0, 0, 0, {}};
+                gApp.queue.push(c);
+            } else if (i == 1 || i == 2) {
+                if (i == 1) gApp.strumSpeedIdx = (gApp.strumSpeedIdx + 1) % 4;
+                else gApp.strumAlt = !gApp.strumAlt;
+                AudioCmd c{CmdType::SetStrum, gApp.strumAlt ? 1 : 0, 0, kStrumSpeeds[gApp.strumSpeedIdx], 0, {}};
+                gApp.queue.push(c);
+            } else if (i == 3) {
+                gApp.bodyIrMode = !gApp.bodyIrMode;
+                AudioCmd c{CmdType::SetBodyOutput, gApp.bodyIrMode ? 1 : 0, 0, 0, 0, {}};
+                gApp.queue.push(c);
+            } else if (rightBtn) {
+                gApp.engine->bodyIrSlot().clear();
+            } else {
+                openBodyIrDialog(hwnd);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        for (int i = 0; i < 5; ++i) {
             if (inRect(getPickupBtnRect(i))) {
-                if (gApp.instrumentIdx >= 3) {
+                if (isElecIdx(gApp.instrumentIdx)) {
                     gApp.pickupIdx = i;
                     AudioCmd c{CmdType::SetPickup, i, 0, 0, 0, {}};
                     gApp.queue.push(c);
@@ -1606,7 +2098,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         // Context-aware Physics & Electronics Strip hits
-        if (gApp.instrumentIdx >= 3) {
+        if (isElecIdx(gApp.instrumentIdx)) {
             static constexpr double kBleedVals[4] = {0.0, 470.0, 680.0, 1000.0};
             static constexpr double kCabVals[4]   = {250.0, 450.0, 750.0, 1000.0};
             static constexpr double kOffVals[4]   = {0.0, 0.5e-3, 1.0e-3, 1.5e-3};
@@ -1657,7 +2149,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (int i = 0; i < 8; ++i) {
             if (inRect(getChordBtnRect(i))) {
                 gApp.activeChord = i;
-                gApp.displayFrets = kChords[i].frets;
+                showChordShape(kChords[i].frets);
                 AudioCmd c{};
                 c.type = CmdType::StrumChord;
                 c.a = rightBtn ? 0 : 1; // Left=Down, Right=Up
@@ -1727,7 +2219,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         [[fallthrough]];
     case WM_KEYDOWN: {
         if (lp & (1 << 30)) return 0; // Ignore key auto-repeat
-        if (wp == 'O' && (GetKeyState(VK_CONTROL) & 0x8000)) { openTabDialog(hwnd); return 0; }
+        if (wp == 'O' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (GetKeyState(VK_SHIFT) & 0x8000) openPresetDialog(hwnd, false); // Ctrl+Shift+O: preset
+            else openTabDialog(hwnd);
+            return 0;
+        }
+        if (wp == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)) { openPresetDialog(hwnd, true); return 0; }
         if (wp == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
             gApp.activeTab = (gApp.activeTab + 1) % 3;
             if (gApp.activeTab == 2) gApp.audioView.refreshDevices(gApp.audioCtrl.getSettings(), gApp.midiDeviceNameW);
@@ -1773,10 +2270,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_HOME) { tabStop(); return 0; }
         if (wp == VK_PRIOR) { tabChangeTrack(-1); return 0; }
         if (wp == VK_NEXT) { tabChangeTrack(1); return 0; }
-        if (wp >= '1' && wp <= '5') {
-            int idx = static_cast<int>(wp - '1');
-            gApp.instrumentIdx = idx;
-            AudioCmd c{CmdType::SetInstrument, idx, 0, 0, 0, {}};
+        if ((wp >= '1' && wp <= '9') || wp == '0') {
+            selectInstrument(wp == '0' ? 9 : static_cast<int>(wp - '1'));
+            return 0;
+        }
+        if (wp == 'P') {
+            gApp.sideProfile = !gApp.sideProfile;
+            return 0;
+        }
+        if (wp == 'F') {
+            gApp.fretless = !gApp.fretless;
+            AudioCmd c{CmdType::SetFretless, gApp.fretless ? 1 : 0, 0, 0, 0, {}};
             gApp.queue.push(c);
             return 0;
         }
@@ -1794,7 +2298,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AudioCmd c{};
             c.type = CmdType::StrumChord; c.a = 1; c.x = 0.85;
             c.chordFrets = kChords[gApp.activeChord].frets;
-            gApp.displayFrets = c.chordFrets;
+            showChordShape(c.chordFrets);
             gApp.queue.push(c);
             return 0;
         }
@@ -1850,7 +2354,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DROPFILES: {
         HDROP drop = reinterpret_cast<HDROP>(wp);
         wchar_t path[MAX_PATH * 4];
-        if (DragQueryFileW(drop, 0, path, static_cast<UINT>(std::size(path)))) loadTabFile(hwnd, path);
+        if (DragQueryFileW(drop, 0, path, static_cast<UINT>(std::size(path)))) {
+            const size_t n = wcslen(path);
+            if (n > 5 && _wcsicmp(path + n - 5, L".json") == 0) loadPresetPath(hwnd, path);
+            else loadTabFile(hwnd, path);
+        }
         DragFinish(drop);
         return 0;
     }
@@ -1877,6 +2385,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     gApp.audioView.refreshDevices(savedAudio, gApp.midiDeviceNameW);
 
     // Launch real-time WASAPI audio engine thread
+    gApp.engine = std::make_unique<pg::GuitarEngine>();
     std::thread audioThread(audioThreadMain);
 
     WNDCLASSA wc{};

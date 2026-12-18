@@ -291,6 +291,17 @@ typedef struct clap_plugin_state {
     bool (CLAP_ABI *load)(const clap_plugin_t *plugin, const clap_istream_t *stream);
 } clap_plugin_state_t;
 
+// clap.preset-load (CLAP 1.2): the host asks the plugin to load a preset (main thread)
+#define CLAP_EXT_PRESET_LOAD "clap.preset-load"
+enum {
+    CLAP_PRESET_DISCOVERY_LOCATION_FILE = 0,
+    CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN = 1,
+};
+typedef struct clap_plugin_preset_load {
+    bool (CLAP_ABI *from_location)(const clap_plugin_t *plugin, uint32_t location_kind,
+                                   const char *location, const char *load_key);
+} clap_plugin_preset_load_t;
+
 #ifdef __cplusplus
 }
 #endif

@@ -313,6 +313,20 @@ Comprehensive engineering textbook covering strings (Ch. 2), magnetic/optical/pi
 
 ---
 
+### 4.1 Implementation status (2026-12-18)
+
+| Row | Status | Where |
+|---|---|---|
+| P0 multipole radiation + 3D mics | Done | `acoustic_body.h` ($G_{00}, G_{1x,y,z}$ per mode, Perry $\eta(f)$), virtual-mic presets; `test_physics` Test 13 |
+| P0 LF triplet upgrades | Done | separate $A_{\text{cav}}$/$A_{\text{rad}}$, 3D top/hole/back coordinates, Meyer detuning and $Q_1<Q_2<Q_3$; Test 14 |
+| P1 calibrated mode banks / dreadnought | Done (dreadnought still hand-set, see roadmap 2.1b) | `acoustic_body.h`; Tests 14, 19 |
+| P1 saddle-height rocking torque, longitudinal calibration | Done | `guitar_engine.h` (`fRockTotal` $\propto h_{\text{saddle}}\,\Delta T$, gated by the break-angle switch); Test 16. **Body knock** (static preload release into the body) arises from the pluck release but has no dedicated test yet |
+| P1 circuit & pickup enhancements | Done, eddy loss **partial** | treble bleed, Hi/Lo amp load, pole offset, cable after the volume wiper; Tests 15, 17. Eddy currents are a single parallel $R_{\text{eddy}}$ across the coil, not a Foster $R\|L$ ladder |
+| P2 wood-calibrated electric structure, in-plane sinks | Done | `electric_path.h` (ash vs. mahogany damping; bass bank 0.75× frequency with the bridge on an active antinode, Carruth: roadmap 2.2 bass presets), H-bridge coupling into symmetric dipole modes |
+| P2 verification benchmarks (a)–(f) | Done | `test_physics` Tests 13, 16–19 |
+
+Still open from this review: a Foster-ladder eddy model, a body-knock test, and the measured-data items (2.1b in the roadmap).
+
 ## 5. Housekeeping Note on `papers/`
 
-- Consider removing `papers/01_paper.pdf` (exact duplicate of `papers/On_the_Audibility_of_Electric_Guitar_Tonewood.pdf`) and optionally `papers/Misura_Ita_070222.pdf` (Italian edition of `papers/Measuring_Eng_060222.pdf`) if you want to keep the reference folder deduplicated.
+- The duplicate `papers/01_paper.pdf` and the Italian edition `papers/Misura_Ita_070222.pdf` have been removed; `papers/` now holds one copy of each work (the inventory in §1 lists the original 19 files).

@@ -468,7 +468,7 @@ int main() {
             eng.setActionScale(1.7, true);
             eng.setActionScale(1.0, true);
             bool exact = true;
-            for (int s = 0; s < kNumStrings; ++s) {
+            for (int s = 0; s < kStdStrings; ++s) {
                 for (const StringParams* p : {&eng.modalString(s).params(), &eng.fdtdString(s).params(),
                                               &eng.art(s).params()}) {
                     exact &= p->nutAction == ref[s].nutAction && p->actionAt12th == ref[s].actionAt12th;
@@ -490,7 +490,7 @@ int main() {
                 GuitarEngine& eng = *engHolder;
                 eng.init(static_cast<InstrumentType>(inst), kHostFs, StringSolverType::ModalSav);
                 eng.setActionScale(GuitarEngine::kMinActionScale, true);
-                for (int s = 0; s < kNumStrings; ++s) {
+                for (int s = 0; s < kStdStrings; ++s) {
                     const StringParams& p = eng.art(s).params();
                     for (int f = 1; f < kNumFrets; ++f) {
                         const double xf = p.fretPosition(f), yf = p.barrierHeight(xf);
@@ -638,7 +638,7 @@ int main() {
             peak = std::max(peak, std::abs(l));
         }
         double eStr = 0.0;
-        for (int s = 0; s < kNumStrings; ++s) eStr += eng.stringEnergy(s);
+        for (int s = 0; s < kStdStrings; ++s) eStr += eng.stringEnergy(s);
         ok &= check("Golpe produces sound and leaves energy in all six (unplucked) strings",
                     fin && peak > 0.0 && eStr > 0.0,
                     "peak " + fmtSci(peak) + ", string energy " + fmtSci(eStr) + " J");

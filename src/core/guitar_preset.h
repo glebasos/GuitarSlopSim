@@ -1,0 +1,449 @@
+#pragma once
+
+// JSON guitar presets / "Guitar Builder" (roadmap 2.4).
+// One file carries everything the CLAP plugin and the standalone app can set: the instrument,
+// solver, per-course tuning, fretless board, body output + user IR path, the electronics, the
+// technique settings and the deep build overrides (scale, gauges, action, pickups, circuit).
+// Main thread only (allocates). Unknown keys are ignored and missing keys keep their defaults,
+// so older and newer files load both ways.
+
+#include "guitar_engine.h"
+#include "performance_layer.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace pg {
+
+struct GuitarPreset {
+    std::string name = "Untitled";
+    InstrumentType instrument = InstrumentType::ClassicalSpruce;
+    StringSolverType solver = StringSolverType::ModalSav;
+    std::array<int, kMaxStrings> tuning{};   // open MIDI note per course, low first (0 = standard)
+    bool fretless = false;
+    int bodyOutput = 0;                      // BodyOutputMode
+    std::string irPath;                      // user mic/piezo transfer filter (not embedded)
+    double actionScale = 1.0;
+    double fretboardRadiusM = 0.0;           // 0 = the instrument's own
+    int tremolo = 0;                         // TremoloType
+    bool hBridge = false;
+    int micPreset = 0;                       // VirtualMicPreset
+    bool neckDeadSpots = true;
+    // electronics
+    int pickupSelector = 4;
+    double elecVolume = 1.0, elecTone = 0.88;
+    double trebleBleedPf = 0.0, ampInputOhms = 1.0e6, cableCapPf = 450.0, poleOffsetMm = 0.0;
+    // technique
+    int pluckStyle = 1;
+    double pickPosition = 0.82, palmMute = 0.0;
+    int playMode = 0;
+    double palmDistanceMm = 18.0;
+    int harmonicNumber = 3;
+    double harmonicOffsetMm = 0.0, slideMs = 120.0, squeak = 0.5;
+    int pitchWheel = 0;
+    double vibratoRateHz = 5.5;
+    double strumMs = 22.0;
+    bool strumAlternate = true;
+    int strumTriggerKey = 84;
+    double outputGainDb = 0.0;
+    // deep build
+    BuildOverrides build{};
+};
+
+// ------------------------------------------------------------------------------- JSON (tiny)
+namespace json {
+
+struct Value {
+    enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<Value> arr;
+    std::map<std::string, Value> obj;
+
+    const Value* get(const std::string& k) const {
+        if (kind != Kind::Object) return nullptr;
+        auto it = obj.find(k);
+        return it == obj.end() ? nullptr : &it->second;
+    }
+};
+
+class Parser {
+public:
+    explicit Parser(const std::string& s) : s_(s) {}
+    bool parse(Value& out, std::string* err) {
+        bool ok = value(out, 0);
+        ws();
+        if (ok && i_ != s_.size()) ok = fail("trailing characters");
+        if (!ok && err) *err = err_ + " at offset " + std::to_string(i_);
+        return ok;
+    }
+
+private:
+    const std::string& s_;
+    size_t i_ = 0;
+    std::string err_;
+
+    bool fail(const char* m) { err_ = m; return false; }
+    void ws() { while (i_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[i_]))) ++i_; }
+    bool lit(const char* w) {
+        const size_t n = std::strlen(w);
+        if (s_.compare(i_, n, w) != 0) return false;
+        i_ += n;
+        return true;
+    }
+    bool value(Value& v, int depth) {
+        if (depth > 32) return fail("nesting too deep");
+        ws();
+        if (i_ >= s_.size()) return fail("unexpected end");
+        const char c = s_[i_];
+        if (c == '{') return object(v, depth);
+        if (c == '[') return array(v, depth);
+        if (c == '"') { v.kind = Value::Kind::String; return string(v.str); }
+        if (lit("true")) { v.kind = Value::Kind::Bool; v.b = true; return true; }
+        if (lit("false")) { v.kind = Value::Kind::Bool; v.b = false; return true; }
+        if (lit("null")) { v.kind = Value::Kind::Null; return true; }
+        return number(v);
+    }
+    bool number(Value& v) {
+        const char* b = s_.c_str() + i_;
+        char* e = nullptr;
+        const double d = std::strtod(b, &e);
+        if (e == b) return fail("bad value");
+        i_ += static_cast<size_t>(e - b);
+        v.kind = Value::Kind::Number;
+        v.num = d;
+        return true;
+    }
+    bool string(std::string& out) {
+        ++i_; // opening quote
+        out.clear();
+        while (i_ < s_.size()) {
+            char c = s_[i_++];
+            if (c == '"') return true;
+            if (c != '\\') { out += c; continue; }
+            if (i_ >= s_.size()) break;
+            c = s_[i_++];
+            switch (c) {
+            case 'n': out += '\n'; break;
+            case 't': out += '\t'; break;
+            case 'r': out += '\r'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'u': {
+                if (i_ + 4 > s_.size()) return fail("bad \\u escape");
+                const unsigned cp = static_cast<unsigned>(std::strtoul(s_.substr(i_, 4).c_str(), nullptr, 16));
+                i_ += 4;
+                // BMP only, UTF-8 encoded (presets are ASCII in practice)
+                if (cp < 0x80) out += static_cast<char>(cp);
+                else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+                else { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+                break;
+            }
+            default: out += c; break; // \" \\ \/
+            }
+        }
+        return fail("unterminated string");
+    }
+    bool array(Value& v, int depth) {
+        ++i_;
+        v.kind = Value::Kind::Array;
+        ws();
+        if (i_ < s_.size() && s_[i_] == ']') { ++i_; return true; }
+        while (true) {
+            v.arr.emplace_back();
+            if (!value(v.arr.back(), depth + 1)) return false;
+            ws();
+            if (i_ < s_.size() && s_[i_] == ',') { ++i_; continue; }
+            if (i_ < s_.size() && s_[i_] == ']') { ++i_; return true; }
+            return fail("expected , or ]");
+        }
+    }
+    bool object(Value& v, int depth) {
+        ++i_;
+        v.kind = Value::Kind::Object;
+        ws();
+        if (i_ < s_.size() && s_[i_] == '}') { ++i_; return true; }
+        while (true) {
+            ws();
+            if (i_ >= s_.size() || s_[i_] != '"') return fail("expected key");
+            std::string k;
+            if (!string(k)) return false;
+            ws();
+            if (i_ >= s_.size() || s_[i_] != ':') return fail("expected :");
+            ++i_;
+            if (!value(v.obj[k], depth + 1)) return false;
+            ws();
+            if (i_ < s_.size() && s_[i_] == ',') { ++i_; continue; }
+            if (i_ < s_.size() && s_[i_] == '}') { ++i_; return true; }
+            return fail("expected , or }");
+        }
+    }
+};
+
+inline std::string escape(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        switch (c) {
+        case '"': o += "\\\""; break;
+        case '\\': o += "\\\\"; break;
+        case '\n': o += "\\n"; break;
+        case '\t': o += "\\t"; break;
+        case '\r': o += "\\r"; break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+            else o += c;
+        }
+    }
+    return o;
+}
+
+} // namespace json
+
+// ------------------------------------------------------------------------------- write / read
+inline std::string presetToJson(const GuitarPreset& p) {
+    std::ostringstream o;
+    o.precision(10);
+    auto num = [&](const char* k, double v, bool comma = true) { o << "    \"" << k << "\": " << v << (comma ? ",\n" : "\n"); };
+    auto flag = [&](const char* k, bool v) { o << "    \"" << k << "\": " << (v ? "true" : "false") << ",\n"; };
+    auto str = [&](const char* k, const std::string& v) { o << "    \"" << k << "\": \"" << json::escape(v) << "\",\n"; };
+    const int nCourses = makeStringLayout(p.instrument).numCourses;
+    o << "{\n";
+    o << "  \"format\": \"PhysicalGuitar preset\",\n  \"version\": 1,\n";
+    o << "  \"name\": \"" << json::escape(p.name) << "\",\n";
+    o << "  \"instrument\": {\n";
+    num("index", static_cast<int>(p.instrument));
+    str("name", instrumentName(p.instrument));
+    str("solver", p.solver == StringSolverType::FdtdSav ? "fdtd" : "modal");
+    o << "    \"tuning\": [";
+    for (int c = 0; c < nCourses; ++c) o << (c ? ", " : "") << p.tuning[c];
+    o << "],\n";
+    flag("fretless", p.fretless);
+    num("actionScale", p.actionScale);
+    num("fretboardRadiusMm", 1000.0 * p.fretboardRadiusM);
+    num("tremolo", p.tremolo);
+    flag("hBridge", p.hBridge);
+    num("micPreset", p.micPreset);
+    flag("neckDeadSpots", p.neckDeadSpots);
+    num("bodyOutput", p.bodyOutput);
+    o << "    \"irPath\": \"" << json::escape(p.irPath) << "\"\n  },\n";
+    o << "  \"electronics\": {\n";
+    num("pickupSelector", p.pickupSelector);
+    num("volume", p.elecVolume);
+    num("tone", p.elecTone);
+    num("trebleBleedPf", p.trebleBleedPf);
+    num("ampInputOhms", p.ampInputOhms);
+    num("cableCapPf", p.cableCapPf);
+    num("poleOffsetMm", p.poleOffsetMm, false);
+    o << "  },\n";
+    o << "  \"technique\": {\n";
+    num("pluckStyle", p.pluckStyle);
+    num("pickPosition", p.pickPosition);
+    num("palmMute", p.palmMute);
+    num("playMode", p.playMode);
+    num("palmDistanceMm", p.palmDistanceMm);
+    num("harmonicNumber", p.harmonicNumber);
+    num("harmonicOffsetMm", p.harmonicOffsetMm);
+    num("slideMs", p.slideMs);
+    num("squeak", p.squeak);
+    num("pitchWheel", p.pitchWheel);
+    num("vibratoRateHz", p.vibratoRateHz);
+    num("strumMs", p.strumMs);
+    flag("strumAlternate", p.strumAlternate);
+    num("strumTriggerKey", p.strumTriggerKey);
+    num("outputGainDb", p.outputGainDb, false);
+    o << "  },\n";
+    const BuildOverrides& b = p.build;
+    o << "  \"build\": {\n";
+    o << "    \"_comment\": \"0 keeps the instrument's own value\",\n";
+    num("scaleLengthMm", 1000.0 * b.scaleLength);
+    o << "    \"gauge\": [";
+    for (int c = 0; c < nCourses; ++c) o << (c ? ", " : "") << b.gauge[c];
+    o << "],\n";
+    num("actionAt12thMm", 1000.0 * b.actionAt12th);
+    num("nutActionMm", 1000.0 * b.nutAction);
+    num("fretCrownHeightMm", 1000.0 * b.fretCrownHeight);
+    o << "    \"pickupPosition\": [" << b.pickupPos[0] << ", " << b.pickupPos[1] << ", " << b.pickupPos[2] << "],\n";
+    o << "    \"pickupHeightMm\": [" << 1000.0 * b.pickupHeight[0] << ", " << 1000.0 * b.pickupHeight[1] << ", "
+      << 1000.0 * b.pickupHeight[2] << "],\n";
+    num("coilH", b.coilL);
+    num("coilOhm", b.coilR);
+    num("coilPf", 1.0e12 * b.coilC);
+    num("volumePotKOhm", 1.0e-3 * b.volPot);
+    num("tonePotKOhm", 1.0e-3 * b.tonePot);
+    num("toneCapNf", 1.0e9 * b.toneCap, false);
+    o << "  }\n}\n";
+    return o.str();
+}
+
+inline bool presetFromJson(const std::string& text, GuitarPreset& out, std::string* err = nullptr) {
+    json::Value root;
+    json::Parser ps(text);
+    if (!ps.parse(root, err)) return false;
+    if (root.kind != json::Value::Kind::Object) { if (err) *err = "not a JSON object"; return false; }
+    GuitarPreset p;
+    auto num = [](const json::Value* sec, const char* k, double& v, double lo, double hi) {
+        const json::Value* x = sec ? sec->get(k) : nullptr;
+        if (x && x->kind == json::Value::Kind::Number && std::isfinite(x->num)) v = std::clamp(x->num, lo, hi);
+    };
+    auto inum = [&](const json::Value* sec, const char* k, int& v, int lo, int hi) {
+        double d = v;
+        num(sec, k, d, lo, hi);
+        v = static_cast<int>(std::lround(d));
+    };
+    auto flag = [](const json::Value* sec, const char* k, bool& v) {
+        const json::Value* x = sec ? sec->get(k) : nullptr;
+        if (x && x->kind == json::Value::Kind::Bool) v = x->b;
+        else if (x && x->kind == json::Value::Kind::Number) v = x->num != 0.0;
+    };
+    auto str = [](const json::Value* sec, const char* k, std::string& v) {
+        const json::Value* x = sec ? sec->get(k) : nullptr;
+        if (x && x->kind == json::Value::Kind::String) v = x->str;
+    };
+    auto arr = [](const json::Value* sec, const char* k, double* v, int n, double scale, double lo, double hi) {
+        const json::Value* x = sec ? sec->get(k) : nullptr;
+        if (!x || x->kind != json::Value::Kind::Array) return;
+        for (int i = 0; i < n && i < static_cast<int>(x->arr.size()); ++i)
+            if (x->arr[i].kind == json::Value::Kind::Number && std::isfinite(x->arr[i].num))
+                v[i] = (x->arr[i].num <= 0.0) ? 0.0 : std::clamp(x->arr[i].num * scale, lo, hi);
+    };
+
+    str(&root, "name", p.name);
+    const json::Value* in = root.get("instrument");
+    int idx = static_cast<int>(p.instrument);
+    inum(in, "index", idx, 0, kNumInstruments - 1);
+    p.instrument = static_cast<InstrumentType>(idx);
+    std::string solver;
+    str(in, "solver", solver);
+    p.solver = (solver == "fdtd") ? StringSolverType::FdtdSav : StringSolverType::ModalSav;
+    {
+        double t[kMaxStrings]{};
+        arr(in, "tuning", t, kMaxStrings, 1.0, 0.0, 127.0);
+        for (int c = 0; c < kMaxStrings; ++c) p.tuning[c] = static_cast<int>(std::lround(t[c]));
+    }
+    flag(in, "fretless", p.fretless);
+    num(in, "actionScale", p.actionScale, GuitarEngine::kMinActionScale, GuitarEngine::kMaxActionScale);
+    double radMm = 1000.0 * p.fretboardRadiusM;
+    num(in, "fretboardRadiusMm", radMm, 0.0, 2000.0);
+    p.fretboardRadiusM = 1.0e-3 * radMm;
+    inum(in, "tremolo", p.tremolo, 0, 2);
+    flag(in, "hBridge", p.hBridge);
+    inum(in, "micPreset", p.micPreset, 0, kNumVirtualMicPresets - 1);
+    flag(in, "neckDeadSpots", p.neckDeadSpots);
+    inum(in, "bodyOutput", p.bodyOutput, 0, 1);
+    str(in, "irPath", p.irPath);
+
+    const json::Value* el = root.get("electronics");
+    inum(el, "pickupSelector", p.pickupSelector, 0, 4);
+    num(el, "volume", p.elecVolume, 0.0, 1.0);
+    num(el, "tone", p.elecTone, 0.0, 1.0);
+    num(el, "trebleBleedPf", p.trebleBleedPf, 0.0, 1500.0);
+    num(el, "ampInputOhms", p.ampInputOhms, 10.0e3, 10.0e6);
+    num(el, "cableCapPf", p.cableCapPf, 50.0, 1500.0);
+    num(el, "poleOffsetMm", p.poleOffsetMm, -2.0, 2.0);
+
+    const json::Value* te = root.get("technique");
+    inum(te, "pluckStyle", p.pluckStyle, 0, 5);
+    num(te, "pickPosition", p.pickPosition, 0.15, 0.95);
+    num(te, "palmMute", p.palmMute, 0.0, 1.0);
+    inum(te, "playMode", p.playMode, 0, kNumPlayModes - 1);
+    num(te, "palmDistanceMm", p.palmDistanceMm, 10.0, 45.0);
+    inum(te, "harmonicNumber", p.harmonicNumber, 2, 7);
+    num(te, "harmonicOffsetMm", p.harmonicOffsetMm, -3.0, 3.0);
+    num(te, "slideMs", p.slideMs, 20.0, 600.0);
+    num(te, "squeak", p.squeak, 0.0, 1.0);
+    inum(te, "pitchWheel", p.pitchWheel, 0, 2);
+    num(te, "vibratoRateHz", p.vibratoRateHz, 3.0, 9.0);
+    num(te, "strumMs", p.strumMs, 2.0, 120.0);
+    flag(te, "strumAlternate", p.strumAlternate);
+    inum(te, "strumTriggerKey", p.strumTriggerKey, 36, 108);
+    num(te, "outputGainDb", p.outputGainDb, -18.0, 18.0);
+
+    const json::Value* bu = root.get("build");
+    BuildOverrides& b = p.build;
+    double v = 0.0;
+    v = 1000.0 * b.scaleLength; num(bu, "scaleLengthMm", v, 0.0, 950.0); b.scaleLength = 1.0e-3 * v;
+    arr(bu, "gauge", b.gauge.data(), kMaxStrings, 1.0, 0.6, 1.6);
+    v = 1000.0 * b.actionAt12th; num(bu, "actionAt12thMm", v, 0.0, 6.0); b.actionAt12th = 1.0e-3 * v;
+    v = 1000.0 * b.nutAction; num(bu, "nutActionMm", v, 0.0, 2.0); b.nutAction = 1.0e-3 * v;
+    v = 1000.0 * b.fretCrownHeight; num(bu, "fretCrownHeightMm", v, 0.0, 1.6); b.fretCrownHeight = 1.0e-3 * v;
+    arr(bu, "pickupPosition", b.pickupPos, 3, 1.0, 0.55, 0.98);
+    arr(bu, "pickupHeightMm", b.pickupHeight, 3, 1.0e-3, 0.8e-3, 8.0e-3);
+    num(bu, "coilH", b.coilL, 0.0, 15.0);
+    num(bu, "coilOhm", b.coilR, 0.0, 25.0e3);
+    v = 1.0e12 * b.coilC; num(bu, "coilPf", v, 0.0, 1000.0); b.coilC = 1.0e-12 * v;
+    v = 1.0e-3 * b.volPot; num(bu, "volumePotKOhm", v, 0.0, 2000.0); b.volPot = 1.0e3 * v;
+    v = 1.0e-3 * b.tonePot; num(bu, "tonePotKOhm", v, 0.0, 2000.0); b.tonePot = 1.0e3 * v;
+    v = 1.0e9 * b.toneCap; num(bu, "toneCapNf", v, 0.0, 220.0); b.toneCap = 1.0e-9 * v;
+
+    out = std::move(p);
+    return true;
+}
+
+inline bool savePresetFile(const std::string& path, const GuitarPreset& p, std::string* err = nullptr) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) { if (err) *err = "cannot write " + path; return false; }
+    f << presetToJson(p);
+    return static_cast<bool>(f);
+}
+
+inline bool loadPresetFile(const std::string& path, GuitarPreset& out, std::string* err = nullptr) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { if (err) *err = "cannot open " + path; return false; }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    if (ss.str().size() > (1u << 20)) { if (err) *err = "file too large for a preset"; return false; }
+    return presetFromJson(ss.str(), out, err);
+}
+
+// Apply a preset to an engine + performance layer (main thread / init time: re-inits the engine
+// and loads the IR). The plugin and the app map the same fields onto their own parameters.
+inline void applyPreset(const GuitarPreset& p, GuitarEngine& e, PerformanceLayer& perf, double hostFs,
+                        std::string* irErr = nullptr) {
+    e.setBuildOverrides(p.build);
+    e.init(p.instrument, hostFs, p.solver, &p.tuning);
+    e.setFretless(p.fretless);
+    e.setActionScale(p.actionScale, true);
+    e.setFretboardRadius(p.fretboardRadiusM > 0.0 ? p.fretboardRadiusM : e.instrumentFretboardRadius());
+    e.setTremoloType(static_cast<TremoloType>(p.tremolo));
+    e.setHorizontalBridgeCoupling(p.hBridge, true);
+    e.setVirtualMicPreset(static_cast<VirtualMicPreset>(p.micPreset));
+    e.setNeckDeadSpotsEnabled(p.neckDeadSpots);
+    e.setPickupSelector(static_cast<ElectricPath::PickupSelector>(p.pickupSelector));
+    e.setElectricKnobs(p.elecVolume, p.elecTone);
+    e.setElectricTrebleBleedPf(p.trebleBleedPf);
+    e.setElectricAmpInputOhms(p.ampInputOhms);
+    e.setElectricCableCapPf(p.cableCapPf);
+    e.setElectricPoleOffsetY(1.0e-3 * p.poleOffsetMm);
+    e.setSqueakLevel(p.squeak);
+    e.setBodyOutputMode(static_cast<BodyOutputMode>(p.bodyOutput));
+    if (p.irPath.empty()) e.bodyIrSlot().clear();
+    else if (!e.loadBodyIr(p.irPath, irErr)) e.bodyIrSlot().clear();
+
+    perf.init(hostFs);
+    perf.syncEngine(e);
+    perf.setPluckStyle(static_cast<PluckStyle>(p.pluckStyle));
+    perf.setPickPosition(p.pickPosition);
+    perf.setPalmMute(e, p.palmMute);
+    perf.setPlayMode(static_cast<PlayMode>(p.playMode));
+    perf.setPalmDistance(e, 1.0e-3 * p.palmDistanceMm);
+    perf.setHarmonicNumber(p.harmonicNumber);
+    perf.setHarmonicOffset(1.0e-3 * p.harmonicOffsetMm);
+    perf.setSlideTime(1.0e-3 * p.slideMs);
+    perf.setPitchWheelMode(static_cast<PitchWheelMode>(p.pitchWheel));
+    perf.setVibratoRate(p.vibratoRateHz);
+    perf.setStrumSpeedMs(p.strumMs);
+    perf.setStrumAlternate(p.strumAlternate);
+    perf.setStrumTriggerKey(p.strumTriggerKey);
+}
+
+} // namespace pg

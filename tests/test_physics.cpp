@@ -145,9 +145,9 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
         body->reset();
         const int nDir = 32768;
         std::vector<double> pFront(nDir), pSide(nDir);
-        std::array<double, AcousticBody::kNumBridgeCh> fAntisym{};
+        std::array<double, AcousticBody::kMaxBridgeCh> fAntisym{};
         fAntisym[0] = -10.0; fAntisym[5] = 10.0; // excite T(2,1) cross-dipole strongly
-        std::array<double, AcousticBody::kNumBridgeCh> fZero{};
+        std::array<double, AcousticBody::kMaxBridgeCh> fZero{};
         for (int n = 0; n < nDir; ++n) {
             body->prepareFreeVelocities();
             body->finishStep((n == 0) ? fAntisym : fZero, pFront[n], pSide[n]);
@@ -158,8 +158,8 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
         body->setVirtualMics({1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0});
         body->reset();
         std::vector<double> pFrontLF(nDir), pRearLF(nDir);
-        std::array<double, AcousticBody::kNumBridgeCh> fSym{};
-        for (int s = 0; s < kNumStrings; ++s) fSym[s] = 5.0;
+        std::array<double, AcousticBody::kMaxBridgeCh> fSym{};
+        for (int s = 0; s < kStdStrings; ++s) fSym[s] = 5.0;
         for (int n = 0; n < nDir; ++n) {
             body->prepareFreeVelocities();
             body->finishStep((n == 0) ? fSym : fZero, pFrontLF[n], pRearLF[n]);
@@ -449,8 +449,8 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
                 {{ 0.0,  1.0,  0.0}, { 0.0, -1.0,  0.0}},
                 {{ 0.0,  0.0,  1.0}, { 0.0,  0.0, -1.0}},
             };
-            std::array<double, AcousticBody::kNumBridgeCh> fSym{}, fZero{};
-            for (int s = 0; s < kNumStrings; ++s) fSym[s] = 5.0;
+            std::array<double, AcousticBody::kMaxBridgeCh> fSym{}, fZero{};
+            for (int s = 0; s < kStdStrings; ++s) fSym[s] = 5.0;
 
             std::vector<double> pwr(nImp / 2, 0.0);
             for (int p = 0; p < 3; ++p) {
@@ -506,14 +506,14 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
         bodyH->init(InstrumentType::ClassicalSpruce, fs, true);
         const int nDir = 32768;
         std::vector<double> vV0(nDir, 0.0), vH0(nDir, 0.0);
-        std::array<double, AcousticBody::kNumBridgeCh> fImp{}, fZero{};
+        std::array<double, AcousticBody::kMaxBridgeCh> fImp{}, fZero{};
         fImp[0] = 10.0; // vertical impulse on Low E2 saddle
         for (int n = 0; n < nDir; ++n) {
             auto vf = bodyH->prepareFreeVelocities();
             double l = 0.0, r = 0.0;
             bodyH->finishStep((n == 0) ? fImp : fZero, l, r);
             vV0[n] = vf[0];
-            vH0[n] = vf[kNumStrings + 0];
+            vH0[n] = vf[kStdStrings + 0];
         }
         const double yRatioT21 = magAtHz(vH0, fs, 229.9) / std::max(1e-15, magAtHz(vV0, fs, 229.9));
         const double yRatioT22 = magAtHz(vH0, fs, 544.2) / std::max(1e-15, magAtHz(vV0, fs, 544.2));
@@ -633,7 +633,7 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
 
             auto totalE = [&]() {
                 double e = eng->totalMechanicalEnergy();
-                for (int s = 0; s < kNumStrings; ++s) e += eng->modalString(s).pointSpringEnergy();
+                for (int s = 0; s < kStdStrings; ++s) e += eng->modalString(s).pointSpringEnergy();
                 return e;
             };
             double ePrev = totalE();

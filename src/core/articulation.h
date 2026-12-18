@@ -87,7 +87,8 @@ struct ArticulationFrame {
 
 enum class HarmonicType { Natural, Artificial, Pinch, Tapped };
 enum class VibratoMode { Auto, Transverse, Axial };
-enum class SlideMaterial { Glass, Brass };
+// Flesh = a fretless fingertip pressing the string onto the board (roadmap 2.2)
+enum class SlideMaterial { Glass, Brass, Flesh };
 
 class StringArticulation {
 public:
@@ -111,6 +112,7 @@ public:
         vibMode_ = p.isNylon ? VibratoMode::Axial : VibratoMode::Transverse;
         for (auto& f : fingers_) f = FingerSlot{};
         for (auto& d : dyn_) d = DynPoint{};
+        bottleneck_ = Bottleneck{}; // a re-init (new instrument) must not keep a slide / fretless stop
         bendTarget_ = bendCur_ = 0.0;
         tensionOffset_ = 0.0;
         pressCents_ = pressCentsTarget_ = 0.0;
@@ -149,6 +151,7 @@ public:
     // Plain fretting: slot 0 takes the fret (teleports, keeps its press), all other fingers lift.
     void setFret(int fret, double press01 = 1.0) {
         const int f = std::clamp(fret, 0, kNumFrets);
+        if (p_.fretless) { fretlessStop(f, press01); return; }
         slide_.active = false;
         for (int i = 1; i < kMaxFingers; ++i) liftFinger(i, 2.5e-3);
         if (hammerSlot_ > 0) hammerSlot_ = -1;
@@ -172,6 +175,7 @@ public:
     // implicit spring), and the fret clamp takes over once the string has seated on the crown.
     void hammerOn(int fret, double vel01, bool tapping = false) {
         const int f = std::clamp(fret, 1, kNumFrets);
+        if (p_.fretless) { fretlessHammer(f, vel01, tapping); return; }
         const int cur = speakingFret();
         if (f < cur) { pullOff(f, vel01); return; }
         if (f == cur) return;
@@ -208,6 +212,7 @@ public:
     // finger hooks the string laterally at x_high for tau_hook, then the fret clamp at x_high
     // lifts in tau_lift while the hook slips off (left-hand pluck at beta = 1 - 2^(-df/12)).
     void pullOff(int fretLow, double vel01) {
+        if (p_.fretless) { fretlessPullOff(fretLow, vel01); return; }
         const int hi = speakingSlot();
         if (hi < 0) return;
         const int fHigh = fingers_[hi].fret;
@@ -257,6 +262,11 @@ public:
     // Fretted glissando of the speaking finger to `fret` (minimum-jerk finger trajectory)
     void slideTo(int fret, double durationSec) {
         const int to = std::clamp(fret, 1, kNumFrets);
+        if (p_.fretless) {
+            if (bottleneck_.on) glideBottleneck(static_cast<double>(to), durationSec);
+            else fretlessStop(to, 1.0);
+            return;
+        }
         const int hi = speakingSlot();
         if (hi < 0) { setFret(to, 1.0); return; }
         if (hammerSlot_ >= 0) seatNow(fingers_[hammerSlot_]);
@@ -584,7 +594,35 @@ public:
     double baseTension() const { return T0_; }
     bool tensionDirty() const { return tensionDirty_; }
     void markTensionDirty() { tensionDirty_ = true; }
-    int speakingFret() const { const int s = speakingSlot(); return s >= 0 ? fingers_[s].fret : 0; }
+    int speakingFret() const {
+        if (p_.fretless)
+            return (bottleneck_.on && bottleneck_.material == SlideMaterial::Flesh)
+                ? std::clamp(static_cast<int>(std::lround(bottleneck_.pos)), 0, kNumFrets) : 0;
+        const int s = speakingSlot();
+        return s >= 0 ? fingers_[s].fret : 0;
+    }
+    bool fretless() const { return p_.fretless; }
+    // Fretless board (no crowns: the board is the barrier; stopping by the fingertip flesh).
+    // Allocation-free; a stopped note is carried over to the other stopping mechanism.
+    void setFretless(bool on) {
+        if (on == p_.fretless) return;
+        const int f = speakingFret();
+        p_.fretless = on;
+        for (int k = 1; k <= kNumFrets; ++k) {
+            crownY_[k] = p_.barrierHeight(fretX_[k]);
+            crownOff_[k] = crownY_[k] - p_.actionLine(fretX_[k]);
+        }
+        obstacleDirty_ = true;
+        if (on) {
+            for (int i = 0; i < kMaxFingers; ++i) liftFinger(i, 2.0e-3);
+            hammerSlot_ = -1;
+            slide_.active = false;
+            if (f > 0) fretlessStop(f, 1.0);
+        } else {
+            if (bottleneck_.on && bottleneck_.material == SlideMaterial::Flesh) bottleneck_.on = false;
+            if (f > 0) setFret(f, 1.0);
+        }
+    }
     // Frets a slap/pop strike can drive the string onto: pushed down at x_s, the string meets
     // the nearest crowns on both sides (the bridge-side neighbour or, past the end of the board,
     // a second nut-side fret) plus the one before. Only frets above the speaking fret.
@@ -950,6 +988,52 @@ private:
         emitFinger(fr, k + 1, press, w, a, bumpMul);
     }
 
+    // ---- fretless stopping: the fingertip as a soft dual-anchor stop pressing onto the board
+    void fretlessStop(int fret, double press01) {
+        if (fret <= 0) {
+            if (bottleneck_.on && bottleneck_.material == SlideMaterial::Flesh) bottleneck_.on = false;
+            return;
+        }
+        setBottleneck(true, static_cast<double>(fret), std::max(0.05, press01), SlideMaterial::Flesh);
+    }
+    void fretlessHammer(int fret, double vel01, bool tapping) {
+        const bool silent = !(bottleneck_.on && bottleneck_.material == SlideMaterial::Flesh);
+        fretlessStop(fret, 1.0);
+        // The fingertip slaps the string onto the board: a short downward strike at the stop
+        // (stronger for a tap, and the only excitation when the string was not ringing)
+        const double v = std::clamp(vel01, 0.0, 1.0);
+        PluckEvent ev;
+        ev.posNorm = std::clamp(p_.fretPosition(fret) / L_ + 0.01, 0.02, 0.95);
+        ev.forceN = (tapping || silent ? 1.2 : 0.4) + (tapping ? 4.0 : 2.0) * v * v;
+        ev.angleRad = 0.0;
+        ev.widthM = 5.0e-3;
+        ev.attackSec = 1.0e-3;
+        ev.releaseSec = 0.4e-3;
+        ev.contactDamp = 0.0;
+        ev.scrapeLevel = 0.0;
+        ev.downstroke = true;
+        triggerAux(ev);
+    }
+    void fretlessPullOff(int fretLow, double vel01) {
+        if (!(bottleneck_.on && bottleneck_.material == SlideMaterial::Flesh)) return;
+        const double xHigh = p_.fretPositionF(bottleneck_.pos);
+        const int fLow = std::clamp(fretLow, 0, std::max(0, speakingFret() - 1));
+        fretlessStop(fLow, 1.0);
+        // The leaving fingertip plucks sideways (left-hand pluck), as on a fretted pull-off
+        const double v = std::clamp(vel01, 0.0, 1.0);
+        PluckEvent ev;
+        ev.posNorm = std::clamp(xHigh / L_, 0.02, 0.95);
+        ev.forceN = 0.6 + 3.6 * v * v;
+        ev.angleRad = kPi - 1.31;
+        ev.widthM = 5.5e-3;
+        ev.attackSec = 1.0e-2 - 6.0e-3 * v;
+        ev.releaseSec = 1.5e-3 - 0.7e-3 * v;
+        ev.contactDamp = 0.0;
+        ev.scrapeLevel = 0.004 * v;
+        ev.downstroke = true;
+        triggerAux(ev);
+    }
+
     PG_NOINLINE void emitBottleneck(ArticulationFrame& fr, double Z0) {
         Bottleneck& b = bottleneck_;
         if (b.glideActive) {
@@ -964,8 +1048,11 @@ private:
         const double x = p_.fretPositionF(b.pos);
         b.vx = (b.xPrev < 0.0) ? 0.0 : (x - b.xPrev) / dt_;
         b.xPrev = x;
-        const double kSl = (b.material == SlideMaterial::Glass) ? 4.0e5 : 8.0e5;
-        const double cSl = (b.material == SlideMaterial::Glass) ? 0.25 : 0.12;
+        // Flesh (fretless fingertip): softer and far lossier than glass/brass (the pad flesh), and
+        // it presses the string down onto the board instead of resting on top of it
+        const bool flesh = (b.material == SlideMaterial::Flesh);
+        const double kSl = flesh ? 1.5e5 : (b.material == SlideMaterial::Glass) ? 4.0e5 : 8.0e5;
+        const double cSl = flesh ? 3.0 : (b.material == SlideMaterial::Glass) ? 0.25 : 0.12;
         const double u = x / kAnchorSpacing;
         const int a = std::clamp(static_cast<int>(std::floor(u)), 1, nAnchors_ - 2);
         const double al = std::clamp(u - a, 0.0, 1.0);
@@ -975,11 +1062,13 @@ private:
             OpRequest& op = pushOp(fr, PointRef{PointKind::Anchor, a + j, anchorPosition(a + j), 0.0}, true);
             op.kS = kSl * b.env * w;
             op.c = cSl * b.env * w;
+            if (flesh) op.yT[0] = p_.actionLine(anchorPosition(a + j)); // the board under the anchor
         }
-        if (b.behindMute > 1e-4) {
+        const double behind = flesh ? 1.0 : b.behindMute; // the rest of the fingertip damps the nut side
+        if (behind > 1e-4) {
             const int ab = std::clamp(static_cast<int>(std::lround((x - 0.018) / kAnchorSpacing)), 1, nAnchors_ - 1);
             OpRequest& op = pushOp(fr, PointRef{PointKind::Anchor, ab, anchorPosition(ab), 0.0}, false);
-            op.c = 2.0 * Z0 * b.behindMute * b.env;
+            op.c = 2.0 * Z0 * behind * b.env;
         }
     }
 
