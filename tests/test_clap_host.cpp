@@ -147,8 +147,8 @@ int main() {
     const uint32_t nParams = params->count(plug);
     clap_note_port_info_t npi{};
     nPorts->get(plug, 0, true, &npi);
-    ok &= check("Extensions: 26 params (8 original + 10 technique + 7 physics/circuit + Action), MPE note dialect",
-                nParams == 26 && (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0,
+    ok &= check("Extensions: 31 params (8 original + 10 technique + 7 physics/circuit + Action + 5 layout/strum/body), MPE note dialect",
+                nParams == 31 && (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0,
                 "params=" + std::to_string(nParams) + ", audioOut=" + std::to_string(aPorts->count(plug, false)) +
                     ", noteIn=" + std::to_string(nPorts->count(plug, true)));
     bool infoOk = true;
@@ -161,6 +161,14 @@ int main() {
                   params->value_to_text(plug, i, v, txt, sizeof(txt));
     }
     ok &= check("Every parameter has info, its default value and a text form", infoOk);
+    {
+        clap_param_info_t info{};
+        char txt[64] = "";
+        params->get_info(plug, 0, &info);
+        params->value_to_text(plug, 0, 9.0, txt, sizeof(txt));
+        ok &= check("Instrument parameter covers all 10 instruments (incl. bass, 7/8-string, 12-string)",
+                    info.max_value == 9.0 && std::string(txt).find("12") != std::string::npos, txt);
+    }
 
     // State: v2 round trip (with a host that reads 5 bytes at a time)
     {
@@ -169,8 +177,116 @@ int main() {
         ms.maxRead = 5;
         clap_istream_t is{&ms, MemStream::read};
         const bool rt = state->save(plug, &os) && state->load(plug, &is);
-        ok &= check("State v2 save/load round trip with partial reads", rt && ms.data.size() == 12 + 8 * 26,
+        uint32_t ver = 0;
+        if (ms.data.size() >= 8) std::memcpy(&ver, ms.data.data() + 4, 4);
+        ok &= check("State v4 save/load round trip with partial reads (params + IR path + build JSON)",
+                    rt && ver == 4 && ms.data.size() > 12 + 8 * 31 + 8,
                     std::to_string(ms.data.size()) + " bytes");
+    }
+    // State: a v2 blob (26 params, no IR path) still loads; the 5 newer params keep their defaults
+    {
+        MemStream ms;
+        const uint32_t hdr[3] = {0x31534750, 2, 26};
+        ms.data.resize(12 + 8 * 26);
+        std::memcpy(ms.data.data(), hdr, 12);
+        for (int i = 0; i < 26; ++i) {
+            clap_param_info_t info{};
+            params->get_info(plug, static_cast<clap_id>(i), &info);
+            const double v = (i == 0) ? 4.0 : info.default_value;
+            std::memcpy(ms.data.data() + 12 + 8 * i, &v, 8);
+        }
+        clap_istream_t is{&ms, MemStream::read};
+        const bool loaded = state->load(plug, &is);
+        double inst = -1, strum = -1;
+        params->get_value(plug, 0, &inst);
+        params->get_value(plug, 28, &strum);
+        ok &= check("A v2 (220-byte) state loads; strum speed falls back to its default", loaded && inst == 4.0 && strum == 22.0);
+    }
+    // Preset-load extension: a JSON guitar preset sets the parameters (bass, fretless, strum)
+    {
+        auto* pl = static_cast<const clap_plugin_preset_load_t*>(plug->get_extension(plug, CLAP_EXT_PRESET_LOAD));
+        const char* path = "build\\test_host_preset.json";
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "wb") == 0 && f) {
+            const char* js = "{ \"name\": \"Test bass\", \"instrument\": { \"index\": 5, \"fretless\": true, \"tuning\": [26, 33, 38, 43] },"
+                             " \"technique\": { \"strumMs\": 40 }, \"build\": { \"scaleLengthMm\": 864, \"gauge\": [1.1, 1, 1, 0.9] } }";
+            std::fwrite(js, 1, std::strlen(js), f);
+            std::fclose(f);
+        }
+        const bool loaded = pl && pl->from_location(plug, CLAP_PRESET_DISCOVERY_LOCATION_FILE, path, nullptr);
+        double inst = -1, fl = -1, st = -1;
+        params->get_value(plug, 0, &inst);
+        params->get_value(plug, 26, &fl);
+        params->get_value(plug, 28, &st);
+        const bool bad = pl && pl->from_location(plug, CLAP_PRESET_DISCOVERY_LOCATION_FILE, "build\\no_such_preset.json", nullptr);
+        ok &= check("Preset-load: a JSON preset sets instrument, fretless and strum speed; a missing file is refused",
+                    loaded && inst == 5.0 && fl == 1.0 && st == 40.0 && !bad);
+        // back to the defaults for the checks below
+        MemStream ms;
+        const uint32_t hdr[3] = {0x31534750, 3, 0};
+        ms.data.resize(16);
+        std::memcpy(ms.data.data(), hdr, 12);
+        clap_istream_t is{&ms, MemStream::read};
+        state->load(plug, &is);
+    }
+
+    // State: v3 carries the body IR path; the IR is reloaded from disk (a missing file is dropped)
+    {
+        const std::string wavPath = "build\\test_host_ir.wav";
+        {
+            const int n = 256;
+            std::vector<int16_t> pcm(n, 0);
+            for (int i = 0; i < n; ++i) pcm[i] = static_cast<int16_t>(20000.0 * std::exp(-i / 20.0) * (i % 2 ? -1 : 1));
+            FILE* f = nullptr;
+            if (fopen_s(&f, wavPath.c_str(), "wb") != 0) f = nullptr;
+            if (f) {
+                auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+                auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+                std::fwrite("RIFF", 1, 4, f); u32(36 + 2 * n); std::fwrite("WAVEfmt ", 1, 8, f);
+                u32(16); u16(1); u16(1); u32(48000); u32(96000); u16(2); u16(16);
+                std::fwrite("data", 1, 4, f); u32(2 * n); std::fwrite(pcm.data(), 2, n, f);
+                std::fclose(f);
+            }
+        }
+        auto stateWithPath = [&](const std::string& path) {
+            MemStream ms;
+            const uint32_t hdr[3] = {0x31534750, 3, 31};
+            ms.data.resize(12 + 8 * 31 + 4 + path.size());
+            std::memcpy(ms.data.data(), hdr, 12);
+            for (int i = 0; i < 31; ++i) {
+                clap_param_info_t info{};
+                params->get_info(plug, static_cast<clap_id>(i), &info);
+                double v = info.default_value;
+                if (i == 0) v = 2.0;  // dreadnought
+                if (i == 27) v = 1.0; // Body Output = Piezo + IR
+                std::memcpy(ms.data.data() + 12 + 8 * i, &v, 8);
+            }
+            const uint32_t n = static_cast<uint32_t>(path.size());
+            std::memcpy(ms.data.data() + 12 + 8 * 31, &n, 4);
+            std::memcpy(ms.data.data() + 16 + 8 * 31, path.data(), path.size());
+            return ms;
+        };
+        auto savedPath = [&]() {
+            MemStream out;
+            clap_ostream_t os{&out, MemStream::write};
+            state->save(plug, &os);
+            uint32_t n = 0;
+            if (out.data.size() >= 16 + 8 * 31) std::memcpy(&n, out.data.data() + 12 + 8 * 31, 4);
+            return std::string(reinterpret_cast<const char*>(out.data.data() + 16 + 8 * 31), n);
+        };
+        MemStream good = stateWithPath(wavPath);
+        clap_istream_t isG{&good, MemStream::read};
+        const bool l1 = state->load(plug, &isG);
+        const std::string p1 = savedPath();
+        MemStream missing = stateWithPath("build\\no_such_ir.wav");
+        clap_istream_t isM{&missing, MemStream::read};
+        const bool l2 = state->load(plug, &isM);
+        const std::string p2 = savedPath();
+        ok &= check("State v3 keeps the body IR path (reloaded from disk; a missing file loads as no IR)",
+                    l1 && p1 == wavPath && l2 && p2 == "build\\no_such_ir.wav", "saved='" + p1 + "' then '" + p2 + "'");
+        MemStream back = stateWithPath(wavPath); // keep the IR for the processing checks below
+        clap_istream_t isB{&back, MemStream::read};
+        state->load(plug, &isB);
     }
     // State: legacy v0.1 blob (8 raw doubles) loads; new parameters fall back to defaults
     {
@@ -307,6 +423,63 @@ int main() {
         }
         ok &= check("All 12 play modes via keyswitches stay finite and bounded",
                     allFinite && maxAbs <= 1.0f, "peak=" + std::to_string(maxAbs));
+    }
+
+    // Piezo + IR body output on the dreadnought (IR loaded from the v3 state above)
+    {
+        maxAbs = 0.0f;
+        for (int b = 0; b < 30; ++b) {
+            EventList evs;
+            if (b == 0) {
+                evs.add(paramEv(0, 2.0));
+                evs.add(paramEv(27, 1.0));
+                evs.add(paramEv(8, 0.0));
+            }
+            if (b == 2) evs.add(note(CLAP_EVENT_NOTE_ON, 52, 0.8));
+            process(evs);
+        }
+        ok &= check("Dreadnought with Body Output = Piezo + IR stays finite and bounded",
+                    allFinite && maxAbs > 0.001f && maxAbs <= 1.0f, "peak=" + std::to_string(maxAbs));
+    }
+    // Native bass, 12-string, fretless and strum mode via parameters
+    {
+        struct Case { double inst; double fretless; int key; const char* label; };
+        const Case cases[] = {{5.0, 0.0, 36, "Bass 4 (E1 area)"}, {6.0, 1.0, 33, "Bass 5 fretless"},
+                              {8.0, 0.0, 40, "8-string"}, {9.0, 0.0, 52, "12-string"}};
+        for (const Case& c : cases) {
+            maxAbs = 0.0f;
+            for (int b = 0; b < 40; ++b) {
+                EventList evs;
+                if (b == 0) {
+                    evs.add(paramEv(27, 0.0));
+                    evs.add(paramEv(0, c.inst));
+                    evs.add(paramEv(26, c.fretless));
+                }
+                if (b == 2) evs.add(note(CLAP_EVENT_NOTE_ON, c.key, 0.8));
+                if (b == 8) evs.add(note(CLAP_EVENT_NOTE_ON, c.key + 2, 0.8)); // fretless: a gliding stop
+                process(evs);
+            }
+            ok &= check(std::string(c.label) + " plays through the plugin, finite and bounded",
+                        allFinite && maxAbs > 0.001f && maxAbs <= 1.0f, "peak=" + std::to_string(maxAbs));
+        }
+        maxAbs = 0.0f;
+        for (int b = 0; b < 40; ++b) {
+            EventList evs;
+            if (b == 0) {
+                evs.add(paramEv(0, 3.0));
+                evs.add(paramEv(26, 0.0));
+                evs.add(paramEv(8, 12.0)); // Play Mode = Strum
+                evs.add(paramEv(28, 15.0));
+                evs.add(note(CLAP_EVENT_NOTE_ON, 48, 0.8)); // chord root C (held)
+                evs.add(note(CLAP_EVENT_NOTE_ON, 52, 0.8));
+                evs.add(note(CLAP_EVENT_NOTE_ON, 55, 0.8));
+            }
+            if (b == 4) evs.add(note(CLAP_EVENT_NOTE_ON, 84, 0.9));   // strum trigger (default C6)
+            if (b == 12) evs.add(note(CLAP_EVENT_NOTE_ON, 85, 0.9));
+            process(evs);
+        }
+        ok &= check("Strum mode via parameters (held chord + trigger keys) is finite and bounded",
+                    allFinite && maxAbs > 0.001f && maxAbs <= 1.0f, "peak=" + std::to_string(maxAbs));
     }
 
     plug->stop_processing(plug);

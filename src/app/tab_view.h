@@ -1812,7 +1812,7 @@ private:
                     if (trackTuning && dn.row < static_cast<int>(trackTuning->size())) {
                         openMidi = (*trackTuning)[static_cast<size_t>(dn.row)] + trackCapo;
                     } else if (dn.row < 6) {
-                        openMidi = tab->engineTuning[static_cast<size_t>(5 - dn.row)];
+                        openMidi = tab->engineTuning[static_cast<size_t>(std::clamp(tab->engineCourses - 1 - dn.row, 0, pg::kMaxStrings - 1))];
                     }
                     const int midi = openMidi + dn.fret;
                     bool isSharp = false;
@@ -2091,7 +2091,7 @@ private:
                                     if (trackTuning && dn.row < static_cast<int>(trackTuning->size())) {
                                         openMidi = (*trackTuning)[static_cast<size_t>(dn.row)] + trackCapo;
                                     } else if (dn.row < 6) {
-                                        openMidi = tab->engineTuning[static_cast<size_t>(5 - dn.row)];
+                                        openMidi = tab->engineTuning[static_cast<size_t>(std::clamp(tab->engineCourses - 1 - dn.row, 0, pg::kMaxStrings - 1))];
                                     }
                                     const int midi = openMidi + dn.fret;
                                     bool isSharp = false;

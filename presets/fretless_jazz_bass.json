@@ -1,0 +1,62 @@
+{
+  "format": "PhysicalGuitar preset",
+  "version": 1,
+  "name": "Fretless Jazz Bass",
+  "instrument": {
+    "index": 5,
+    "name": "Electric Bass 4",
+    "solver": "modal",
+    "tuning": [0, 0, 0, 0],
+    "fretless": true,
+    "actionScale": 1.1,
+    "fretboardRadiusMm": 0,
+    "tremolo": 0,
+    "hBridge": false,
+    "micPreset": 0,
+    "neckDeadSpots": true,
+    "bodyOutput": 0,
+    "irPath": ""
+  },
+  "electronics": {
+    "pickupSelector": 2,
+    "volume": 1,
+    "tone": 0.7,
+    "trebleBleedPf": 0,
+    "ampInputOhms": 1000000,
+    "cableCapPf": 450,
+    "poleOffsetMm": 0
+  },
+  "technique": {
+    "pluckStyle": 3,
+    "pickPosition": 0.86,
+    "palmMute": 0,
+    "playMode": 1,
+    "palmDistanceMm": 18,
+    "harmonicNumber": 3,
+    "harmonicOffsetMm": 0,
+    "slideMs": 180,
+    "squeak": 0.3,
+    "pitchWheel": 0,
+    "vibratoRateHz": 5,
+    "strumMs": 22,
+    "strumAlternate": true,
+    "strumTriggerKey": 84,
+    "outputGainDb": 0
+  },
+  "build": {
+    "_comment": "0 keeps the instrument's own value",
+    "scaleLengthMm": 0,
+    "gauge": [0, 0, 0, 0],
+    "actionAt12thMm": 0,
+    "nutActionMm": 0,
+    "fretCrownHeightMm": 0,
+    "pickupPosition": [0, 0, 0],
+    "pickupHeightMm": [0, 0, 0],
+    "coilH": 0,
+    "coilOhm": 0,
+    "coilPf": 0,
+    "volumePotKOhm": 0,
+    "tonePotKOhm": 0,
+    "toneCapNf": 0
+  }
+}

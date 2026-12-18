@@ -144,7 +144,7 @@ public:
     int loopPass() const { return loopPass_; }
     int loopTotalPasses() const { return loopTotalPasses_; }
     const LoopSettings& loopSettings() const { return loop_; }
-    int stringFret(int s) const { return GuitarEngine::validString(s) ? fret_[s] : -1; }
+    int stringFret(int s) const { return (s >= 0 && s < kMaxStrings) ? fret_[s] : -1; }
 
     // Call once per host sample, before engine.stepHostSample()
     void tick(GuitarEngine& engine) {
@@ -182,7 +182,7 @@ public:
             }
             if (++bendCounter_ >= 16) {
                 bendCounter_ = 0;
-                for (int s = 0; s < kNumStrings; ++s) if (curve_[s] >= 0) engine.setBendSemitones(s, evalCurve(curve_[s]));
+                for (int s = 0; s < engine.numCourses(); ++s) if (curve_[s] >= 0) engine.setBendSemitones(s, evalCurve(curve_[s]));
             }
             return;
         }
@@ -190,7 +190,7 @@ public:
         while (next_ < acts.size() && acts[next_].t <= time_) apply(engine, acts[next_++]);
         if (++bendCounter_ >= 16) {
             bendCounter_ = 0;
-            for (int s = 0; s < kNumStrings; ++s) if (curve_[s] >= 0) engine.setBendSemitones(s, evalCurve(curve_[s]));
+            for (int s = 0; s < engine.numCourses(); ++s) if (curve_[s] >= 0) engine.setBendSemitones(s, evalCurve(curve_[s]));
         }
         if (next_ >= acts.size() && time_ > tab_->duration + 2.5) playing_ = false; // let the last chord ring out
     }
@@ -207,7 +207,7 @@ private:
     }
 
     void releaseAll(GuitarEngine& engine) {
-        for (int s = 0; s < kNumStrings; ++s) release(engine, s);
+        for (int s = 0; s < engine.numCourses(); ++s) release(engine, s);
     }
     void release(GuitarEngine& engine, int s) {
         engine.setLeftHandMute(s, 0.55);
@@ -270,7 +270,7 @@ private:
             fret_[s] = a.fret;
             break;
         case Op::DeadMute: {
-            const auto& sp = engine.stringParams()[s];
+            const auto& sp = engine.courseParams(s);
             engine.setFret(s, 0, 1.0);
             engine.setLeftHandMute(s, 1.0, (a.fret > 0) ? sp.padPosition(a.fret) + 4.0e-3 : 0.293 * sp.length);
             fret_[s] = -1;
@@ -307,8 +307,8 @@ private:
     int loopTotalPasses_ = 0;
     uint32_t clockGen_ = 0;
     PluckStyle style_ = PluckStyle::MediumPick;
-    std::array<int, kNumStrings> curve_{-1, -1, -1, -1, -1, -1};
-    std::array<int, kNumStrings> fret_{-1, -1, -1, -1, -1, -1};
+    std::array<int, kMaxStrings> curve_{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    std::array<int, kMaxStrings> fret_{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 };
 
 } // namespace pg::tab

@@ -38,6 +38,7 @@ Before adopting ideas from these references, preserve the first-principles advan
   - **Guardrail:** Document / provide high-pass & windowing trim on loaded IRs so untreated small-room slapback echo (a known artifact Harriman flagged on his Dobro/banjo IRs) does not muddy dry synthesis.
   - **Optional small extra (Weonix "listeners"):** expose the existing stereo virtual-mic radiation weights as user-placed listener/mic positions.
 - **Primary Files:** `src/core/acoustic_body.h`, `src/core/guitar_engine.h`, new `src/core/partitioned_convolver.h`, `src/plugin/clap_plugin.cpp`, `src/app/standalone_main.cpp`.
+- **Status (2026-12-18): 2.1a implemented; 2.1b blocked (needs a measured mic response of a modelled instrument).** `src/core/partitioned_convolver.h`: zero-latency uniform-partitioned FFT convolver (direct-form head + FFT tail, `fft.h`), `BodyIrSlot` (main-thread load/condition/publish, lock-free hazard-pointer handoff, 20 ms crossfade on swap, re-prepare on rate change). `ir_design.h` + `physguitar_irtool`: regularized (Tikhonov) mic/piezo transfer-filter design, high-pass, slapback-trim window, normalization. `GuitarEngine::setBodyOutputMode(Modal | PiezoIr)` **replaces** modal radiation with the bridge-force "piezo" through the user IR (30 ms crossfade; never summed); electric instruments ignore it. Exposed as CLAP param `Body Output` (IR path kept in plugin state v3+, IR itself user-supplied, nothing bundled) and in the standalone tool row (Body toggle + "Load Body IR..."). Tests: `physguitar_dsp_tests` D1–D6, `test_clap_host` (IR state + Piezo+IR processing).
 
 ---
 
@@ -55,6 +56,7 @@ Before adopting ideas from these references, preserve the first-principles advan
   - **Precedent:** the Weonix ICMC demo already offers up to 12 strings, fretted or fretless.
   - **True Fretless Mode:** Add a fretless instrument option that disables raised fret-crown bumps in `StringParams::barrierHeight()` (`src/core/guitar_types.h`) and stops strings continuously at arbitrary fractional fret positions by reusing the dual-anchor stopping machinery already built for `Bottleneck` in `src/core/articulation.h`, parameterized with soft flesh-pad stiffness/damping instead of glass/brass.
 - **Primary Files:** `src/core/guitar_types.h`, `src/core/guitar_engine.h`, `src/core/acoustic_body.h`, `src/core/electric_path.h`, `src/core/articulation.h`, `src/core/performance_layer.h`, `src/tab/tab_compiler.h`.
+- **Status (2026-12-18): implemented.** `kMaxStrings = 12` with a `StringLayout` (physical strings, courses of 1–2 strings, saddle positions); fixed-capacity arrays throughout, no audio-thread allocation. New instruments: Electric Bass 4/5 (34" scale, 0.045–0.105/0.130 set, Jazz pickups and circuit, lower/heavier structural bank, bass neck dead spots, per-string saddle setback for intonation: frets 3–17 within ~10 cents), 7/8-string electric (LP/PAF electronics), 12-string acoustic (octave/unison courses on the coupled bridge; the second string of a course is plucked 1.2 ms later, octave string first on downstrokes). The joint bridge solve is n×n (Schur, rigid in-plane bridge) or 2n×2n (H-bridge); Test 10 passivity holds for all layouts (`physguitar_feature_tests` F3b). Fretless: `setFretless()` removes crowns and stops with the bottleneck dual-anchor in `SlideMaterial::Flesh`. Native tab playback for 4/5/7/8-string tracks (`CompiledTab::nativeInstrument`). Keyswitches move to C-1 when the lowest string is below C2. Exposed in CLAP (Instrument 0–9, `Fretless`) and the standalone (10 instrument buttons, keys 1–9/0, N-row fretboard, F = fretless, tab-driven instrument switch). Measured cost on this machine (single core, % of real time at 48 kHz host): classical 20%, dreadnought + H-bridge 25%, Strat 24%, bass 4 28%, 7-string 30%, 8-string 33%, 12-string 46%, 12-string + H-bridge 64% (modal); FDTD is 10–20× slower than real time for every layout (see 2.7).
 
 ---
 
@@ -69,6 +71,7 @@ Before adopting ideas from these references, preserve the first-principles advan
     - **DAW Automation:** Expose strum speed (ms) and auto-alternation controls alongside existing play modes.
   - **Precedent:** the Weonix demo lists strumming and MIDI key-mapping among its features.
 - **Primary Files:** `src/core/performance_layer.h`, `src/plugin/clap_plugin.cpp`, `src/app/standalone_main.cpp`.
+- **Status (2026-12-18): implemented.** `PlayMode::Strum` (13th mode, keyswitch C1 / C0 on extended layouts): held notes outside the trigger octave are voiced by `chord_voicer.h` (playable fingerings over the active courses, inversions, muted strings); trigger keys from `Strum Trigger Key` (default C6) give down/up strum, chuck, arpeggio, bass/treble half-strums, and the octave above picks single strings; velocity sets strum speed and accent. CLAP params `Strum Speed (ms)`, `Strum Alternate`, `Strum Trigger Key`; standalone tool-row speed/alternate buttons, and the chord pads re-voice for non-6-course instruments. Tests: `physguitar_feature_tests` F1–F2, `test_clap_host`.
 
 ---
 
@@ -84,6 +87,7 @@ Before adopting ideas from these references, preserve the first-principles advan
   - Introduce a **JSON Guitar Preset / Builder** configuration layer exposing deep physical parameters without bloating DAW automation lanes: per-string gauges/tunings, scale length, action & relief, pickup count/positions/aperture/angle/wiring, passive circuit component values ($L_p, R_p, C_p, C_{\text{cab}}$, pot tapers), body mode scaling / IR slot, fretless toggle, and solver choice (`ModalSav` vs. `FdtdSav`).
   - Bring the standalone app UI to full parameter parity with the CLAP plugin and resolve the `Solver` parameter / README mismatch.
 - **Primary Files:** `CMakeLists.txt`, `src/plugin/clap_plugin.cpp`, `src/app/standalone_main.cpp`, `README.md`, new `src/core/guitar_preset.h`.
+- **Status (2026-12-18): JSON Guitar Builder and parity implemented; VST3 not started.** `src/core/guitar_preset.h`: one JSON format (tolerant parser, unknown keys ignored, values clamped) for the instrument, per-course tuning, fretless, body output + IR path, electronics, technique settings and `BuildOverrides` (scale length, per-course gauge with tension recalibrated, action, nut, crown height, pickup positions/heights, coil L/R/C, pots, tone cap). The plugin loads presets through `clap.preset-load` (file locations; parameters set, build + tuning handed to the audio thread through a triple buffer) and stores the build in state v4 (v2/v3/legacy states still load). The standalone saves with Ctrl+S and loads with Ctrl+Shift+O or by dropping a `.json`. Examples in `presets/`. The plugin always runs the modal solver (FDTD is an offline reference, see 2.7); the README's `Solver` entry was corrected. **VST3:** needs `clap-wrapper` and the VST3 SDK, which have not been downloaded (needs the owner's go-ahead and a licence check); nothing else blocks it. Remaining parity gaps: tremolo, radius, slide time, squeak and wheel mode have no standalone control (presets carry them).
 
 ---
 
@@ -96,6 +100,7 @@ Before adopting ideas from these references, preserve the first-principles advan
   - Reconstruct spatial transverse displacement $y(x)$ on the UI thread to draw **live vibrating strings** along the fretboard — visually revealing standing-wave harmonic nodes, fretted dead zones, and lateral bend deflection.
   - Add an optional **zoomed side-profile diagnostic view** displaying string displacement relative to raised fret crowns, stopping finger pad, harmonic touch, and pluck contact window to aid tuning action, buzz, and slap physics.
 - **Primary Files:** `src/core/modal_sav_string.h`, `src/core/fdtd_sav_string.h`, `src/app/standalone_main.cpp`.
+- **Status (2026-12-18): implemented.** `GuitarEngine::captureVis()` copies the first 24 modal amplitudes + saddle displacement per string (FDTD: 64 interpolated node displacements) into a `StringVisSnapshot` (`src/core/string_vis.h`) at ~60 Hz; `TripleBuffer` (`src/core/triple_buffer.h`) hands it to the UI wait-free. The standalone draws each course as a live vibrating string (in-plane polarization, auto-scaled per row) and, with P, a side profile of the most active string (vertical polarization against the fret crowns / fretless board, stopping position, stated vertical exaggeration). Tests: `physguitar_feature_tests` F4 (no torn reads; snapshot y(x) within 1.2% (modal, 24 modes) / 0.4% (FDTD) of the solver's own).
 
 ---
 
@@ -124,6 +129,7 @@ Before adopting ideas from these references, preserve the first-principles advan
   - For 8–12 string modal setups, evaluate SoA lane-packing across strings sharing mode counts.
   - Reserve multi-threading for **block-level** workloads: partitioned FFT body IR convolution tails and multi-track offline rendering (`physguitar_render` / `physguitar_tabtool`).
 - **Primary Files:** `src/core/fdtd_sav_string.h`, `src/core/simd_kernels.h`, `src/core/guitar_engine.h`, `src/core/partitioned_convolver.h`.
+- **Status (2026-12-18): not started; measured baseline recorded.** FDTD-SAV runs at 10.7× real time (Strat) to ~20× (12-string), so it stays an offline/reference solver (`physguitar_render`, `physguitar_tabtool`); the plugin and app run modal. Modal costs 20–64% of one core (see 2.2), 12-string + H-bridge being the heaviest (24×24 Cholesky per physics step). Next step: profile FDTD (Thomas solve vs. stencil vs. contact passes) before lane-packing, and keep Test 10 passivity and the golden hashes as gates.
 
 ---
 

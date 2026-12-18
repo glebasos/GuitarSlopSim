@@ -24,7 +24,8 @@ namespace pg {
 //     - Volume pot (250k / 500k), Tone pot + Tone cap (22 nF / 47 nF), Cable cap (450 pF), 1 MOhm amp load
 class ElectricPath {
 public:
-    static constexpr int kNumBridgeCh = kNumStrings * 2;
+    // Bridge channels: V of strings 0..n-1, then H of strings 0..n-1 (n <= 12)
+    static constexpr int kMaxBridgeCh = kMaxStrings * 2;
 
     enum class PickupSelector {
         Bridge = 0,
@@ -65,17 +66,31 @@ public:
         double mass = 3.5;
         double omega = 0.0, c = 0.0, k = 0.0, gamma = 0.0;
         double aV = 0.0, aQ = 0.0; // free-update coefficients
-        std::array<double, kNumBridgeCh> phi{};
+        std::array<double, kMaxBridgeCh> phi{};
         double q = 0.0, v = 0.0, vFree = 0.0;
     };
 
-    void init(InstrumentType type, double sampleRate) {
+    void init(InstrumentType type, double sampleRate, int numStrings = kStdStrings) {
         type_ = type;
         fs_ = sampleRate;
         dt_ = 1.0 / sampleRate;
+        nStr_ = std::clamp(numStrings, 1, kMaxStrings);
+        nCh_ = 2 * nStr_;
+        const bool bass = isBassInstrument(type);
+        const bool extended = (type == InstrumentType::Electric7String || type == InstrumentType::Electric8String);
 
         // 1. Configure pickups & passive RLC circuit preset
-        if (type == InstrumentType::ElectricLesPaulPAF) {
+        if (bass) {
+            // Jazz-style bass: two wide single coils (bridge ~84 mm, neck ~165 mm from the saddle
+            // on a 34" scale), split-pole aperture, 19 mm string pitch; 250k pots, 47 nF tone cap.
+            // The middle selector positions use a virtual pickup between them (as on the Les Paul).
+            // Hand-set typical values, not measured.
+            pickups_[0] = {0.903, 11.0e-3, 0.0, 3.4e-3, 3.0e-3, 0.80, 0.0, 19.0e-3}; // Bridge SC
+            pickups_[1] = {0.856, 11.0e-3, 0.0, 3.5e-3, 3.0e-3, 0.78, 0.0, 19.0e-3}; // Mid (virtual)
+            pickups_[2] = {0.810, 11.0e-3, 0.0, 3.6e-3, 3.0e-3, 0.76, 0.0, 19.0e-3}; // Neck SC
+            ckt_ = {3.4, 7400.0, 130.0e-12, 250.0e3, 250.0e3, 47.0e-9, 450.0e-12, 1.0e6, 0.0, 0.0};
+            selector_ = PickupSelector::Neck;
+        } else if (type == InstrumentType::ElectricLesPaulPAF || extended) {
             // Dual PAF Humbuckers (500k pots, 4.6 H coils, nickel-silver cover eddy loss -> warm ~2.7 kHz peak)
             pickups_[0] = {0.930, 8.5e-3, 19.0e-3, 2.5e-3, 2.8e-3, 1.45, 0.0}; // Bridge PAF
             pickups_[1] = {0.840, 8.5e-3, 19.0e-3, 2.7e-3, 2.8e-3, 1.35, 0.0}; // Mid (virtual)
@@ -99,7 +114,13 @@ public:
         // Wood-dependent damping scaling calibrated to Ryniewicz et al. (2024, Table 3):
         //   Ash-body electric (Strat): lower damping (xi ~ 0.009) -> brighter, longer body ring
         //   Mahogany/Walnut-body (Les Paul): higher damping (xi ~ 0.020) -> ~2x faster body damping
-        const double woodDampScale = (type == InstrumentType::ElectricLesPaulPAF) ? 1.35 : 0.72;
+        // Basses (ash/alder, Strat-like damping) use a lower bank (x0.75 frequency: longer, heavier
+        // neck and body). The masses stay: the bass strings' ~3.5x higher wave impedance already
+        // couples them more strongly to the same structure, which is Carruth's point that the
+        // bass bridge sits on an active antinode (more dead spots than a guitar).
+        const double woodDampScale = (type == InstrumentType::ElectricLesPaulPAF || extended) ? 1.35 : 0.72;
+        const double bankFreqScale = bass ? 0.75 : 1.0;
+        const double bankMassScale = extended ? 1.15 : 1.0;
         struct NeckTrap { double f; double zeta; double mass; bool horiz; };
         constexpr NeckTrap traps[] = {
             { 95.0, 0.018, 6.5, false}, // Whole-body bending
@@ -116,23 +137,24 @@ public:
         modes_.clear();
         for (const auto& t : traps) {
             StructuralMode m;
-            m.freqHz = t.f;
+            m.freqHz = t.f * bankFreqScale;
             m.zeta = t.zeta * woodDampScale;
-            m.mass = t.mass;
+            m.mass = t.mass * bankMassScale;
             m.omega = kTwoPi * m.freqHz;
             m.c = 2.0 * m.mass * m.zeta * m.omega;
             m.k = m.mass * m.omega * m.omega;
             m.gamma = dt_ / (m.mass + 0.5 * dt_ * m.c + 0.25 * dt_ * dt_ * m.k);
             m.aV = (m.mass - 0.5 * dt_ * m.c - 0.25 * dt_ * dt_ * m.k) * m.gamma / dt_;
             m.aQ = m.k * m.gamma;
-            for (int s = 0; s < kNumStrings; ++s) {
-                double u = (s - 2.5) / 2.5;
+            const double half = 0.5 * (nStr_ - 1);
+            for (int s = 0; s < nStr_; ++s) {
+                double u = (half > 0.0) ? (s - half) / half : 0.0; // -1 (bass side) .. +1 (treble side)
                 if (!t.horiz) {
                     m.phi[s] = 0.75 + 0.15 * u;
-                    m.phi[kNumStrings + s] = 0.12 * u;
+                    m.phi[nStr_ + s] = 0.12 * u;
                 } else {
                     m.phi[s] = 0.15 * u;
-                    m.phi[kNumStrings + s] = 0.65;
+                    m.phi[nStr_ + s] = 0.65;
                 }
             }
             modes_.push_back(m);
@@ -140,6 +162,21 @@ public:
 
         computeBridgeMobilityMatrix();
         reset();
+    }
+
+    // Builder overrides (main thread / init time): pickup positions & heights, coil and pots
+    void applyBuild(const BuildOverrides& b) {
+        for (int i = 0; i < 3; ++i) {
+            if (b.pickupPos[i] > 0.0) pickups_[i].posNorm = std::clamp(b.pickupPos[i], 0.55, 0.98);
+            if (b.pickupHeight[i] > 0.0) pickups_[i].poleHeightZ0 = std::clamp(b.pickupHeight[i], 0.8e-3, 8.0e-3);
+        }
+        if (b.coilL > 0.0) ckt_.Lp = std::clamp(b.coilL, 0.5, 15.0);
+        if (b.coilR > 0.0) ckt_.Rp = std::clamp(b.coilR, 500.0, 25.0e3);
+        if (b.coilC > 0.0) ckt_.Cp = std::clamp(b.coilC, 10.0e-12, 1.0e-9);
+        if (b.volPot > 0.0) ckt_.Rvol = std::clamp(b.volPot, 10.0e3, 2.0e6);
+        if (b.tonePot > 0.0) ckt_.Rtone = std::clamp(b.tonePot, 10.0e3, 2.0e6);
+        if (b.toneCap > 0.0) ckt_.Ct = std::clamp(b.toneCap, 1.0e-9, 220.0e-9);
+        rebuildCircuitMatrices();
     }
 
     void reset() {
@@ -194,7 +231,22 @@ public:
     // (Fleischer & Zwicker 1998/1999; Pate et al. 2014; Ryniewicz et al. 2024).
     static NeckMobilitySpec makeNeckMobility(InstrumentType type) {
         NeckMobilitySpec spec{};
-        if (type == InstrumentType::ElectricLesPaulPAF) {
+        if (isBassInstrument(type)) {
+            // Bolt-on 34" bass neck: long, heavy cantilever -> lower modes; the classic bass dead
+            // spot sits on the G string around frets 5-7 (C3-D3, ~131-147 Hz). Hand-set.
+            spec.enabled = true;
+            spec.heelFrac = 0.62; // ~fret 16-17 bolt-on heel
+            spec.modes[0] = { 78.0, 0.020, 0.90};
+            spec.modes[1] = {140.0, 0.016, 0.42}; // G-string fret 5-7 dead spot
+            spec.modes[2] = {300.0, 0.020, 0.65};
+        } else if (type == InstrumentType::Electric7String || type == InstrumentType::Electric8String) {
+            // Wider, stiffer multi-scale-style neck: Strat-like modes, ~20% heavier (hand-set)
+            spec.enabled = true;
+            spec.heelFrac = 0.58;
+            spec.modes[0] = {170.0, 0.020, 0.62};
+            spec.modes[1] = {285.0, 0.018, 0.44};
+            spec.modes[2] = {570.0, 0.022, 0.66};
+        } else if (type == InstrumentType::ElectricLesPaulPAF) {
             // Set mahogany neck: heavier modal mass & higher wood damping -> gentler, higher-pitched dead spots
             spec.enabled = true;
             spec.heelFrac = 0.55; // ~fret 14-15 set-neck heel
@@ -216,26 +268,29 @@ public:
     const PickupSpec& pickup(int idx) const { return pickups_[std::clamp(idx, 0, 2)]; }
     PickupSelector selector() const { return selector_; }
 
-    // 12x12 structural bridge step mobility G_B = sum_r gamma_r phi_r phi_r^T (symmetric PSD)
-    const std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh>& bridgeMobility() const {
+    int numStrings() const { return nStr_; }
+    int numBridgeChannels() const { return nCh_; }
+
+    // 2n x 2n structural bridge step mobility G_B = sum_r gamma_r phi_r phi_r^T (symmetric PSD)
+    const std::array<std::array<double, kMaxBridgeCh>, kMaxBridgeCh>& bridgeMobility() const {
         return G_;
     }
 
-    std::array<double, kNumBridgeCh> prepareFreeVelocities() {
-        std::array<double, kNumBridgeCh> vFree{};
+    std::array<double, kMaxBridgeCh> prepareFreeVelocities() {
+        std::array<double, kMaxBridgeCh> vFree{};
         for (auto& m : modes_) {
             m.vFree = m.aV * m.v - m.aQ * m.q;
-            for (int ch = 0; ch < kNumBridgeCh; ++ch) {
+            for (int ch = 0; ch < nCh_; ++ch) {
                 vFree[ch] += m.phi[ch] * m.vFree;
             }
         }
         return vFree;
     }
 
-    void finishBridgeStep(const std::array<double, kNumBridgeCh>& fBridge) {
+    void finishBridgeStep(const std::array<double, kMaxBridgeCh>& fBridge) {
         for (auto& m : modes_) {
             double fm = 0.0;
-            for (int ch = 0; ch < kNumBridgeCh; ++ch) fm += m.phi[ch] * fBridge[ch];
+            for (int ch = 0; ch < nCh_; ++ch) fm += m.phi[ch] * fBridge[ch];
             double vNew = m.vFree + m.gamma * fm;
             m.q += 0.5 * dt_ * (m.v + vNew);
             m.v = vNew;
@@ -410,12 +465,12 @@ public:
 
 private:
     void computeBridgeMobilityMatrix() {
-        for (int i = 0; i < kNumBridgeCh; ++i)
-            for (int j = 0; j < kNumBridgeCh; ++j)
+        for (int i = 0; i < kMaxBridgeCh; ++i)
+            for (int j = 0; j < kMaxBridgeCh; ++j)
                 G_[i][j] = 0.0;
         for (const auto& m : modes_) {
-            for (int i = 0; i < kNumBridgeCh; ++i)
-                for (int j = 0; j < kNumBridgeCh; ++j)
+            for (int i = 0; i < nCh_; ++i)
+                for (int j = 0; j < nCh_; ++j)
                     G_[i][j] += m.gamma * m.phi[i] * m.phi[j];
         }
     }
@@ -541,7 +596,8 @@ private:
     double tone01_ = 0.85;
 
     std::vector<StructuralMode> modes_;
-    std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh> G_{};
+    std::array<std::array<double, kMaxBridgeCh>, kMaxBridgeCh> G_{};
+    int nStr_ = kStdStrings, nCh_ = 2 * kStdStrings;
 
     double trans_[4][4]{};
     double gVec_[4]{};

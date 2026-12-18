@@ -215,6 +215,16 @@ public:
         for (int f = 1; f <= kNumFrets; ++f) fretB_[f - 1] = p_.actionLine(fretX_[f]) + fretBOff_[f - 1];
         art_.setActionHeights(nutAction, actionAt12th);
     }
+    // Fretless board on/off (roadmap 2.2): re-derive the fret contact heights; allocation-free
+    void setFretless(bool on) {
+        if (p_.fretless == on) return;
+        p_.fretless = on;
+        for (int f = 1; f <= kNumFrets; ++f) {
+            fretB_[f - 1] = p_.barrierHeight(fretX_[f]);
+            fretBOff_[f - 1] = fretB_[f - 1] - p_.actionLine(fretX_[f]);
+        }
+        art_.setFretless(on);
+    }
     StringArticulation& articulation() { return art_; }
     const StringArticulation& articulation() const { return art_; }
 
@@ -608,6 +618,20 @@ public:
             e += 0.5 * (pot + kuu_ * u_[pol] * uPrev_[pol]);
         }
         return e + 0.5 * psi_ * psi_ + neckMechanicalEnergy();
+    }
+
+    // Kinetic part of the string energy (the static fretting/clamp potential excluded): a measure
+    // of how much the string is actually vibrating
+    double kineticEnergy() const {
+        const double a = mu_ * L_ / 3.0;
+        double e = 0.0;
+        for (int pol = 0; pol < 2; ++pol) {
+            double bDotV = 0.0, vv = 0.0;
+            for (int m = 0; m < Nm_; ++m) { bDotV += gamma_[m] * v_[pol][m]; vv += v_[pol][m] * v_[pol][m]; }
+            const double vu = vu_[pol];
+            e += 0.5 * (a * vu * vu + 2.0 * mu_ * vu * bDotV + mu_ * vv);
+        }
+        return e;
     }
 
     double neckMechanicalEnergy() const {

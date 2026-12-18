@@ -88,7 +88,18 @@ inline void virtualMicPresetPositions(VirtualMicPreset preset, Vec3& outL, Vec3&
 //     dipole (1/r * a) + far-field radiative dipole (1/c * da/dt via bandlimited bilinear diff).
 class AcousticBody {
 public:
-    static constexpr int kNumBridgeCh = kNumStrings * 2; // 0..5 = V, 6..11 = H
+    // Bridge channels: V of strings 0..n-1, then H of strings 0..n-1 (n = numStrings(), <= 12)
+    static constexpr int kMaxBridgeCh = kMaxStrings * 2;
+
+    // A measured 6-saddle shape (low E .. high E) sampled at a bridge position in 6-string index
+    // units: exact at the integer positions, linear in between (7/8/12-string layouts).
+    static double sampleShape(const double* sh, double pos) {
+        if (pos <= 0.0) return sh[0];
+        if (pos >= kStdStrings - 1) return sh[kStdStrings - 1];
+        const int i = static_cast<int>(pos);
+        const double t = pos - i;
+        return (t == 0.0) ? sh[i] : sh[i] + t * (sh[i + 1] - sh[i]);
+    }
 
     struct BodyMode {
         double freqHz = 300.0;
@@ -99,7 +110,7 @@ public:
         double k = 0.0;          // m * omega^2
         double gamma = 0.0;      // Step mobility dt / (m + 0.5*dt*c + 0.25*dt^2*k)
         double aV = 0.0, aQ = 0.0; // free-update coefficients
-        std::array<double, kNumBridgeCh> phi{}; // Mode shape at 6 strings x (V, H)
+        std::array<double, kMaxBridgeCh> phi{}; // Mode shape at the saddles x (V, H)
 
         // 4-component multipole radiation vector (Perry 2015, Eqs. 3.25-3.29):
         //   G00 (m^2, signed): monopole effective piston area (Wright 1996 signed A)
@@ -164,8 +175,8 @@ public:
         double invA[3][3]{};
         double dt = 1.0 / 96000.0;
 
-        // Bridge mode shape across the 6 strings (V = strong monopole coupling, H = 0)
-        std::array<double, kNumBridgeCh> phi{};
+        // Bridge mode shape across the saddles (V = strong monopole coupling, H = 0)
+        std::array<double, kMaxBridgeCh> phi{};
 
         // State
         double x[3] = {0.0, 0.0, 0.0};
@@ -294,8 +305,16 @@ public:
     // bridge-rocking modes (which also absorb in-plane energy on symmetric modes per Perry 2015).
     // The in-plane modes are always built; setHorizontalCouplingGain() fades them in and out
     // without rebuilding (allocation-free), and init only picks the starting gain (0 or 1).
-    void init(InstrumentType type, double sampleRate, bool horizontalRocking = false) {
+    // numStrings / bridgePos: physical strings and their saddle positions in 6-string index units
+    // (nullptr = evenly spread over the standard six saddles).
+    void init(InstrumentType type, double sampleRate, bool horizontalRocking = false,
+              int numStrings = kStdStrings, const double* bridgePos = nullptr) {
         type_ = type;
+        nStr_ = std::clamp(numStrings, 1, kMaxStrings);
+        nCh_ = 2 * nStr_;
+        for (int s = 0; s < nStr_; ++s)
+            pos_[s] = bridgePos ? bridgePos[s]
+                                : ((nStr_ > 1) ? (kStdStrings - 1) * static_cast<double>(s) / (nStr_ - 1) : 0.0);
         fs_ = sampleRate;
         dt_ = 1.0 / sampleRate;
         modes_.clear();
@@ -314,7 +333,7 @@ public:
 
         double freqScale = 1.0, dampScale = 1.0, massScale = 1.0, hfEtaScale = 1.0;
         bool tripletHas310 = false;
-        const bool isDread = (type == InstrumentType::AcousticDreadnought);
+        const bool isDread = (type == InstrumentType::AcousticDreadnought || type == InstrumentType::Acoustic12String);
 
         if (type == InstrumentType::ClassicalSpruce || type == InstrumentType::ClassicalCedar) {
             // Christensen-Vistisen triplet FITTED to Debut & Antunes (2020) Table I modes 1, 2, 4:
@@ -363,9 +382,9 @@ public:
 
         // Top-plate shape at the 6 saddles: mean of measured modes 1 and 2 (D&A Fig. 3), max = 1
         constexpr double lfShape[6] = {1.00, 0.975, 0.95, 0.92, 0.89, 0.86};
-        for (int s = 0; s < kNumStrings; ++s) {
-            lf_.phi[s] = lfShape[s];
-            lf_.phi[kNumStrings + s] = 0.0;
+        for (int s = 0; s < nStr_; ++s) {
+            lf_.phi[s] = sampleShape(lfShape, pos_[s]);
+            lf_.phi[nStr_ + s] = 0.0;
         }
         lf_.buildMatrices(dt_);
 
@@ -391,15 +410,16 @@ public:
             // Normalize max|phi_V| = 1 over vertical contacts (D&A Sec. III.B convention) when the
             // mode has significant vertical motion so enabling shapeH preserves exact vertical
             // driving-point mobility; fall back to max(|phi_V|, |phi_H|) for H-dominated modes.
+            // (normalized over the measured six saddles, then sampled at this layout's saddles)
             double mxV = 0.0, mxH = 0.0;
-            for (int s = 0; s < kNumStrings; ++s) {
+            for (int s = 0; s < kStdStrings; ++s) {
                 mxV = std::max(mxV, std::abs(shapeV[s]));
                 if (shapeH) mxH = std::max(mxH, std::abs(shapeH[s]));
             }
             const double mx = std::max((mxV > 0.25) ? mxV : std::max(mxV, mxH), 1e-9);
-            for (int s = 0; s < kNumStrings; ++s) {
-                bm.phi[s] = shapeV[s] / mx;
-                bm.phi[kNumStrings + s] = shapeH ? shapeH[s] / mx : 0.0;
+            for (int s = 0; s < nStr_; ++s) {
+                bm.phi[s] = sampleShape(shapeV, pos_[s]) / mx;
+                bm.phi[nStr_ + s] = shapeH ? sampleShape(shapeH, pos_[s]) / mx : 0.0;
             }
 
             // Analytical inversion of Perry (2015) Eqs. 3.36-3.37 at resonance:
@@ -502,8 +522,8 @@ public:
             double zeta = (0.006 + 0.012 * frac + 0.004 * nextRand01()) * dampScale;
             double mass = (0.75 + 1.8 * frac + 0.6 * nextRand01()) * massScale;
             double c0 = 2.0 * nextRand01() - 1.0, c1 = 2.0 * nextRand01() - 1.0, c2 = 2.0 * nextRand01() - 1.0;
-            double sv[6];
-            for (int s = 0; s < kNumStrings; ++s) {
+            double sv[kStdStrings];
+            for (int s = 0; s < kStdStrings; ++s) {
                 double u = (s - 2.5) / 2.5;
                 sv[s] = c0 + c1 * u + c2 * (1.5 * u * u - 0.5);
             }
@@ -535,8 +555,8 @@ public:
                 {1120.0, 1.05, 1.80, 0.03},
             };
             for (const auto& r : rock) {
-                double sv[6], sh[6];
-                for (int s = 0; s < kNumStrings; ++s) {
+                double sv[kStdStrings], sh[kStdStrings];
+                for (int s = 0; s < kStdStrings; ++s) {
                     double u = (s - 2.5) / 2.5;
                     sv[s] = 0.16 * u;
                     sh[s] = 1.0 - 0.16 * u * u;
@@ -566,16 +586,16 @@ public:
         if (g == hGain_) return;
         hGain_ = g;
         const double g2 = g * g;
-        for (int i = 0; i < kNumBridgeCh; ++i)
-            for (int j = 0; j < kNumBridgeCh; ++j)
+        for (int i = 0; i < nCh_; ++i)
+            for (int j = 0; j < nCh_; ++j)
                 G_[i][j] = G0_[i][j] + g * G1_[i][j] + g2 * G2_[i][j];
         const int n = bank_.n;
         bank_.nActive = 0;
-        for (int ch = 0; ch < kNumBridgeCh; ++ch) {
+        for (int ch = 0; ch < nCh_; ++ch) {
             bool any = false;
             double* dst = bank_.phiT[ch].data();
             for (int i = 0; i < n; ++i) {
-                const double scale = (modes_[i].hSink || ch >= kNumStrings) ? g : 1.0;
+                const double scale = (modes_[i].hSink || ch >= nStr_) ? g : 1.0;
                 dst[i] = modes_[i].phi[ch] * scale;
                 any |= (dst[i] != 0.0);
             }
@@ -629,16 +649,19 @@ public:
         updateRunLength();
     }
 
-    // Read-only access to 12x12 symmetric positive semi-definite body mobility matrix G_B
-    const std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh>& bridgeMobility() const {
+    int numStrings() const { return nStr_; }
+    int numBridgeChannels() const { return nCh_; }
+
+    // Read-only access to the (2n x 2n used) symmetric positive semi-definite body mobility G_B
+    const std::array<std::array<double, kMaxBridgeCh>, kMaxBridgeCh>& bridgeMobility() const {
         return G_;
     }
 
-    // Phase 1: advance free body velocities and return 12-channel unconstrained bridge velocities v_B^{free}
-    std::array<double, kNumBridgeCh> prepareFreeVelocities() {
-        std::array<double, kNumBridgeCh> vFree{};
+    // Phase 1: advance free body velocities and return the 2n-channel unconstrained bridge velocities v_B^{free}
+    std::array<double, kMaxBridgeCh> prepareFreeVelocities() {
+        std::array<double, kMaxBridgeCh> vFree{};
         lf_.prepareFree();
-        for (int ch = 0; ch < kNumBridgeCh; ++ch) {
+        for (int ch = 0; ch < nCh_; ++ch) {
             vFree[ch] += lf_.phi[ch] * lf_.vFree[0];
         }
         // Modal bank (structure-of-arrays, only channels with a nonzero mode shape)
@@ -655,7 +678,7 @@ public:
     }
 
     // Phase 2 (backward-compatible 3-arg overload with zero bridge-rocking torque)
-    void finishStep(const std::array<double, kNumBridgeCh>& fBridge,
+    void finishStep(const std::array<double, kMaxBridgeCh>& fBridge,
                     double& outL, double& outR) {
         finishStep(fBridge, 0.0, outL, outR);
     }
@@ -663,12 +686,12 @@ public:
     // Phase 2: apply solved 12-channel bridge forces + optional longitudinal saddle-height rocking
     // torque force fRockTotal (N, Carruth String Theory pp. 16-17), advance body state, and
     // synthesize 3D multipole pressure at virtual microphones (outL, outR).
-    void finishStep(const std::array<double, kNumBridgeCh>& fBridge,
+    void finishStep(const std::array<double, kMaxBridgeCh>& fBridge,
                     double fRockTotal,
                     double& outL, double& outR) {
         // 1. Christensen-Vistisen Low-Frequency Triplet
         double fTopLF = 0.0;
-        for (int ch = 0; ch < kNumBridgeCh; ++ch) {
+        for (int ch = 0; ch < nCh_; ++ch) {
             fTopLF += lf_.phi[ch] * fBridge[ch];
         }
         lf_.finishStep(fTopLF);
@@ -766,7 +789,7 @@ public:
     // Wright (1996, Table 8.1) high-frequency monopole residual sum: A_rad(T(1,1))/m_br + sum_k G00_k/m_k
     double monopoleResidualSum() const {
         // Approximate bridge effective mass of T(1,1)_2 (~0.080 kg classical, ~0.167 kg dreadnought)
-        const double mT11 = (type_ == InstrumentType::AcousticDreadnought) ? 0.167 : 0.080;
+        const double mT11 = (type_ == InstrumentType::AcousticDreadnought || type_ == InstrumentType::Acoustic12String) ? 0.167 : 0.080;
         double sum = lf_.radSP / mT11;
         for (size_t i = 0; i < numModes(); ++i) sum += modes_[i].g00 / modes_[i].mass;
         return sum;
@@ -782,20 +805,20 @@ private:
     // carries: V-V of the dipole modes (and the LF triplet) none, V-H one, H-H two; every entry
     // of an in-plane sink mode two.
     void computeBridgeMobilityParts() {
-        for (int i = 0; i < kNumBridgeCh; ++i)
-            for (int j = 0; j < kNumBridgeCh; ++j)
-                G0_[i][j] = G1_[i][j] = G2_[i][j] = 0.0;
+        for (int i = 0; i < kMaxBridgeCh; ++i)
+            for (int j = 0; j < kMaxBridgeCh; ++j)
+                G0_[i][j] = G1_[i][j] = G2_[i][j] = G_[i][j] = 0.0;
 
         double gLF = lf_.topMobility();
-        for (int i = 0; i < kNumBridgeCh; ++i)
-            for (int j = 0; j < kNumBridgeCh; ++j)
+        for (int i = 0; i < nCh_; ++i)
+            for (int j = 0; j < nCh_; ++j)
                 G0_[i][j] += gLF * lf_.phi[i] * lf_.phi[j];
 
         for (const auto& m : modes_) {
-            for (int i = 0; i < kNumBridgeCh; ++i)
-                for (int j = 0; j < kNumBridgeCh; ++j) {
+            for (int i = 0; i < nCh_; ++i)
+                for (int j = 0; j < nCh_; ++j) {
                     const double e = m.gamma * m.phi[i] * m.phi[j];
-                    const int deg = m.hSink ? 2 : (i >= kNumStrings) + (j >= kNumStrings);
+                    const int deg = m.hSink ? 2 : (i >= nStr_) + (j >= nStr_);
                     (deg == 0 ? G0_ : deg == 1 ? G1_ : G2_)[i][j] += e;
                 }
         }
@@ -851,8 +874,8 @@ private:
                           &bank_.rock, &bank_.q, &bank_.v, &bank_.vFree, &bank_.fm})
             vec->assign(np, 0.0);
         bank_.nActive = 0;
-        for (int ch = 0; ch < kNumBridgeCh; ++ch) {
-            bank_.phiT[ch].assign(np, 0.0);
+        for (int ch = 0; ch < kMaxBridgeCh; ++ch) bank_.phiT[ch].assign(ch < nCh_ ? np : 0, 0.0);
+        for (int ch = 0; ch < nCh_; ++ch) {
             bool any = false;
             for (int i = 0; i < n; ++i) {
                 bank_.phiT[ch][i] = modes_[i].phi[ch];
@@ -874,8 +897,8 @@ private:
         std::vector<double> radAccL, radDipL, radAccR, radDipR;
         std::vector<double> rock;
         std::vector<double> q, v, vFree, fm;
-        std::array<std::vector<double>, kNumBridgeCh> phiT;
-        int activeCh[kNumBridgeCh]{};
+        std::array<std::vector<double>, kMaxBridgeCh> phiT;
+        int activeCh[kMaxBridgeCh]{};
         int nActive = 0;
     };
     Bank bank_{};
@@ -889,8 +912,10 @@ private:
     VirtualMicPreset micPreset_ = VirtualMicPreset::StudioStereo;
     LowFreqTriplet lf_{};
     std::vector<BodyMode> modes_;
-    std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh> G_{};
-    std::array<std::array<double, kNumBridgeCh>, kNumBridgeCh> G0_{}, G1_{}, G2_{};
+    std::array<std::array<double, kMaxBridgeCh>, kMaxBridgeCh> G_{};
+    std::array<std::array<double, kMaxBridgeCh>, kMaxBridgeCh> G0_{}, G1_{}, G2_{};
+    int nStr_ = kStdStrings, nCh_ = 2 * kStdStrings;
+    std::array<double, kMaxStrings> pos_{};
 
     // 3D virtual microphones
     Vec3 micL_{0.45, -0.05, 0.24};

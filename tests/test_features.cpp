@@ -1,0 +1,598 @@
+// Feature verification for roadmap items 2.2-2.5: MIDI strum mode and chord voicing, variable
+// string count / bass / 12-string / fretless, JSON guitar presets, and the live string snapshot.
+// Fast (well under a minute): the long physics suites live in test_physics / test_techniques.
+
+#include "core/chord_voicer.h"
+#include "core/guitar_engine.h"
+#include "core/guitar_preset.h"
+#include "core/performance_layer.h"
+#include "core/string_vis.h"
+#include "core/triple_buffer.h"
+#include "tab/tab_compiler.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <thread>
+#include <string>
+#include <vector>
+
+using namespace pg;
+
+static int gFails = 0;
+static bool check(bool ok, const std::string& what, const std::string& detail = "") {
+    std::printf("  [%s] %s%s%s\n", ok ? "PASS" : "FAIL", what.c_str(), detail.empty() ? "" : " -- ", detail.c_str());
+    if (!ok) ++gFails;
+    return ok;
+}
+
+static std::string shape(const ChordVoicing& v) {
+    std::string s;
+    for (int i = 0; i < v.numStrings; ++i) {
+        if (v.frets[i] < 0) s += 'x';
+        else if (v.frets[i] < 10) s += static_cast<char>('0' + v.frets[i]);
+        else s += "(" + std::to_string(v.frets[i]) + ")";
+    }
+    return s;
+}
+
+static int fingersOf(const ChordVoicing& v) {
+    int fretted = 0, fmin = 99, atMin = 0;
+    for (int i = 0; i < v.numStrings; ++i) {
+        const int f = v.frets[i];
+        if (f <= 0) continue;
+        ++fretted;
+        if (f < fmin) { fmin = f; atMin = 1; } else if (f == fmin) ++atMin;
+    }
+    return atMin >= 2 ? fretted - atMin + 1 : fretted;
+}
+
+static void testChordVoicing() {
+    std::printf("\n=== Test F1: chord voicing (held keys -> playable guitar shape) ===\n");
+    const int open6[6] = {40, 45, 50, 55, 59, 64};
+    struct Case { const char* name; std::vector<int> notes; const char* expect; };
+    const Case cases[] = {
+        {"C major (C4 E4 G4)", {60, 64, 67}, "x32010"},
+        {"G major (G3 B3 D4)", {55, 59, 62}, nullptr},
+        {"E minor (E3 G3 B3)", {52, 55, 59}, "022000"},
+        {"D major (D4 F#4 A4)", {62, 66, 69}, "xx0232"},
+        {"A minor (A3 C4 E4)", {57, 60, 64}, "x02210"},
+        {"F major (F3 A3 C4)", {53, 57, 60}, nullptr},
+        {"Bb7 (Bb3 D4 F4 Ab4)", {58, 62, 65, 68}, nullptr},
+    };
+    for (const auto& c : cases) {
+        const auto v = voiceChord(open6, 6, c.notes.data(), static_cast<int>(c.notes.size()));
+        int bassNote = 999;
+        int lowest = 1 << 30;
+        for (int n : c.notes) lowest = std::min(lowest, n);
+        int covered = 0, mask = 0;
+        for (int n : c.notes) mask |= 1 << (n % 12);
+        for (int s = 0; s < 6; ++s) if (v.frets[s] >= 0) { covered |= 1 << ((open6[s] + v.frets[s]) % 12); bassNote = std::min(bassNote, open6[s] + v.frets[s]); }
+        const bool ok = v.valid && covered == mask && (bassNote % 12) == (lowest % 12) && fingersOf(v) <= 4
+                     && (!c.expect || shape(v) == c.expect);
+        check(ok, std::string(c.name) + ": all chord tones, bass = lowest key, <= 4 fingers" + (c.expect ? std::string(", = ") + c.expect : ""),
+              shape(v) + " (fingers " + std::to_string(fingersOf(v)) + ")");
+    }
+}
+
+// Mean kinetic energy per string over the next n host samples
+static std::vector<double> meanKinetic(GuitarEngine& e, PerformanceLayer& p, int n) {
+    std::vector<double> k(6, 0.0);
+    for (int i = 0; i < n; ++i) {
+        p.tick(e);
+        double l, r;
+        e.stepHostSample(l, r);
+        for (int s = 0; s < 6; ++s) k[s] += e.stringKineticEnergy(s) / n;
+    }
+    return k;
+}
+static double sum(const std::vector<double>& v) { double a = 0.0; for (double x : v) a += x; return a; }
+
+// Drive the performance layer + engine for n host samples
+static void runFor(GuitarEngine& e, PerformanceLayer& p, int n, double* peak = nullptr) {
+    for (int i = 0; i < n; ++i) {
+        p.tick(e);
+        double l, r;
+        e.stepHostSample(l, r);
+        if (peak) *peak = std::max(*peak, std::max(std::abs(l), std::abs(r)));
+    }
+}
+
+static void testStrumMode() {
+    std::printf("\n=== Test F2: MIDI strum mode (chord zone + trigger keys) ===\n");
+    auto eng = std::make_unique<GuitarEngine>();
+    auto perf = std::make_unique<PerformanceLayer>();
+    const double fs = 48000.0;
+    eng->init(InstrumentType::AcousticDreadnought, fs, StringSolverType::ModalSav);
+    perf->init(fs);
+    // Keyswitch C1 (MIDI 24) selects Strum; C0..B0 keep their meaning
+    perf->handleKeyswitch(24);
+    const bool ksOk = perf->playMode() == PlayMode::Strum;
+    perf->handleKeyswitch(12 + static_cast<int>(PlayMode::BodyTap));
+    const bool ksOld = perf->playMode() == PlayMode::BodyTap;
+    perf->setPlayMode(PlayMode::Strum);
+    check(ksOk && ksOld && kNumPlayModes == 13, "Keyswitch C1 (24) = Strum; C0..B0 unchanged (B0 = Body Tap)");
+
+    // Hold a C major chord: nothing sounds until a trigger key
+    for (int k : {60, 64, 67}) perf->noteOn(*eng, k, 0.7);
+    double peakHold = 0.0;
+    runFor(*eng, *perf, 2400, &peakHold);
+    std::string fr;
+    for (int s = 0; s < 6; ++s) fr += perf->strumFret(s) < 0 ? "x" : std::to_string(perf->strumFret(s));
+    check(peakHold == 0.0 && fr == "x32010", "Holding chord keys voices x32010 and stays silent", "frets " + fr);
+
+    // Down strum: low strings fire first; all voiced strings sound C-major notes, low E muted
+    perf->noteOn(*eng, 84, 0.8);
+    runFor(*eng, *perf, 4800);
+    const int expect[6] = {-1, 48, 52, 55, 60, 64};
+    bool notesOk = true;
+    for (int s = 0; s < 6; ++s) notesOk &= (perf->stringNote(s) == expect[s]);
+    auto k1 = meanKinetic(*eng, *perf, 2400);
+    double kMin = 1e9;
+    for (int s = 1; s < 6; ++s) kMin = std::min(kMin, k1[s]);
+    check(notesOk && kMin > 30.0 * k1[0], "Trigger C6: downstroke sounds C3 E3 G3 C4 E4; the muted low E vibrates > 15 dB less",
+          "min voiced / low E kinetic = " + std::to_string(kMin / std::max(k1[0], 1e-30)));
+
+    // Alternation: from damped strings, Down -> (0.4 s) -> Down: the second hit is an upstroke
+    auto onsets = [&](std::vector<int>& at) {
+        at.assign(6, -1);
+        std::vector<double> k0(6);
+        for (int s = 0; s < 6; ++s) k0[s] = eng->stringKineticEnergy(s);
+        for (int i = 0; i < static_cast<int>(0.06 * fs); ++i) {
+            perf->tick(*eng);
+            double l, r;
+            eng->stepHostSample(l, r);
+            for (int s = 0; s < 6; ++s)
+                if (at[s] < 0 && eng->stringKineticEnergy(s) > 30.0 * k0[s] + 1e-9) at[s] = i;
+        }
+    };
+    perf->noteOn(*eng, 84 + static_cast<int>(StrumAction::Choke), 0.9);
+    runFor(*eng, *perf, static_cast<int>(0.4 * fs));
+    perf->noteOn(*eng, 84 + static_cast<int>(StrumAction::Choke), 0.9);
+    runFor(*eng, *perf, static_cast<int>(0.7 * fs)); // > 1 s since the last strum: pattern restarts
+    std::vector<int> on1, on2;
+    perf->noteOn(*eng, 84, 0.8);
+    onsets(on1);
+    perf->noteOn(*eng, 84 + static_cast<int>(StrumAction::Choke), 0.9);
+    runFor(*eng, *perf, static_cast<int>(0.3 * fs));
+    perf->noteOn(*eng, 84, 0.8);
+    onsets(on2);
+    const bool firstDown = on1[1] >= 0 && on1[5] >= 0 && on1[1] < on1[5];
+    const bool secondUp = on2[2] >= 0 && on2[5] >= 0 && on2[5] < on2[2] && on2[1] < 0; // upstrokes skip the A string
+    check(perf->strumAlternate() && firstDown && secondUp,
+          "Alternate: after a pause Down strums down (A before high E); the next hit within 1 s strums up (high E before D, A skipped)",
+          "onsets A/E4: 1st " + std::to_string(on1[1]) + "/" + std::to_string(on1[5]) + ", 2nd " + std::to_string(on2[2]) + "/" + std::to_string(on2[5]) + " (D/E4)");
+    runFor(*eng, *perf, 9600);
+    const double kRinging = sum(meanKinetic(*eng, *perf, 960));
+
+    // Releasing every chord key damps the strings; a new chord re-voices
+    for (int k : {60, 64, 67}) perf->noteOff(*eng, k);
+    runFor(*eng, *perf, static_cast<int>(0.5 * fs));
+    const double kRel = sum(meanKinetic(*eng, *perf, 960));
+    for (int k : {55, 59, 62}) perf->noteOn(*eng, k, 0.7); // G major
+    std::string frG;
+    for (int s = 0; s < 6; ++s) frG += perf->strumFret(s) < 0 ? "x" : std::to_string(perf->strumFret(s));
+    check(kRel < 1e-2 * kRinging && frG == "320003", "Releasing the chord keys damps the strings (> 20 dB in 0.5 s); G major re-voices 320003",
+          "release/ringing=" + std::to_string(kRel / kRinging) + ", G " + frG);
+
+    // Chuck: a dead strum is far quieter than a real one; Choke damps everything
+    perf->noteOn(*eng, 84 + static_cast<int>(StrumAction::Chuck), 0.9);
+    runFor(*eng, *perf, static_cast<int>(0.1 * fs));
+    const double kChuck = sum(meanKinetic(*eng, *perf, 2400));
+    perf->noteOn(*eng, 84 + static_cast<int>(StrumAction::DownForce), 0.9);
+    runFor(*eng, *perf, static_cast<int>(0.1 * fs));
+    const double kStrum = sum(meanKinetic(*eng, *perf, 2400));
+    perf->noteOn(*eng, 84 + static_cast<int>(StrumAction::Choke), 0.9);
+    runFor(*eng, *perf, static_cast<int>(0.3 * fs));
+    const double kChoke = sum(meanKinetic(*eng, *perf, 2400));
+    check(kChuck < 0.05 * kStrum && kChoke < 1e-3 * kStrum, "Chuck (dead strum) > 13 dB below a strum 100 ms on; Choke damps > 30 dB in 0.3 s",
+          "chuck/strum=" + std::to_string(kChuck / kStrum) + ", choke/strum=" + std::to_string(kChoke / kStrum));
+
+    // Single-string pick zone (C7 + s): picks string 2 (D string -> G major shape fret 0 = D3)
+    perf->noteOn(*eng, 96 + 2, 0.8);
+    runFor(*eng, *perf, 2400);
+    check(perf->stringNote(2) == 50, "Pick zone C7+2 plucks the D string at its shape fret (D3)", "note " + std::to_string(perf->stringNote(2)));
+
+    // Arpeggio up: string plucks spread over > 150 ms
+    double peak = 0.0;
+    perf->noteOn(*eng, 84 + static_cast<int>(StrumAction::ArpUp), 0.6);
+    runFor(*eng, *perf, static_cast<int>(1.0 * fs), &peak);
+    check(std::isfinite(peak) && peak > 0.0, "Arpeggio up stays finite and audible", "peak " + std::to_string(peak));
+}
+
+// ---------------------------------------------------------------------------- roadmap 2.2
+// Strongest spectral peak of x (DC removed, Hann window) in [fLo, fHi] Hz, 0.01 Hz scan
+static double estimateF0(const std::vector<double>& x, double fs, double fLo, double fHi) {
+    const int n = static_cast<int>(x.size());
+    double mean = 0.0;
+    for (double v : x) mean += v / n;
+    std::vector<double> w(n);
+    for (int i = 0; i < n; ++i) w[i] = (x[i] - mean) * (0.5 - 0.5 * std::cos(kTwoPi * i / (n - 1)));
+    double best = -1.0, bestF = fLo;
+    for (double f = fLo; f <= fHi; f += 0.01) {
+        const double dw = kTwoPi * f / fs, cd = std::cos(dw), sd = std::sin(dw);
+        double re = 0.0, im = 0.0, c = 1.0, sn = 0.0;
+        for (int i = 0; i < n; ++i) {
+            re += w[i] * c; im -= w[i] * sn;
+            const double c2 = c * cd - sn * sd; sn = sn * cd + c * sd; c = c2;
+        }
+        if (re * re + im * im > best) { best = re * re + im * im; bestF = f; }
+    }
+    return bestF;
+}
+// Vertical bridge force of physical string s (the string's own pitch, free of the pickup/body
+// response) for n host samples after skipping `skip`
+static std::vector<double> renderBridge(GuitarEngine& e, int s, int skip, int n) {
+    double l, r;
+    for (int i = 0; i < skip; ++i) e.stepHostSample(l, r);
+    std::vector<double> y(n);
+    for (int i = 0; i < n; ++i) { e.stepHostSample(l, r); y[i] = e.bridgeForce(s); }
+    return y;
+}
+static double centsOff(double f, double ref) { return 1200.0 * std::log2(f / ref); }
+
+// Host-rate mono output for n samples (after skipping `skip`)
+static std::vector<double> render(GuitarEngine& e, int skip, int n) {
+    double l, r;
+    for (int i = 0; i < skip; ++i) e.stepHostSample(l, r);
+    std::vector<double> y(n);
+    for (int i = 0; i < n; ++i) { e.stepHostSample(l, r); y[i] = 0.5 * (l + r); }
+    return y;
+}
+static double rmsOf(const std::vector<double>& y) {
+    double a = 0.0;
+    for (double v : y) a += v * v;
+    return std::sqrt(a / std::max<size_t>(1, y.size()));
+}
+
+static void testVariableStrings() {
+    std::printf("\n=== Test F3: variable string count, bass, extended range, 12-string, fretless ===\n");
+    const double fs = 48000.0;
+    auto eng = std::make_unique<GuitarEngine>();
+
+    // F3a: layouts
+    struct Lay { InstrumentType t; int strings, courses, lowNote, highNote; };
+    const Lay lays[] = {
+        {InstrumentType::ClassicalSpruce, 6, 6, 40, 64}, {InstrumentType::ElectricBass4, 4, 4, 28, 43},
+        {InstrumentType::ElectricBass5, 5, 5, 23, 43},   {InstrumentType::Electric7String, 7, 7, 35, 64},
+        {InstrumentType::Electric8String, 8, 8, 30, 64}, {InstrumentType::Acoustic12String, 12, 6, 40, 64},
+    };
+    for (const auto& L : lays) {
+        eng->init(L.t, fs);
+        const int lo = eng->courseParams(0).midiNoteOpen, hi = eng->courseParams(eng->numCourses() - 1).midiNoteOpen;
+        check(eng->numStrings() == L.strings && eng->numCourses() == L.courses && lo == L.lowNote && hi == L.highNote,
+              std::string("F3a ") + instrumentName(L.t) + ": " + std::to_string(L.strings) + " strings / " +
+                  std::to_string(L.courses) + " courses, open " + std::to_string(L.lowNote) + ".." + std::to_string(L.highNote),
+              std::to_string(eng->numStrings()) + "/" + std::to_string(eng->numCourses()) + ", " + std::to_string(lo) + ".." + std::to_string(hi));
+    }
+
+    // F3b: passivity of the generalised joint solve (break-angle forcing off) at 4, 7 and 12
+    // strings; the 12-string also with the in-plane (2n x 2n) bridge path
+    struct Pc { InstrumentType t; StringSolverType sv; bool hBridge; };
+    const Pc pcs[] = {
+        {InstrumentType::ElectricBass4, StringSolverType::ModalSav, false},
+        {InstrumentType::ElectricBass4, StringSolverType::FdtdSav, false},
+        {InstrumentType::Electric7String, StringSolverType::ModalSav, false},
+        {InstrumentType::Acoustic12String, StringSolverType::ModalSav, false},
+        {InstrumentType::Acoustic12String, StringSolverType::ModalSav, true},
+        {InstrumentType::Acoustic12String, StringSolverType::FdtdSav, false},
+    };
+    for (const auto& pc : pcs) {
+        eng->init(pc.t, fs, pc.sv);
+        if (pc.hBridge) eng->setHorizontalBridgeCoupling(true, true);
+        eng->setBreakAngleForcing(false);
+        eng->pluckString(0, makePluckPreset(PluckStyle::StiffPick, 0.9, 0.85, true));
+        eng->pluckString(eng->numCourses() - 2, makePluckPreset(PluckStyle::StiffPick, 0.7, 0.80, false));
+        const double pfs = 2.0 * fs;
+        double l, r;
+        for (int n = 0; n < static_cast<int>(0.02 * pfs); ++n) eng->stepPhysicsTick(l, r);
+        double ePrev = eng->totalMechanicalEnergy();
+        const double e0 = ePrev;
+        double maxRelInc = 0.0;
+        for (int n = 0; n < static_cast<int>(0.15 * pfs); ++n) {
+            eng->stepPhysicsTick(l, r);
+            const double e = eng->totalMechanicalEnergy();
+            maxRelInc = std::max(maxRelInc, (e - ePrev) / e0);
+            ePrev = e;
+        }
+        check(maxRelInc < 1e-12 && ePrev < e0 && std::isfinite(ePrev),
+              std::string("F3b ") + instrumentName(pc.t) + (pc.sv == StringSolverType::ModalSav ? " modal" : " FDTD") +
+                  (pc.hBridge ? " + in-plane bridge" : "") + ": coupled energy non-increasing",
+              "E0=" + std::to_string(e0) + " J, E_end=" + std::to_string(ePrev) + " J, maxRelInc=" + std::to_string(maxRelInc));
+    }
+
+    // F3c: bass intonation (E string open and fretted; saddle setback compensates the stiff
+    // wound strings) and output level vs the Strat
+    for (int fret : {0, 5, 12}) {
+        eng->init(InstrumentType::ElectricBass4, fs);
+        eng->setFret(0, fret);
+        renderBridge(*eng, 0, static_cast<int>(0.05 * fs), 1);
+        eng->pluckString(0, makePluckPreset(PluckStyle::MediumPick, 0.3, 0.88, true));
+        const double ref = midiToHz(28 + fret);
+        const double f = estimateF0(renderBridge(*eng, 0, static_cast<int>(0.2 * fs), 65536), fs, 0.94 * ref, 1.06 * ref);
+        check(std::abs(centsOff(f, ref)) < 15.0, "F3c bass E string fret " + std::to_string(fret) + " within 15 cents of " + std::to_string(ref) + " Hz",
+              std::to_string(f) + " Hz (" + std::to_string(centsOff(f, ref)) + " cents)");
+    }
+    eng->init(InstrumentType::ElectricBass4, fs);
+    eng->pluckString(0, makePluckPreset(PluckStyle::MediumPick, 0.8, 0.88, true));
+    const double rmsBass = rmsOf(render(*eng, static_cast<int>(0.15 * fs), static_cast<int>(0.6 * fs)));
+    eng->init(InstrumentType::ElectricStrat, fs);
+    eng->pluckString(1, makePluckPreset(PluckStyle::MediumPick, 0.8, 0.88, true));
+    const double rmsStrat = rmsOf(render(*eng, static_cast<int>(0.15 * fs), static_cast<int>(0.6 * fs)));
+    const double levelDb = 20.0 * std::log10(rmsBass / rmsStrat);
+    check(std::abs(levelDb) < 6.0, "F3c bass output level within 6 dB of the Strat (same pluck)",
+          std::to_string(levelDb) + " dB");
+
+    // F3d: 12-string course: both strings sound, the octave string first on a downstroke, the
+    // main string first on an upstroke (kCourseStrumDelaySec apart)
+    eng->init(InstrumentType::Acoustic12String, fs);
+    const int sOct = 0, sMain = 1; // course 0: E3 octave string (bass side) then E2
+    check(eng->courseString(0, 0) == sMain && eng->courseString(0, 1) == sOct && eng->stringParams()[sOct].midiNoteOpen == 52,
+          "F3d 12-string course 0 = E2 (fundamental) + E3 octave string");
+    eng->pluckString(0, makePluckPreset(PluckStyle::MediumPick, 0.8, 0.85, true));
+    auto stepMs = [&](double ms) { double l, r; for (int i = 0; i < static_cast<int>(ms * 1e-3 * fs); ++i) eng->stepHostSample(l, r); };
+    stepMs(0.6);
+    const double kOctEarly = eng->stringKineticEnergy(sOct), kMainEarly = eng->stringKineticEnergy(sMain);
+    stepMs(5.0);
+    const double kOctLate = eng->stringKineticEnergy(sOct), kMainLate = eng->stringKineticEnergy(sMain);
+    // (the main string is already stirred sympathetically through the bridge: compare levels)
+    check(kOctEarly > 0.0 && kMainEarly < 1e-3 * kOctEarly && kMainLate > 0.1 * kOctLate,
+          "F3d downstroke: octave string speaks first, main string ~1.2 ms later",
+          "0.6 ms: oct " + std::to_string(kOctEarly) + " / main " + std::to_string(kMainEarly) + " J; 5.6 ms: main " + std::to_string(kMainLate));
+    eng->init(InstrumentType::Acoustic12String, fs);
+    eng->pluckString(0, makePluckPreset(PluckStyle::MediumPick, 0.8, 0.85, false));
+    stepMs(0.6);
+    check(eng->stringKineticEnergy(sMain) > 0.0 && eng->stringKineticEnergy(sOct) < 1e-3 * eng->stringKineticEnergy(sMain),
+          "F3d upstroke: main string first");
+    // Fretting a course frets both strings; the octave course sounds both pitches
+    eng->init(InstrumentType::Acoustic12String, fs);
+    eng->setFret(5, 3);
+    check(eng->physArt(10).speakingFret() == 3 && eng->physArt(11).speakingFret() == 3, "F3d setFret(course) frets both strings of the course");
+
+    // F3e: fretless bass: stopped pitch at the fret positions, continuous glide, and toggling back
+    eng->init(InstrumentType::ElectricBass4, fs);
+    eng->setFretless(true);
+    eng->setFret(0, 5);
+    stepMs(50.0);
+    eng->pluckString(0, makePluckPreset(PluckStyle::FingerFlesh, 0.3, 0.88, true));
+    const double fFl = estimateF0(renderBridge(*eng, 0, static_cast<int>(0.2 * fs), 65536), fs, 0.94 * midiToHz(33), 1.06 * midiToHz(33));
+    check(eng->fretless() && eng->speakingFret(0) == 5 && std::abs(centsOff(fFl, midiToHz(33))) < 20.0,
+          "F3e fretless bass stopped at 'fret' 5 sounds A1", std::to_string(fFl) + " Hz (" + std::to_string(centsOff(fFl, midiToHz(33))) + " cents)");
+    double peak = 0.0;
+    eng->slideTo(0, 7, 0.4);
+    std::vector<double> ys = renderBridge(*eng, 0, static_cast<int>(0.14 * fs), static_cast<int>(0.12 * fs));
+    for (double v : ys) peak = std::max(peak, std::abs(v));
+    const double fMid = estimateF0(ys, fs, 50.0, 66.0);
+    check(fMid > midiToHz(33) * std::pow(2.0, 0.3 / 12.0) && fMid < midiToHz(35) * std::pow(2.0, -0.3 / 12.0) && std::isfinite(peak),
+          "F3e fretless glide 5 -> 7 passes continuously between A1 and B1 (no fret steps)", std::to_string(fMid) + " Hz mid-glide");
+    eng->setFretless(false);
+    stepMs(20.0);
+    check(!eng->fretless() && eng->speakingFret(0) == 7 && !eng->art(0).bottleneckOn(), "F3e fretless off: the note moves back onto fret 7");
+
+    // F3f: keyswitch range follows the instrument (basses / 8-strings: C-1..; guitars: C0..)
+    auto perf = std::make_unique<PerformanceLayer>();
+    perf->init(fs);
+    eng->init(InstrumentType::ElectricBass5, fs);
+    perf->syncEngine(*eng);
+    const bool bassKs = perf->keyswitchBase() == 0 && !perf->isKeyswitch(23) && perf->isKeyswitch(12);
+    const int sB0 = perf->noteOn(*eng, 23, 0.8);
+    eng->init(InstrumentType::ElectricStrat, fs);
+    perf->syncEngine(*eng);
+    check(bassKs && sB0 == 0 && perf->keyswitchBase() == kKeyswitchLow && perf->isKeyswitch(24),
+          "F3f 5-string bass: low B0 (MIDI 23) plays string 0, keyswitches move to C-1..; guitar keeps C0..");
+
+    // F3h: Guitar Pro 4/5/7/8-string tracks compile onto native layouts (no pitch folding)
+    {
+        using namespace pg::tab;
+        struct Tc { std::vector<int> tuning; InstrumentType want; };
+        const Tc tcs[] = {{{43, 38, 33, 28}, InstrumentType::ElectricBass4},
+                          {{43, 38, 33, 28, 23}, InstrumentType::ElectricBass5},
+                          {{64, 59, 55, 50, 45, 40, 35}, InstrumentType::Electric7String},
+                          {{64, 59, 55, 50, 45, 40, 35, 30}, InstrumentType::Electric8String},
+                          {{64, 59, 55, 50, 45, 40}, InstrumentType::Count}};
+        for (const auto& tc : tcs) {
+            Song song;
+            song.tempo = 120.0;
+            Track tr;
+            tr.name = "Track";
+            tr.tuning = tc.tuning;
+            MasterBar mb;
+            mb.num = 4; mb.den = 4;
+            song.masterBars.push_back(mb);
+            Bar bar;
+            std::vector<Beat> v;
+            const int n = static_cast<int>(tc.tuning.size());
+            for (int b = 0; b < 4; ++b) {
+                Beat bt;
+                bt.startTick = b * kTicksPerQuarter;
+                bt.durationTicks = kTicksPerQuarter;
+                Note note;
+                note.string = (b % 2) ? 1 : n; // highest / lowest string
+                note.fret = 3;
+                note.velocity = 95;
+                bt.notes.push_back(note);
+                v.push_back(std::move(bt));
+            }
+            bar.voices.push_back(std::move(v));
+            tr.bars.push_back(std::move(bar));
+            song.tracks.push_back(std::move(tr));
+            const CompiledTab tab = TabCompiler::compile(song, 0);
+            int lowS = 99, highS = -1;
+            for (const auto& a : tab.actions) {
+                if (a.op != Op::Pluck) continue;
+                lowS = std::min(lowS, static_cast<int>(a.s));
+                highS = std::max(highS, static_cast<int>(a.s));
+            }
+            const int nE = (tc.want == InstrumentType::Count) ? 6 : n;
+            check(tab.nativeInstrument == tc.want && tab.engineCourses == nE && !tab.remapped && lowS == 0 && highS == nE - 1 &&
+                      tab.engineTuning[0] == tc.tuning[n - 1],
+                  "F3h " + std::to_string(n) + "-string track -> " + (tc.want == InstrumentType::Count ? std::string("6-string guitar") : instrumentName(tc.want)) +
+                      ", native strings 0.." + std::to_string(nE - 1),
+                  "courses " + std::to_string(tab.engineCourses) + ", strings " + std::to_string(lowS) + ".." + std::to_string(highS) +
+                      (tab.remapped ? ", remapped" : ""));
+        }
+    }
+
+    // F3g: the 12-string in-plane solve and a full run stay finite with every course ringing,
+    // at a level comparable to the dreadnought's (6 more strings on a similar body)
+    double peakDread = 0.0;
+    eng->init(InstrumentType::AcousticDreadnought, fs);
+    for (int c = 0; c < 6; ++c) eng->pluckString(c, makePluckPreset(PluckStyle::MediumPick, 0.7, 0.85, true));
+    for (double v : render(*eng, 0, static_cast<int>(0.4 * fs))) peakDread = std::max(peakDread, std::abs(v));
+    eng->init(InstrumentType::Acoustic12String, fs);
+    eng->setHorizontalBridgeCoupling(true, true);
+    for (int c = 0; c < 6; ++c) eng->pluckString(c, makePluckPreset(PluckStyle::MediumPick, 0.7, 0.85, true));
+    peak = 0.0;
+    for (double v : render(*eng, 0, static_cast<int>(0.4 * fs))) peak = std::max(peak, std::abs(v));
+    check(std::isfinite(peak) && peak > 0.3 * peakDread && peak < 3.0 * peakDread,
+          "F3g 12-string strum with the 24x24 in-plane solve: finite, within 0.3-3x the dreadnought's peak",
+          "peak " + std::to_string(peak) + " vs dread " + std::to_string(peakDread));
+}
+
+// ---- F4: live string visualization snapshot (roadmap 2.5) ------------------------------------
+static void testStringVis() {
+    std::printf("\n=== Test F4: string visualization snapshot ===\n");
+    // F4a: triple buffer hands over whole slots only (no torn reads) under a concurrent writer
+    {
+        struct Blob { uint64_t v[512]; };
+        auto tb = std::make_unique<TripleBuffer<Blob>>();
+        std::atomic<bool> stop{false};
+        std::thread writer([&] {
+            for (uint64_t k = 1; !stop.load(); ++k) {
+                Blob& b = tb->back();
+                for (auto& x : b.v) x = k;
+                tb->publish();
+            }
+        });
+        int torn = 0, fresh = 0;
+        uint64_t last = 0;
+        bool monotonic = true;
+        const auto tEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        while (std::chrono::steady_clock::now() < tEnd) {
+            if (!tb->acquire()) continue;
+            ++fresh;
+            const Blob& b = tb->front();
+            for (uint64_t x : b.v) if (x != b.v[0]) { ++torn; break; }
+            if (b.v[0] < last) monotonic = false;
+            last = b.v[0];
+        }
+        stop = true;
+        writer.join();
+        check(torn == 0 && fresh > 10 && monotonic, "F4a triple buffer: no torn or stale-out-of-order slots",
+              std::to_string(fresh) + " fresh reads, " + std::to_string(torn) + " torn");
+    }
+    // F4b/c: the snapshot rebuilds the string shape (modal: first 24 modes; FDTD: 64 samples)
+    const double fs = 48000.0;
+    auto eng = std::make_unique<GuitarEngine>();
+    auto snap = std::make_unique<StringVisSnapshot>();
+    for (int solver = 0; solver < 2; ++solver) {
+        const bool modal = solver == 0;
+        eng->init(InstrumentType::ElectricStrat, fs, modal ? StringSolverType::ModalSav : StringSolverType::FdtdSav);
+        eng->setFret(1, 3);
+        PluckEvent ev{};
+        ev.posNorm = 0.82;
+        ev.forceN = 2.0;
+        eng->pluckString(1, ev);
+        renderBridge(*eng, 1, static_cast<int>(0.04 * fs), 1);
+        eng->captureVis(*snap);
+        const StringVisSnapshot::Str& st = snap->str[1];
+        double err = 0.0, ref = 0.0;
+        for (int pol = 0; pol < 2; ++pol)
+            for (int i = 1; i < 200; ++i) {
+                const double x = st.L * i / 200.0;
+                const double yRef = modal ? eng->modalString(1).displacementAt(pol, x) : eng->fdtdString(1).displacementAt(pol, x);
+                const double yVis = st.displacement(pol, x);
+                err += (yVis - yRef) * (yVis - yRef);
+                ref += yRef * yRef;
+            }
+        const double rel = std::sqrt(err / std::max(ref, 1e-300));
+        check(snap->numStrings == 6 && snap->numCourses == 6 && st.speakingFret == 3 && st.modal == modal &&
+                  ref > 0.0 && rel < (modal ? 0.10 : 0.05),
+              std::string("F4") + (modal ? "b modal" : "c FDTD") + " snapshot reproduces y(x) of a fretted, ringing string",
+              "relative RMS error " + std::to_string(rel) + ", speaking fret " + std::to_string(st.speakingFret));
+    }
+    // F4d: 12-string courses map both strings of a course
+    eng->init(InstrumentType::Acoustic12String, fs);
+    eng->captureVis(*snap);
+    bool mapOk = snap->numStrings == 12 && snap->numCourses == 6;
+    for (int c = 0; c < 6; ++c)
+        for (int j = 0; j < eng->courseSize(c); ++j) mapOk &= snap->courseOf[eng->courseString(c, j)] == c;
+    check(mapOk, "F4d 12-string snapshot maps each physical string to its course");
+}
+
+// ---- F5: JSON presets / Guitar Builder (roadmap 2.4) -----------------------------------------
+static void testPresets() {
+    std::printf("\n=== Test F5: JSON presets and build overrides ===\n");
+    GuitarPreset a;
+    a.name = "Round \"trip\" \\ test";
+    a.instrument = InstrumentType::ElectricBass5;
+    a.tuning = {22, 0, 33, 38, 43};
+    a.fretless = true;
+    a.bodyOutput = 1;
+    a.irPath = "C:\\irs\\my piezo.wav";
+    a.actionScale = 1.3;
+    a.pickupSelector = 2;
+    a.trebleBleedPf = 680.0;
+    a.playMode = 12;
+    a.strumMs = 35.0;
+    a.strumAlternate = false;
+    a.build.scaleLength = 0.889;
+    a.build.gauge = {1.1, 1.0, 1.0, 0.95, 0.9};
+    a.build.actionAt12th = 2.6e-3;
+    a.build.pickupPos[0] = 0.92;
+    a.build.coilL = 3.9;
+    a.build.toneCap = 33.0e-9;
+    const std::string js = presetToJson(a);
+    GuitarPreset b;
+    std::string err;
+    const bool parsed = presetFromJson(js, b, &err);
+    const bool same = parsed && b.name == a.name && b.instrument == a.instrument && b.tuning == a.tuning &&
+                      b.fretless && b.bodyOutput == 1 && b.irPath == a.irPath && std::abs(b.actionScale - 1.3) < 1e-9 &&
+                      b.pickupSelector == 2 && b.trebleBleedPf == 680.0 && b.playMode == 12 && b.strumMs == 35.0 &&
+                      !b.strumAlternate && std::abs(b.build.scaleLength - 0.889) < 1e-9 && b.build.gauge == a.build.gauge &&
+                      std::abs(b.build.actionAt12th - 2.6e-3) < 1e-12 && std::abs(b.build.pickupPos[0] - 0.92) < 1e-12 &&
+                      std::abs(b.build.coilL - 3.9) < 1e-12 && std::abs(b.build.toneCap - 33.0e-9) < 1e-18;
+    check(same, "F5a preset JSON round trip (escapes, tuning, build, electronics, technique)", err);
+
+    GuitarPreset c;
+    const bool tolerant = presetFromJson("{ \"instrument\": { \"index\": 99, \"unknownKey\": [1, {\"x\": null}] } }", c, &err) &&
+                          c.instrument == InstrumentType::Acoustic12String && !presetFromJson("{ \"name\": ", c, &err) &&
+                          !presetFromJson("[1, 2]", c, &err);
+    check(tolerant, "F5b parser clamps out-of-range values, skips unknown keys, rejects broken files");
+
+    // Build overrides reach the strings: scale, gauge (tension recalibrated), action
+    auto eng = std::make_unique<GuitarEngine>();
+    PerformanceLayer perf;
+    GuitarPreset d;
+    d.instrument = InstrumentType::ElectricBass4;
+    eng->init(d.instrument, 48000.0);
+    const StringParams ref = eng->courseParams(0);
+    d.build.scaleLength = 0.80;
+    d.build.gauge = {1.2, 1.0, 1.0, 1.0};
+    applyPreset(d, *eng, perf, 48000.0);
+    const StringParams& sp = eng->courseParams(0);
+    const bool built = std::abs(sp.length - (0.80 + sp.saddleSetback)) < 1e-12 &&
+                       std::abs(sp.linearDensity / ref.linearDensity - 1.44) < 1e-9 && sp.tension > ref.tension &&
+                       std::abs(sp.f0 - ref.f0) < 1e-9 &&
+                       std::abs(eng->courseParams(1).length - (0.80 + eng->courseParams(1).saddleSetback)) < 1e-12;
+    check(built, "F5c build overrides: 800 mm scale, +20% E gauge (x1.44 density, higher tension, same pitch)",
+          "T " + std::to_string(ref.tension) + " -> " + std::to_string(sp.tension) + " N");
+    eng->setBuildOverrides(BuildOverrides{});
+    eng->init(d.instrument, 48000.0);
+    check(std::abs(eng->courseParams(0).length - ref.length) < 1e-12, "F5d clearing the build restores the preset geometry");
+}
+
+int main() {
+    std::printf("PhysicalGuitar feature tests (roadmap 2.2-2.5)\n");
+    testChordVoicing();
+    testStrumMode();
+    testVariableStrings();
+    testStringVis();
+    testPresets();
+    if (gFails) { std::printf("\n%d FEATURE TEST(S) FAILED\n", gFails); return 1; }
+    std::printf("\nALL FEATURE TESTS PASSED\n");
+    return 0;
+}

@@ -1,6 +1,8 @@
 #include "clap_abi.h"
 #include "core/guitar_engine.h"
+#include "core/guitar_preset.h"
 #include "core/performance_layer.h"
+#include "core/triple_buffer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -43,7 +47,13 @@ enum ParamId : clap_id {
     kParamNeckDeadSpots = 24,
     // --- setup ---
     kParamAction        = 25,
-    kNumParams          = 26
+    // v0.5: string layouts, strum mode and the acoustic body output (appended: ids are stable)
+    kParamFretless      = 26,
+    kParamBodyOutput    = 27,
+    kParamStrumMs       = 28,
+    kParamStrumAlt      = 29,
+    kParamStrumKey      = 30,
+    kNumParams          = 31
 };
 constexpr int kNumLegacyParams = 8; // v0.1 state blob: 8 raw doubles, no header
 
@@ -53,7 +63,7 @@ struct ParamDef {
     bool stepped;
 };
 constexpr ParamDef kParamDefs[kNumParams] = {
-    {"Instrument",            0.0,   4.0,  0.0,  true},
+    {"Instrument",            0.0,  static_cast<double>(pg::kNumInstruments - 1), 0.0, true},
     {"Pluck Style",           0.0,   5.0,  1.0,  true},
     {"Pick Position",         0.15,  0.95, 0.82, false},
     {"Pickup Selector",       0.0,   4.0,  4.0,  true},
@@ -79,11 +89,18 @@ constexpr ParamDef kParamDefs[kNumParams] = {
     {"Pole Offset (mm)",     -2.0,   2.0,  0.0,  false},
     {"Neck Dead Spots",       0.0,   1.0,  1.0,  true},
     {"Action",                pg::GuitarEngine::kMinActionScale, pg::GuitarEngine::kMaxActionScale, 1.0, false},
+    {"Fretless",              0.0,   1.0,  0.0,  true},
+    {"Body Output",           0.0,   1.0,  0.0,  true},
+    {"Strum Speed (ms)",      2.0, 120.0, 22.0,  false},
+    {"Strum Alternate",       0.0,   1.0,  1.0,  true},
+    {"Strum Trigger Key",    36.0, 108.0, 84.0,  true},
 };
 constexpr double kRadiusM[5] = {0.0 /* instrument */, 0.1842, 0.2413, 0.3048, 0.4064};
 
 constexpr uint32_t kStateMagic = 0x31534750; // "PGS1"
-constexpr uint32_t kStateVersion = 2;
+constexpr uint32_t kStateVersion = 4; // v3 = v2 + IR path; v4 = v3 + build/tuning JSON
+constexpr size_t kMaxBuildJson = 16384;
+constexpr size_t kMaxIrPath = 4096;
 
 int roundIdx(double v, int lo, int hi) { return std::clamp(static_cast<int>(std::llround(v)), lo, hi); }
 
@@ -105,6 +122,23 @@ struct PluginInstance {
     bool bendRangeSet[16];   // otherwise: 2 st, or 48 st on MPE member channels (MPE spec)
     int rpnMsb[16], rpnLsb[16];
     bool notifyPlayMode = false; // a keyswitch changed the mode: tell the host
+    // Body IR path from the state (main thread). Kept even when the file is missing, so saving
+    // the project again does not lose the reference.
+    std::string irPath;
+    // Deep build + per-course tuning from a JSON preset (roadmap 2.4). Written on the main thread
+    // (preset / state load), handed to the audio thread through a triple buffer; a new one
+    // re-inits the engine at the next parameter sync.
+    struct Build {
+        pg::BuildOverrides b{};
+        std::array<int, pg::kMaxStrings> tuning{};
+    };
+    Build buildMain{};                    // main thread copy (saved in the state)
+    pg::TripleBuffer<Build> buildTb;
+    void publishBuild(const Build& bd) {
+        buildMain = bd;
+        buildTb.back() = bd;
+        buildTb.publish();
+    }
 
     pg::GuitarEngine engine;
     pg::PerformanceLayer perf;
@@ -126,11 +160,16 @@ struct PluginInstance {
     }
 
     void syncParamsToEngine() {
-        const int instIdx = roundIdx(p(kParamInstrument), 0, 4);
+        const int instIdx = roundIdx(p(kParamInstrument), 0, pg::kNumInstruments - 1);
+        if (buildTb.acquire()) appliedInstrument = -1; // a new build / tuning: re-init
         if (instIdx != appliedInstrument) {
             appliedInstrument = instIdx;
-            engine.init(static_cast<pg::InstrumentType>(instIdx), sampleRate, pg::StringSolverType::ModalSav);
+            // The plugin always runs the real-time modal solver (FDTD is an offline reference)
+            const Build& bd = buildTb.front();
+            engine.setBuildOverrides(bd.b);
+            engine.init(static_cast<pg::InstrumentType>(instIdx), sampleRate, pg::StringSolverType::ModalSav, &bd.tuning);
             perf.init(sampleRate);
+            perf.syncEngine(engine); // keyswitch range follows the instrument
             for (int i = 0; i < kNumParams; ++i) applied[i] = -1e9; // engine.init reset all of these
         }
         if (changed(kParamPluckStyle, p(kParamPluckStyle)))
@@ -175,12 +214,18 @@ struct PluginInstance {
             engine.setNeckDeadSpotsEnabled(roundIdx(p(kParamNeckDeadSpots), 0, 1) != 0);
         const bool actionFresh = applied[kParamAction] < -1e8; // right after engine.init: snap, don't glide
         if (changed(kParamAction, p(kParamAction), 1e-4)) engine.setActionScale(p(kParamAction), actionFresh);
+        if (changed(kParamFretless, p(kParamFretless))) engine.setFretless(roundIdx(p(kParamFretless), 0, 1) != 0);
+        if (changed(kParamBodyOutput, p(kParamBodyOutput)))
+            engine.setBodyOutputMode(static_cast<pg::BodyOutputMode>(roundIdx(p(kParamBodyOutput), 0, 1)));
+        if (changed(kParamStrumMs, p(kParamStrumMs), 1e-3)) perf.setStrumSpeedMs(p(kParamStrumMs));
+        if (changed(kParamStrumAlt, p(kParamStrumAlt))) perf.setStrumAlternate(roundIdx(p(kParamStrumAlt), 0, 1) != 0);
+        if (changed(kParamStrumKey, p(kParamStrumKey))) perf.setStrumTriggerKey(roundIdx(p(kParamStrumKey), 36, 108));
     }
 
     bool mpe() const { return perf.pitchWheelMode() == pg::PitchWheelMode::Mpe; }
 
     void noteOn(int key, double vel, int channel, int32_t noteId) {
-        if (pg::PerformanceLayer::isKeyswitch(key)) {
+        if (perf.isKeyswitch(key)) {
             perf.handleKeyswitch(key);
             const double m = static_cast<double>(perf.playMode());
             params[kParamPlayMode].store(m);
@@ -345,7 +390,9 @@ static bool CLAP_ABI paramsGetInfo(const clap_plugin_t*, uint32_t idx, clap_para
     info->flags = CLAP_PARAM_IS_AUTOMATABLE | (d.stepped ? CLAP_PARAM_IS_STEPPED : 0u);
     std::snprintf(info->name, sizeof(info->name), "%s", d.name);
     std::snprintf(info->module, sizeof(info->module), "%s",
-                  idx == kParamAction ? "Instrument" : idx >= kParamMicPreset ? "Physics" : (idx >= kParamPlayMode ? "Techniques" : "Instrument"));
+                  idx >= kParamStrumMs ? "Techniques"
+                  : (idx == kParamAction || idx == kParamFretless || idx == kParamBodyOutput) ? "Instrument"
+                  : idx >= kParamMicPreset ? "Physics" : (idx >= kParamPlayMode ? "Techniques" : "Instrument"));
     info->min_value = d.minV;
     info->max_value = d.maxV;
     info->default_value = d.defV;
@@ -363,8 +410,7 @@ static bool CLAP_ABI paramsValueToText(const clap_plugin_t*, clap_id id, double 
     if (id >= kNumParams || !buf) return false;
     switch (id) {
     case kParamInstrument: {
-        static const char* kNames[5] = {"Classical Spruce", "Classical Cedar", "Acoustic Dreadnought", "Clean Strat", "Clean Les Paul PAF"};
-        std::snprintf(buf, cap, "%s", kNames[roundIdx(val, 0, 4)]);
+        std::snprintf(buf, cap, "%s", pg::instrumentName(static_cast<pg::InstrumentType>(roundIdx(val, 0, pg::kNumInstruments - 1))));
         return true;
     }
     case kParamPluckStyle: {
@@ -411,6 +457,16 @@ static bool CLAP_ABI paramsValueToText(const clap_plugin_t*, clap_id id, double 
     case kParamPoleOffsetMm: std::snprintf(buf, cap, "%+.2f mm", val); return true;
     case kParamNeckDeadSpots: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "On" : "Off"); return true;
     case kParamAction: std::snprintf(buf, cap, "x%.2f", val); return true;
+    case kParamFretless: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "On" : "Off"); return true;
+    case kParamBodyOutput: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "Piezo + IR" : "Modal"); return true;
+    case kParamStrumMs: std::snprintf(buf, cap, "%.0f ms", val); return true;
+    case kParamStrumAlt: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "Down/Up" : "Down"); return true;
+    case kParamStrumKey: {
+        static const char* kN[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+        const int k = roundIdx(val, 36, 108);
+        std::snprintf(buf, cap, "%s%d", kN[k % 12], k / 12 - 1);
+        return true;
+    }
     default: std::snprintf(buf, cap, "%.0f%%", val * 100.0); return true;
     }
 }
@@ -435,20 +491,34 @@ static const clap_plugin_params_t kParamsExt = {
 };
 
 // ---- State Extension ----
-// v2 layout: uint32 magic "PGS1", uint32 version, uint32 count, count x double.
-// v1 (0.1.0) layout: 8 raw doubles. Missing parameters keep their defaults.
+// v3 layout: uint32 magic "PGS1", uint32 version, uint32 count, count x double,
+//            uint32 n, n bytes UTF-8 body IR path (the IR itself is not embedded: user-supplied).
+// v2 layout: the same without the IR path. v1 (0.1.0) layout: 8 raw doubles.
+// Missing parameters keep their defaults.
 static bool CLAP_ABI stateSave(const clap_plugin_t* p, const clap_ostream_t* stream) {
     auto* inst = static_cast<PluginInstance*>(p->plugin_data);
-    uint8_t buf[12 + 8 * kNumParams];
+    const std::string& irPath = inst->irPath;
+    const uint32_t nPath = static_cast<uint32_t>(std::min(irPath.size(), kMaxIrPath));
+    pg::GuitarPreset bp;
+    bp.instrument = static_cast<pg::InstrumentType>(roundIdx(inst->params[kParamInstrument].load(), 0, pg::kNumInstruments - 1));
+    bp.build = inst->buildMain.b;
+    bp.tuning = inst->buildMain.tuning;
+    const std::string bj = pg::presetToJson(bp);
+    const uint32_t nJson = static_cast<uint32_t>(std::min(bj.size(), kMaxBuildJson));
+    std::vector<uint8_t> buf(12 + 8 * kNumParams + 4 + nPath + 4 + nJson);
     const uint32_t hdr[3] = {kStateMagic, kStateVersion, static_cast<uint32_t>(kNumParams)};
-    std::memcpy(buf, hdr, sizeof(hdr));
+    std::memcpy(buf.data(), hdr, sizeof(hdr));
     for (int i = 0; i < kNumParams; ++i) {
         const double v = inst->params[i].load();
-        std::memcpy(buf + 12 + 8 * i, &v, 8);
+        std::memcpy(buf.data() + 12 + 8 * i, &v, 8);
     }
+    std::memcpy(buf.data() + 12 + 8 * kNumParams, &nPath, 4);
+    if (nPath) std::memcpy(buf.data() + 16 + 8 * kNumParams, irPath.data(), nPath);
+    std::memcpy(buf.data() + 16 + 8 * kNumParams + nPath, &nJson, 4);
+    if (nJson) std::memcpy(buf.data() + 20 + 8 * kNumParams + nPath, bj.data(), nJson);
     size_t done = 0;
-    while (done < sizeof(buf)) {
-        const int64_t w = stream->write(stream, buf + done, sizeof(buf) - done);
+    while (done < buf.size()) {
+        const int64_t w = stream->write(stream, buf.data() + done, buf.size() - done);
         if (w <= 0) return false;
         done += static_cast<size_t>(w);
     }
@@ -457,7 +527,7 @@ static bool CLAP_ABI stateSave(const clap_plugin_t* p, const clap_ostream_t* str
 
 static bool CLAP_ABI stateLoad(const clap_plugin_t* p, const clap_istream_t* stream) {
     auto* inst = static_cast<PluginInstance*>(p->plugin_data);
-    uint8_t buf[12 + 8 * 256];
+    static thread_local uint8_t buf[12 + 8 * 256 + 4 + kMaxIrPath + 4 + kMaxBuildJson]; // main thread; too big for comfort on a host stack
     size_t got = 0;
     while (got < sizeof(buf)) {  // streams may return partial reads
         const int64_t r = stream->read(stream, buf + got, sizeof(buf) - got);
@@ -468,11 +538,29 @@ static bool CLAP_ABI stateLoad(const clap_plugin_t* p, const clap_istream_t* str
     const uint8_t* vals = buf;
     size_t count = 0;
     uint32_t hdr[3] = {0, 0, 0};
+    bool hasIrField = false, hasBuildField = false;
+    std::string irPath, buildJson;
     if (got >= 12) std::memcpy(hdr, buf, 12);
     if (got >= 12 && hdr[0] == kStateMagic) {
-        if (hdr[1] < 2) return false;
+        if (hdr[1] < 2 || hdr[2] > 256) return false;
         count = std::min<size_t>(hdr[2], (got - 12) / 8);
         vals = buf + 12;
+        const size_t pathAt = 12 + 8 * static_cast<size_t>(hdr[2]);
+        if (hdr[1] >= 3 && got >= pathAt + 4) {
+            uint32_t n = 0;
+            std::memcpy(&n, buf + pathAt, 4);
+            if (n > kMaxIrPath || got < pathAt + 4 + n) return false;
+            irPath.assign(reinterpret_cast<const char*>(buf + pathAt + 4), n);
+            hasIrField = true;
+            const size_t jsonAt = pathAt + 4 + n;
+            if (hdr[1] >= 4 && got >= jsonAt + 4) {
+                uint32_t nj = 0;
+                std::memcpy(&nj, buf + jsonAt, 4);
+                if (nj > kMaxBuildJson || got < jsonAt + 4 + nj) return false;
+                buildJson.assign(reinterpret_cast<const char*>(buf + jsonAt + 4), nj);
+                hasBuildField = true;
+            }
+        }
     } else if (got == 8 * kNumLegacyParams) {
         count = kNumLegacyParams;
     } else {
@@ -487,10 +575,93 @@ static bool CLAP_ABI stateLoad(const clap_plugin_t* p, const clap_istream_t* str
         }
         inst->params[i].store(v);
     }
+    // state load runs on the main thread: (re)load the user's IR here. A missing file just leaves
+    // the slot empty (Body Output = Piezo + IR then falls back to modal radiation).
+    PluginInstance::Build bd{};
+    if (hasBuildField) {
+        pg::GuitarPreset bp;
+        if (pg::presetFromJson(buildJson, bp)) { bd.b = bp.build; bd.tuning = bp.tuning; }
+    }
+    inst->publishBuild(bd);
+    if (hasIrField) {
+        pg::BodyIrSlot& slot = inst->engine.bodyIrSlot();
+        inst->irPath = irPath;
+        if (irPath.empty()) slot.clear();
+        else if ((irPath != slot.path() || !slot.hasIr()) && !slot.loadWav(irPath, inst->sampleRate)) slot.clear();
+    } else {
+        inst->irPath.clear();
+        inst->engine.bodyIrSlot().clear();
+    }
     return true;
 }
 
 static const clap_plugin_state_t kStateExt = {stateSave, stateLoad};
+
+// ---- Preset-load Extension: JSON guitar presets (roadmap 2.4) ----
+// Maps the preset onto the parameters (the host sees ordinary parameter values), hands the deep
+// build + tuning to the audio thread and loads the user IR here on the main thread.
+static bool applyPresetToPlugin(PluginInstance* inst, const pg::GuitarPreset& pr) {
+    auto set = [&](int id, double v) { inst->params[id].store(std::clamp(v, kParamDefs[id].minV, kParamDefs[id].maxV)); };
+    set(kParamInstrument, static_cast<int>(pr.instrument));
+    set(kParamPluckStyle, pr.pluckStyle);
+    set(kParamPickPos, pr.pickPosition);
+    set(kParamPickupSel, pr.pickupSelector);
+    set(kParamElecVol, pr.elecVolume);
+    set(kParamElecTone, pr.elecTone);
+    set(kParamPalmMute, pr.palmMute);
+    set(kParamGainDb, pr.outputGainDb);
+    set(kParamPlayMode, pr.playMode);
+    set(kParamPalmDistMm, pr.palmDistanceMm);
+    set(kParamHarmonicQ, pr.harmonicNumber);
+    set(kParamHarmOffMm, pr.harmonicOffsetMm);
+    set(kParamSlideMs, pr.slideMs);
+    set(kParamSqueak, pr.squeak);
+    set(kParamTremolo, pr.tremolo);
+    {   // nearest radius step (0 = the instrument's own)
+        int best = 0;
+        if (pr.fretboardRadiusM > 0.0) {
+            double bestD = 1e9;
+            for (int r = 1; r < 5; ++r) {
+                const double d = std::abs(kRadiusM[r] - pr.fretboardRadiusM);
+                if (d < bestD) { bestD = d; best = r; }
+            }
+        }
+        set(kParamFbRadius, best);
+    }
+    set(kParamWheelMode, pr.pitchWheel);
+    set(kParamVibRateHz, pr.vibratoRateHz);
+    set(kParamMicPreset, pr.micPreset);
+    set(kParamHBridge, pr.hBridge ? 1.0 : 0.0);
+    set(kParamTrebleBleed, pr.trebleBleedPf);
+    set(kParamAmpLoad, pr.ampInputOhms < 200.0e3 ? 1.0 : 0.0);
+    set(kParamCableCapPf, pr.cableCapPf);
+    set(kParamPoleOffsetMm, pr.poleOffsetMm);
+    set(kParamNeckDeadSpots, pr.neckDeadSpots ? 1.0 : 0.0);
+    set(kParamAction, pr.actionScale);
+    set(kParamFretless, pr.fretless ? 1.0 : 0.0);
+    set(kParamBodyOutput, pr.bodyOutput);
+    set(kParamStrumMs, pr.strumMs);
+    set(kParamStrumAlt, pr.strumAlternate ? 1.0 : 0.0);
+    set(kParamStrumKey, pr.strumTriggerKey);
+    PluginInstance::Build bd{};
+    bd.b = pr.build;
+    bd.tuning = pr.tuning;
+    inst->publishBuild(bd);
+    inst->irPath = pr.irPath;
+    pg::BodyIrSlot& slot = inst->engine.bodyIrSlot();
+    if (pr.irPath.empty()) slot.clear();
+    else if (!slot.loadWav(pr.irPath, inst->sampleRate)) slot.clear();
+    return true;
+}
+
+static bool CLAP_ABI presetFromLocation(const clap_plugin_t* p, uint32_t kind, const char* location, const char*) {
+    if (kind != CLAP_PRESET_DISCOVERY_LOCATION_FILE || !location) return false;
+    pg::GuitarPreset pr;
+    if (!pg::loadPresetFile(location, pr)) return false;
+    return applyPresetToPlugin(static_cast<PluginInstance*>(p->plugin_data), pr);
+}
+
+static const clap_plugin_preset_load_t kPresetLoadExt = {presetFromLocation};
 
 // ---- Core Plugin Lifecycle ----
 static bool CLAP_ABI pluginInit(const clap_plugin_t*) { return true; }
@@ -503,6 +674,8 @@ static bool CLAP_ABI pluginActivate(const clap_plugin_t* p, double sampleRate, u
     inst->appliedInstrument = -1;
     inst->resetMidiState();
     inst->syncParamsToEngine();
+    inst->engine.prepareBodyIrForRate(); // main thread: re-prepare a loaded IR for the new rate
+    inst->engine.bodyIrSlot().collect();
     inst->active = true;
     return true;
 }
@@ -566,6 +739,7 @@ static const void* CLAP_ABI pluginGetExtension(const clap_plugin_t*, const char*
     if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0)  return &kNotePortsExt;
     if (std::strcmp(id, CLAP_EXT_PARAMS) == 0)      return &kParamsExt;
     if (std::strcmp(id, CLAP_EXT_STATE) == 0)       return &kStateExt;
+    if (std::strcmp(id, CLAP_EXT_PRESET_LOAD) == 0) return &kPresetLoadExt;
     return nullptr;
 }
 static void CLAP_ABI pluginOnMainThread(const clap_plugin_t*) {}
