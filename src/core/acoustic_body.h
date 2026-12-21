@@ -1,5 +1,6 @@
 #pragma once
 
+#include "guitar_build.h"
 #include "guitar_types.h"
 #include "simd_kernels.h"
 #include <algorithm>
@@ -307,8 +308,10 @@ public:
     // without rebuilding (allocation-free), and init only picks the starting gain (0 or 1).
     // numStrings / bridgePos: physical strings and their saddle positions in 6-string index units
     // (nullptr = evenly spread over the standard six saddles).
+    // build: optional woods / plate thickness / body dimensions relative to the preset.
     void init(InstrumentType type, double sampleRate, bool horizontalRocking = false,
-              int numStrings = kStdStrings, const double* bridgePos = nullptr) {
+              int numStrings = kStdStrings, const double* bridgePos = nullptr,
+              const BuildOverrides* build = nullptr) {
         type_ = type;
         nStr_ = std::clamp(numStrings, 1, kMaxStrings);
         nCh_ = 2 * nStr_;
@@ -378,6 +381,22 @@ public:
             lf_.dzHole = 0.15;
             // Stiffer X-braced top -> ~2.2x lower upper-mode admittance (Carruth p. 14; Perry Ch. 8)
             freqScale = 1.06; dampScale = 0.92; massScale = 2.20; hfEtaScale = 1.20;
+        }
+
+        if (build) {
+            const BodyScales b = bodyScales(type, *build);
+            freqScale *= b.topF; massScale *= b.topM; dampScale *= b.topD; hfEtaScale *= b.hfEta;
+            lf_.mP *= b.topM; lf_.kP *= b.topM * b.topF * b.topF; lf_.rP *= b.topD * b.topM * b.topF;
+            lf_.mB *= b.backM; lf_.kB *= b.backM * b.backF * b.backF; lf_.rB *= b.backD * b.backM * b.backF;
+            for (double* a : {&lf_.sP, &lf_.sB, &lf_.radSP, &lf_.radSB}) *a *= b.area;
+            lf_.volume *= b.volume;
+            lf_.dxBaffle *= b.size; lf_.dzHole *= b.size;
+            // Soundhole of diameter d: area ~ d^2, air slug length ~ d, so the Helmholtz pitch
+            // rises with sqrt(d); the loss keeps the air resonance's Q
+            const double d2 = b.hole * b.hole;
+            lf_.sH *= d2; lf_.radSH *= d2;
+            lf_.mH *= d2 * b.hole;
+            lf_.rH *= d2 * b.hole * std::sqrt(b.hole / b.volume);
         }
 
         // Top-plate shape at the 6 saddles: mean of measured modes 1 and 2 (D&A Fig. 3), max = 1

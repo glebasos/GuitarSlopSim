@@ -3,6 +3,7 @@
 #include "acoustic_body.h"
 #include "electric_path.h"
 #include "fdtd_sav_string.h"
+#include "guitar_build.h"
 #include "guitar_types.h"
 #include "modal_sav_string.h"
 #include "partitioned_convolver.h"
@@ -119,8 +120,9 @@ public:
     // ~2 mm pair spacing): the octave string speaks first on a downstroke, the main one on an upstroke
     static constexpr double kCourseStrumDelaySec = 1.2e-3;
 
-    // tuning (optional): open MIDI note per course, low course first (<= 0 keeps the standard note). Each string is retuned by at
-    // most -7..+4 semitones from the instrument's standard set (tension recalibrated, same gauges).
+    // tuning (optional): open MIDI note per course, low course first (<= 0 keeps the standard note).
+    // Each string is retuned by at most an octave from the instrument's standard set (tension
+    // recalibrated, same gauges). The build overrides (setBuildOverrides) are applied here too.
     void init(InstrumentType instrument,
               double hostSampleRate = 48000.0,
               StringSolverType solver = StringSolverType::ModalSav,
@@ -131,33 +133,14 @@ public:
         solver_ = solver;
 
         // 1. Select calibrated physical string set and course layout
-        layout_ = makeStringLayout(instrument);
+        //    with the build overrides, retuning and detuning applied (guitar_build.h)
+        layout_ = buildStringLayout(instrument, build_, tuning);
         nStr_ = layout_.numStrings;
         nCh_ = 2 * nStr_;
         nCourses_ = layout_.numCourses;
         stringParams_ = layout_.strings;
-        applyBuildToStrings();
         isElectric_ = isElectricInstrument(instrument);
         fretless_ = false;
-
-        // Per-course retuning (open notes per course, low course first): both strings of a
-        // course move by the same interval, each clamped to -7..+4 semitones
-        if (tuning) {
-            for (int c = 0; c < nCourses_; ++c) {
-                if ((*tuning)[c] <= 0) continue; // 0 = keep the standard note
-                const int open = stringParams_[layout_.course[c][0]].midiNoteOpen;
-                const int target = std::clamp((*tuning)[c], open - 7, open + 4);
-                if (target == open) continue;
-                for (int j = 0; j < layout_.courseSize[c]; ++j) {
-                    auto& sp = stringParams_[layout_.course[c][j]];
-                    // a paired course keeps its detune; a single string lands exactly on the note
-                    const double ratio = (layout_.courseSize[c] > 1) ? sp.f0 / midiToHz(sp.midiNoteOpen) : 1.0;
-                    sp.midiNoteOpen += target - open;
-                    sp.f0 = (ratio == 1.0) ? midiToHz(sp.midiNoteOpen) : midiToHz(sp.midiNoteOpen) * ratio;
-                    sp.calibrate();
-                }
-            }
-        }
         for (int s = 0; s < nStr_; ++s) magWeight_[s] = stringParams_[s].magneticWeight();
         instrumentRadius_ = stringParams_[0].fretboardRadius;
         for (int s = 0; s < kMaxStrings; ++s) pendingPluck_[s] = PendingPluck{};
@@ -199,14 +182,15 @@ public:
         if (!isElectric_) {
             // Standard 6-string layouts use the measured saddle points as they are
             acousticBody_.init(instrument, physFs_, false, nStr_,
-                               (nStr_ == kStdStrings && nCourses_ == kStdStrings) ? nullptr : layout_.bridgePos.data());
+                               (nStr_ == kStdStrings && nCourses_ == kStdStrings) ? nullptr : layout_.bridgePos.data(),
+                               build_.any() ? &build_ : nullptr);
             neckDeadSpotsEnabled_ = false;
         } else {
             electricPath_.init(instrument, physFs_, nStr_);
             if (build_.any()) electricPath_.applyBuild(build_);
             rebuildPickupWeights();
             neckDeadSpotsEnabled_ = true;
-            const auto neckSpec = ElectricPath::makeNeckMobility(instrument);
+            const auto neckSpec = neckMobility();
             for (int s = 0; s < nStr_; ++s) modalStrings_[s].setNeckMobility(neckSpec);
         }
 
@@ -225,6 +209,7 @@ public:
 
         // 6. Tremolo bridge (hardtail by default) and body-tap state
         trem_ = TremoloBridge{};
+        if (build_.tremSpring > 0.0) trem_.kSp = inRange(build_.tremSpring, build_range::kTremSpring);
         trem_.init(stringParams_, nStr_);
         tap_ = BodyTap{};
     }
@@ -547,7 +532,7 @@ public:
     }
     void setNeckDeadSpotsEnabled(bool on) {
         neckDeadSpotsEnabled_ = isElectric_ && on;
-        NeckMobilitySpec spec = neckDeadSpotsEnabled_ ? ElectricPath::makeNeckMobility(instrument_) : NeckMobilitySpec{};
+        NeckMobilitySpec spec = neckDeadSpotsEnabled_ ? neckMobility() : NeckMobilitySpec{};
         for (int s = 0; s < nStr_; ++s) modalStrings_[s].setNeckMobility(spec);
     }
     bool neckDeadSpotsEnabled() const { return neckDeadSpotsEnabled_; }
@@ -1114,33 +1099,10 @@ private:
     BodyIrSlot irSlot_{};
     BuildOverrides build_{};
 
-    void applyBuildToStrings() {
-        const BuildOverrides& b = build_;
-        if (!b.any()) return;
-        double meanA12 = 0.0;
-        for (int s = 0; s < nStr_; ++s) meanA12 += stringParams_[s].actionAt12th;
-        meanA12 /= std::max(1, nStr_);
-        for (int c = 0; c < nCourses_; ++c) {
-            for (int j = 0; j < layout_.courseSize[c]; ++j) {
-                StringParams& sp = stringParams_[layout_.course[c][j]];
-                if (b.scaleLength > 0.0) sp.length = std::clamp(b.scaleLength, 0.45, 0.95) + sp.saddleSetback;
-                const double g = b.gauge[c];
-                if (g > 0.0 && g != 1.0) {
-                    const double gc = std::clamp(g, 0.6, 1.6);
-                    sp.coreRadius *= gc;
-                    sp.linearDensity *= gc * gc;
-                    sp.outerDiameter *= gc;
-                    sp.magneticArea *= gc * gc;
-                    if (sp.bendingStiffness > 0.0) sp.bendingStiffness *= gc * gc * gc * gc;
-                    if (sp.axialStiffness > 0.0) sp.axialStiffness *= gc * gc;
-                }
-                if (b.actionAt12th > 0.0 && meanA12 > 0.0)
-                    sp.actionAt12th *= std::clamp(b.actionAt12th, 0.5e-3, 6.0e-3) / meanA12;
-                if (b.nutAction > 0.0) sp.nutAction = std::clamp(b.nutAction, 0.1e-3, 2.0e-3);
-                if (b.fretCrownHeight > 0.0) sp.fretCrownHeight = std::clamp(b.fretCrownHeight, 0.5e-3, 1.6e-3);
-                sp.calibrate();
-            }
-        }
+    NeckMobilitySpec neckMobility() const {
+        NeckMobilitySpec n = ElectricPath::makeNeckMobility(instrument_);
+        applyNeckBuild(n, build_);
+        return n;
     }
 };
 

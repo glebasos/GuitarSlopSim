@@ -1,0 +1,663 @@
+#pragma once
+
+// "Guitar Setup" tab: every parameter of guitar_build.h, editable while playing.
+// Number fields: drag sideways, mouse wheel (Shift = fine) or click and type; right-click puts
+// the instrument's own value back. The view edits its own copy of the setup; the app collects
+// finished edits with takeCommit() (debounced, because applying one re-initialises the strings).
+
+#include "core/electric_path.h"
+#include "core/guitar_build.h"
+#include "core/guitar_types.h"
+
+#include <windows.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwctype>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace pg::ui {
+
+struct GuitarSetup {
+    int instrument = 0;
+    std::array<int, kMaxStrings> notes{};  // absolute open notes per course
+    BuildOverrides build{};
+    double fretboardRadiusM = 0.0;         // 0 = the instrument's own
+    int tremolo = 0;                       // TremoloType
+    bool fretless = false;
+    bool operator==(const GuitarSetup&) const = default;
+};
+
+enum class SetupAction { None, SelectInstrument, LoadPreset, SavePreset, Strum };
+
+class SetupView {
+public:
+    // Follow the app's state unless the user is in the middle of an edit
+    void sync(const GuitarSetup& app) {
+        if (!dirty_ && !dragging_ && editId_ < 0 && !inMenu_) m_ = app;
+    }
+    const GuitarSetup& setup() const { return m_; }
+    bool isDragging() const { return dragging_; }
+    bool isEditing() const { return editId_ >= 0; }
+    int chosenInstrument() const { return chosenInstrument_; }
+    // True once after an edit has settled
+    bool takeCommit() {
+        if (!dirty_ || dragging_ || GetTickCount64() - dirtyMs_ < 150) return false;
+        dirty_ = false;
+        return true;
+    }
+    // Same without waiting (before auditioning or saving)
+    bool flush() {
+        finishEdit(true);
+        const bool d = dirty_;
+        dirty_ = false;
+        return d;
+    }
+    void leave() { finishEdit(true); dragging_ = false; }
+
+    void paint(HDC hdc, RECT area, HFONT fTitle, HFONT fUi, HFONT fSmall) {
+        refresh();
+        cells_.clear();
+        nextId_ = 0;
+        hdc_ = hdc; fUi_ = fUi; fSmall_ = fSmall; fTitle_ = fTitle;
+        fill(area, RGB(20, 22, 27));
+        const int w = 1000;
+        const int x0 = area.left + std::max(20, static_cast<int>(area.right - area.left - w) / 2);
+        int y = area.top + 12;
+        paintHeader(x0, y);
+        y += 42;
+        y = paintStrings(x0, y, w) + 10;
+        paintParams(x0, y);
+        SelectObject(hdc, fSmall);
+        RECT hint{x0, area.bottom - 24, x0 + w, area.bottom - 6};
+        text(hint, L"Drag, scroll (Shift = fine) or click and type to change a value.  Right-click: back to the instrument's own.  "
+                   L"Bright values are yours, dim ones the instrument's.", RGB(125, 134, 152), DT_LEFT);
+    }
+
+    SetupAction onMouseDown(HWND hwnd, int mx, int my, bool right) {
+        const int prevEdit = editId_;
+        finishEdit(true);
+        const int hit = cellAt(mx, my);
+        if (hit < 0) return SetupAction::None;
+        const Cell c = cells_[static_cast<size_t>(hit)]; // copy: a menu's message loop repaints
+        if (right) {
+            if (c.reset) { c.reset(); touch(); }
+            return SetupAction::None;
+        }
+        if (c.action) return c.action(hwnd);
+        if (c.nudge) {
+            dragging_ = true; dragMoved_ = false; dragId_ = c.id; dragX_ = mx; dragAcc_ = 0.0;
+            wasEditing_ = prevEdit == c.id;
+            SetCapture(hwnd);
+        }
+        return SetupAction::None;
+    }
+    void onMouseMove(int mx, int my) {
+        hover_ = {mx, my};
+        if (!dragging_) return;
+        if (!dragMoved_ && std::abs(mx - dragX_) < 4) return;
+        dragMoved_ = true;
+        dragAcc_ += (mx - dragX_) / 5.0; // 5 px per step
+        dragX_ = mx;
+        const int steps = static_cast<int>(dragAcc_);
+        if (steps == 0) return;
+        dragAcc_ -= steps;
+        nudge(dragId_, steps);
+    }
+    void onMouseUp() {
+        if (!dragging_) return;
+        dragging_ = false;
+        if (dragMoved_) { if (dirty_) dirtyMs_ = GetTickCount64(); }
+        else if (!wasEditing_) beginEdit(dragId_);
+    }
+    void onMouseWheel(int mx, int my, int delta, bool fine) {
+        const int hit = cellAt(mx, my);
+        if (hit < 0) return;
+        finishEdit(true);
+        nudge(cells_[static_cast<size_t>(hit)].id, delta > 0 ? 1 : -1, fine);
+    }
+    // While a value is being typed the keyboard belongs to the field
+    void onKeyDown(WPARAM vk) {
+        if (vk == VK_ESCAPE) finishEdit(false);
+        else if (vk == VK_RETURN) finishEdit(true);
+        else if (vk == VK_TAB) {
+            const int from = editId_;
+            finishEdit(true);
+            for (size_t k = 0; k < cells_.size(); ++k)
+                if (cells_[k].id > from && cells_[k].parse) { beginEdit(cells_[k].id); break; }
+        }
+    }
+    void onChar(wchar_t ch) {
+        if (editId_ < 0) return;
+        if (ch == L'\b') { if (!editText_.empty()) editText_.pop_back(); editFresh_ = false; return; }
+        if (ch < 32) return;
+        if (editFresh_) editText_.clear(); // typing replaces the old value
+        editFresh_ = false;
+        if (editText_.size() >= 14) return;
+        editText_ += (ch == L',') ? L'.' : ch;
+    }
+
+private:
+    struct Cell {
+        int id = 0;
+        RECT r{};
+        std::wstring label;                       // shown value
+        std::function<void(int, bool)> nudge;     // steps, fine
+        std::function<bool(const std::wstring&)> parse;
+        std::function<void()> reset;
+        std::function<SetupAction(HWND)> action;  // menus and buttons
+    };
+
+    GuitarSetup m_{};
+    bool dirty_ = false;
+    ULONGLONG dirtyMs_ = 0;
+    std::vector<Cell> cells_;
+    int nextId_ = 0;
+    bool dragging_ = false, dragMoved_ = false, wasEditing_ = false, inMenu_ = false;
+    int dragId_ = -1, dragX_ = 0;
+    double dragAcc_ = 0.0;
+    int editId_ = -1;
+    bool editFresh_ = false;
+    std::wstring editText_;
+    int chosenInstrument_ = 0;
+    uint64_t detuneSeed_ = 1;
+    POINT hover_{-1, -1};
+    HDC hdc_ = nullptr;
+    HFONT fUi_ = nullptr, fSmall_ = nullptr, fTitle_ = nullptr;
+
+    // Cached physics of the shown setup and of the untouched instrument
+    int defInst_ = -1;
+    StringLayout def_{}, cur_{};
+    GuitarSetup curKey_{};
+    bool curValid_ = false;
+    std::array<ElectricPath::PickupSpec, 3> defPu_{};
+    ElectricPath::CircuitSpec defCkt_{};
+
+    InstrumentType inst() const { return static_cast<InstrumentType>(std::clamp(m_.instrument, 0, kNumInstruments - 1)); }
+    bool electric() const { return isElectricInstrument(inst()); }
+    int courses() const { return def_.numCourses; }
+    const StringParams& defStr(int c) const { return def_.strings[def_.course[c][0]]; }
+    const StringParams& curStr(int c) const { return cur_.strings[cur_.course[c][0]]; }
+
+    void refresh() {
+        if (defInst_ != m_.instrument) {
+            defInst_ = m_.instrument;
+            def_ = makeStringLayout(inst());
+            if (electric()) {
+                auto ep = std::make_unique<ElectricPath>();
+                ep->init(inst(), 96000.0, def_.numStrings);
+                for (int i = 0; i < 3; ++i) defPu_[i] = ep->pickup(i);
+                defCkt_ = ep->circuit();
+            }
+            curValid_ = false;
+        }
+        if (!curValid_ || !(curKey_ == m_)) {
+            curKey_ = m_;
+            curValid_ = true;
+            cur_ = buildStringLayout(inst(), m_.build, &m_.notes);
+        }
+    }
+
+    // ---------------------------------------------------------------- editing
+    void touch() { dirty_ = true; dirtyMs_ = GetTickCount64(); }
+    int cellAt(int mx, int my) const {
+        const POINT p{mx, my};
+        for (size_t i = 0; i < cells_.size(); ++i) if (PtInRect(&cells_[i].r, p)) return static_cast<int>(i);
+        return -1;
+    }
+    const Cell* byId(int id) const {
+        for (const auto& c : cells_) if (c.id == id) return &c;
+        return nullptr;
+    }
+    void nudge(int id, int steps, bool fine = false) {
+        const Cell* c = byId(id);
+        if (!c || !c->nudge || steps == 0) return;
+        c->nudge(steps, fine);
+        touch();
+    }
+    void beginEdit(int id) {
+        const Cell* c = byId(id);
+        if (!c || !c->parse) return;
+        editId_ = id;
+        editText_ = c->label;
+        editFresh_ = true;
+    }
+    void finishEdit(bool commit) {
+        if (editId_ < 0) return;
+        const Cell* c = byId(editId_);
+        const bool apply = commit && !editFresh_ && c && c->parse;
+        editId_ = -1;
+        if (apply && c->parse(editText_)) touch();
+    }
+
+    static std::wstring wide(const char* s) { return std::wstring(s, s + std::strlen(s)); }
+    static std::wstring noteName(int midi) {
+        static const wchar_t* const k[12] = {L"C", L"C#", L"D", L"D#", L"E", L"F", L"F#", L"G", L"G#", L"A", L"A#", L"B"};
+        return std::wstring(k[((midi % 12) + 12) % 12]) + std::to_wstring(midi / 12 - 1);
+    }
+    // "D2", "f#1", "Bb1" or a MIDI number
+    static int parseNote(const std::wstring& t) {
+        size_t i = 0;
+        while (i < t.size() && std::iswspace(t[i])) ++i;
+        if (i >= t.size()) return -1;
+        static constexpr int kSemi[7] = {9, 11, 0, 2, 4, 5, 7}; // A..G
+        const wchar_t ch = static_cast<wchar_t>(std::towupper(t[i]));
+        if (ch < L'A' || ch > L'G') return static_cast<int>(std::wcstol(t.c_str() + i, nullptr, 10));
+        int n = kSemi[ch - L'A'];
+        ++i;
+        if (i < t.size() && t[i] == L'#') { ++n; ++i; }
+        else if (i < t.size() && (t[i] == L'b' || t[i] == L'B')) { --n; ++i; }
+        wchar_t* end = nullptr;
+        const long oct = std::wcstol(t.c_str() + i, &end, 10);
+        return (end == t.c_str() + i) ? -1 : static_cast<int>(n + 12 * (oct + 1));
+    }
+
+    // ---------------------------------------------------------------- drawing
+    void fill(RECT r, COLORREF c) { HBRUSH b = CreateSolidBrush(c); FillRect(hdc_, &r, b); DeleteObject(b); }
+    void box(RECT r, COLORREF f, COLORREF border, int rad = 5) {
+        HBRUSH br = CreateSolidBrush(f);
+        HPEN pen = CreatePen(PS_SOLID, 1, border);
+        HGDIOBJ ob = SelectObject(hdc_, br), op = SelectObject(hdc_, pen);
+        RoundRect(hdc_, r.left, r.top, r.right, r.bottom, rad, rad);
+        SelectObject(hdc_, ob); SelectObject(hdc_, op);
+        DeleteObject(br); DeleteObject(pen);
+    }
+    void text(RECT r, const std::wstring& t, COLORREF c, UINT align) {
+        SetTextColor(hdc_, c);
+        SetBkMode(hdc_, TRANSPARENT);
+        DrawTextW(hdc_, t.c_str(), static_cast<int>(t.size()), &r, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    void drawCell(const Cell& c, bool own, bool menu) {
+        const bool hov = PtInRect(&c.r, hover_) != 0, ed = editId_ == c.id;
+        box(c.r, ed ? RGB(24, 44, 70) : hov ? RGB(44, 50, 62) : RGB(33, 37, 46), ed ? RGB(100, 175, 255) : hov ? RGB(84, 96, 118) : RGB(52, 58, 71));
+        SelectObject(hdc_, fSmall_);
+        RECT t{c.r.left + 7, c.r.top, c.r.right - (menu ? 18 : 7), c.r.bottom};
+        text(t, ed ? editText_ + (editFresh_ ? L"" : L"|") : c.label, ed ? RGB(255, 255, 255) : own ? RGB(255, 205, 120) : RGB(158, 167, 184),
+             menu ? DT_LEFT : DT_CENTER);
+        if (menu) { RECT a{c.r.right - 18, c.r.top, c.r.right - 4, c.r.bottom}; text(a, L"\u25BE", RGB(140, 150, 170), DT_CENTER); }
+    }
+    void button(RECT r, const std::wstring& label, std::function<SetupAction(HWND)> fn, bool accent = false) {
+        Cell c;
+        c.id = nextId_++; c.r = r; c.label = label; c.action = std::move(fn);
+        const bool hov = PtInRect(&r, hover_) != 0;
+        box(r, accent ? (hov ? RGB(62, 138, 230) : RGB(45, 118, 210)) : (hov ? RGB(52, 58, 72) : RGB(38, 43, 54)), accent ? RGB(100, 175, 255) : RGB(70, 78, 95));
+        SelectObject(hdc_, fSmall_);
+        text(r, label, RGB(232, 236, 245), DT_CENTER);
+        cells_.push_back(std::move(c));
+    }
+    // Native popup menu; returns the chosen index or -1
+    int popup(HWND hwnd, RECT r, const std::vector<std::wstring>& items, int checked) {
+        HMENU menu = CreatePopupMenu();
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            else AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == checked ? MF_CHECKED : 0u), i + 1, items[i].c_str());
+        }
+        POINT p{r.left, r.bottom + 2};
+        ClientToScreen(hwnd, &p);
+        inMenu_ = true;
+        const int sel = static_cast<int>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, hwnd, nullptr));
+        inMenu_ = false;
+        DestroyMenu(menu);
+        return sel - 1;
+    }
+
+    // Number stored as *v (SI), shown as *v * mul. neutral = "instrument's own", shown as def.
+    struct Num { double* v; double mul, def; const double (&range)[2]; double step; int dec; const wchar_t* unit; double neutral = 0.0; };
+    void numCell(RECT r, const Num& n) {
+        Cell c;
+        c.id = nextId_++; c.r = r;
+        const bool own = *n.v != n.neutral;
+        wchar_t b[48];
+        std::swprintf(b, 48, L"%.*f%ls%ls", n.dec, (own ? *n.v : n.def) * n.mul, n.unit[0] ? L" " : L"", n.unit);
+        c.label = b;
+        double* v = n.v;
+        const double lo = n.range[0], hi = n.range[1], def = n.def, mul = n.mul, step = n.step, neutral = n.neutral;
+        const double q = std::pow(10.0, n.dec);
+        // A value that would read as "own setting not set" (0) can only be reached on purpose
+        c.nudge = [=](int steps, bool fine) {
+            const double cur = (*v != neutral) ? *v : def;
+            const double shown = std::round((cur * mul + steps * (fine ? 0.2 * step : step)) * q) / q;
+            *v = std::clamp(shown / mul, lo, hi);
+        };
+        c.parse = [=](const std::wstring& t) {
+            wchar_t* end = nullptr;
+            const double x = std::wcstod(t.c_str(), &end);
+            if (end == t.c_str() || !std::isfinite(x)) return false;
+            *v = std::clamp(x / mul, lo, hi);
+            return true;
+        };
+        c.reset = [=] { *v = neutral; };
+        drawCell(c, own, false);
+        cells_.push_back(std::move(c));
+    }
+    void menuCell(RECT r, std::wstring label, bool own, std::vector<std::wstring> items, int checked, std::function<void(int)> pick, std::function<void()> reset) {
+        Cell c;
+        c.id = nextId_++; c.r = r; c.label = std::move(label); c.reset = std::move(reset);
+        c.action = [this, r, items = std::move(items), checked, pick = std::move(pick)](HWND h) {
+            const int s = popup(h, r, items, checked);
+            if (s >= 0) { pick(s); touch(); }
+            return SetupAction::None;
+        };
+        drawCell(c, own, true);
+        cells_.push_back(std::move(c));
+    }
+    static constexpr int kRow = 24;
+    void label(int x, int y, int w, const wchar_t* t) { SelectObject(hdc_, fSmall_); text({x, y, x + w, y + kRow}, t, RGB(178, 187, 204), DT_LEFT); }
+    void title(int x, int y, const wchar_t* t) { SelectObject(hdc_, fUi_); text({x, y, x + 240, y + 22}, t, RGB(120, 185, 255), DT_LEFT); }
+    static constexpr int kColW = 235, kValW = 96;
+    void numRow(int x, int& y, const wchar_t* l, const Num& n) {
+        label(x, y, kColW - kValW - 4, l);
+        numCell({x + kColW - kValW, y + 1, x + kColW, y + kRow - 1}, n);
+        y += kRow;
+    }
+    template <class InfoFn> void enumRow(int x, int& y, const wchar_t* l, int* v, int count, int defIdx, InfoFn info) {
+        label(x, y, 84, l);
+        enumCell({x + 84, y + 1, x + kColW, y + kRow - 1}, v, count, defIdx, info);
+        y += kRow;
+    }
+    template <class InfoFn> void enumCell(RECT r, int* v, int count, int defIdx, InfoFn info) {
+        std::vector<std::wstring> items;
+        for (int i = 0; i < count; ++i) items.push_back(wide(info(i)));
+        const std::wstring shown = (*v == 0 && defIdx >= 0) ? wide(info(defIdx)) : items[static_cast<size_t>(std::clamp(*v, 0, count - 1))];
+        menuCell(r, shown, *v != 0, std::move(items), *v, [v](int s) { *v = s; }, [v] { *v = 0; });
+    }
+
+    // ---------------------------------------------------------------- header
+    void paintHeader(int x, int y) {
+        auto next = [&](int w) { RECT r{x, y, x + w, y + 30}; x += w + 8; return r; };
+        const RECT rInst = next(190);
+        button(rInst, wide(instrumentName(inst())) + L"  \u25BE", [this, rInst](HWND h) {
+            std::vector<std::wstring> it;
+            for (int i = 0; i < kNumInstruments; ++i) it.push_back(wide(instrumentName(static_cast<InstrumentType>(i))));
+            const int s = popup(h, rInst, it, m_.instrument);
+            if (s < 0 || s == m_.instrument) return SetupAction::None;
+            chosenInstrument_ = s;
+            dirty_ = false;
+            return SetupAction::SelectInstrument;
+        });
+        const RECT rSet = next(120);
+        button(rSet, L"String set  \u25BE", [this, rSet](HWND h) {
+            std::vector<std::wstring> it{L"Instrument's own strings"};
+            std::vector<const StringSetPreset*> sets{nullptr};
+            for (const auto& s : kStringSets) if (s.courses == courses()) { it.push_back(wide(s.name)); sets.push_back(&s); }
+            const int s = popup(h, rSet, it, -1);
+            if (s < 0) return SetupAction::None;
+            if (sets[static_cast<size_t>(s)]) applyStringSet(m_.build, *sets[static_cast<size_t>(s)]);
+            else { m_.build.gauge.fill(0.0); m_.build.gaugeInch.fill(0.0); m_.build.material.fill(0); m_.build.coreRatio.fill(0.0); }
+            touch();
+            return SetupAction::None;
+        });
+        const RECT rTun = next(100);
+        button(rTun, L"Tuning  \u25BE", [this, rTun](HWND h) {
+            const int nc = courses();
+            std::vector<std::wstring> it{L"Standard", L"Half step down", L"Whole step down", L"Two steps down", L"Half step up"};
+            static constexpr int kShift[5] = {0, -1, -2, -4, 1};
+            std::vector<const TuningPreset*> tp(5, nullptr);
+            for (const auto& t : kTuningPresets) if (t.courses == nc) { it.push_back(wide(t.name)); tp.push_back(&t); }
+            const int s = popup(h, rTun, it, -1);
+            if (s < 0) return SetupAction::None;
+            for (int c = 0; c < nc; ++c) {
+                const int open = defStr(c).midiNoteOpen;
+                setNote(c, s < 5 ? open + kShift[s] : tp[static_cast<size_t>(s)]->notes[c]);
+            }
+            touch();
+            return SetupAction::None;
+        });
+        const RECT rDet = next(130);
+        button(rDet, L"Out of tune  \u25BE", [this, rDet](HWND h) {
+            const int s = popup(h, rDet, {L"In tune", L"", L"Slightly off (up to 6 cents)", L"Needs tuning (up to 18 cents)",
+                                          L"Campfire guitar (up to 40 cents)", L"Awful (up to 90 cents)", L"",
+                                          L"A = 440 Hz", L"A = 432 Hz", L"A = 415 Hz (baroque)", L"A = 446 Hz (sharp)"}, -1);
+            static constexpr double kSpread[6] = {0.0, 0.0, 6.0, 18.0, 40.0, 90.0};
+            static constexpr double kA[4] = {0.0, 432.0, 415.0, 446.0};
+            if (s < 0) return SetupAction::None;
+            if (s >= 7) m_.build.a4Hz = kA[s - 7];
+            else if (s == 0) m_.build.cents.fill(0.0);
+            else randomDetune(m_.build, courses(), kSpread[s], GetTickCount64() + ++detuneSeed_); // new dice every time
+            touch();
+            return SetupAction::None;
+        });
+        button(next(90), L"Reset all", [this](HWND) {
+            m_.build = BuildOverrides{};
+            m_.fretboardRadiusM = 0.0;
+            m_.tremolo = 0;
+            m_.fretless = false;
+            for (int c = 0; c < courses(); ++c) m_.notes[c] = defStr(c).midiNoteOpen;
+            touch();
+            return SetupAction::None;
+        });
+        x += 38;
+        button(next(80), L"Load...", [](HWND) { return SetupAction::LoadPreset; });
+        button(next(80), L"Save...", [](HWND) { return SetupAction::SavePreset; });
+        button(next(100), L"\u25B6  Strum", [](HWND) { return SetupAction::Strum; }, true);
+    }
+
+    void setNote(int c, int n) {
+        const int open = defStr(c).midiNoteOpen;
+        m_.notes[c] = std::clamp(n, open - build_range::kTuneDown, open + build_range::kTuneUp);
+    }
+
+    // ---------------------------------------------------------------- strings table
+    int paintStrings(int x0, int y, int w) {
+        const int nc = courses();
+        const int rowH = 25;
+        RECT card{x0 - 10, y, x0 + w + 10, y + 28 + nc * rowH + 6};
+        box(card, RGB(26, 29, 36), RGB(48, 54, 66), 8);
+        static constexpr int kX[10] = {0, 62, 136, 236, 366, 540, 626, 730, 860, 1000};
+        static const wchar_t* const kHead[9] = {L"String", L"Note", L"Detune", L"Gauge", L"Material", L"Core", L"Saddle shift", L"Tension", L""};
+        SelectObject(hdc_, fSmall_);
+        for (int i = 0; i < 9; ++i) text({x0 + kX[i] + 4, y + 4, x0 + kX[i + 1] - 4, y + 26}, kHead[i], RGB(130, 142, 164), DT_LEFT);
+        y += 28;
+        BuildOverrides& b = m_.build;
+        for (int row = 0; row < nc; ++row, y += rowH) {
+            const int c = nc - 1 - row; // highest string on top, like the fretboard
+            auto cell = [&](int i) { return RECT{x0 + kX[i] + 2, y + 1, x0 + kX[i + 1] - 4, y + rowH - 1}; };
+            const StringParams& d = defStr(c);
+            const StringParams& s = curStr(c);
+            const auto mat = static_cast<StringMaterial>(b.material[c]);
+            SelectObject(hdc_, fSmall_);
+            text({x0 + 8, y, x0 + kX[1], y + rowH}, std::to_wstring(row + 1), RGB(200, 207, 220), DT_LEFT);
+            {   // open note
+                Cell n;
+                n.id = nextId_++; n.r = cell(1); n.label = noteName(m_.notes[c]);
+                n.nudge = [this, c](int st, bool) { setNote(c, m_.notes[c] + (st > 0 ? 1 : -1)); };
+                n.parse = [this, c](const std::wstring& t) { const int v = parseNote(t); if (v <= 0) return false; setNote(c, v); return true; };
+                n.reset = [this, c] { m_.notes[c] = defStr(c).midiNoteOpen; };
+                drawCell(n, m_.notes[c] != d.midiNoteOpen, false);
+                cells_.push_back(std::move(n));
+            }
+            {   // detune
+                Cell n;
+                n.id = nextId_++; n.r = cell(2);
+                wchar_t t[32];
+                std::swprintf(t, 32, L"%+.1f cents", b.cents[c]);
+                n.label = t;
+                double* v = &b.cents[c];
+                n.nudge = [v](int st, bool fine) { *v = inRange(std::round(10.0 * (*v + st * (fine ? 0.1 : 1.0))) / 10.0, build_range::kCents); };
+                n.parse = [v](const std::wstring& x) { wchar_t* e = nullptr; const double q = std::wcstod(x.c_str(), &e); if (e == x.c_str() || !std::isfinite(q)) return false; *v = inRange(q, build_range::kCents); return true; };
+                n.reset = [v] { *v = 0.0; };
+                drawCell(n, *v != 0.0, false);
+                cells_.push_back(std::move(n));
+            }
+            {   // gauge: inches (".046" or "46"), or "1.2mm"
+                Cell n;
+                n.id = nextId_++; n.r = cell(3);
+                const double g = s.outerDiameter / 25.4e-3;
+                wchar_t t[48];
+                std::swprintf(t, 48, L".%03d in   %.2f mm", static_cast<int>(std::lround(1000.0 * g)), 1000.0 * s.outerDiameter);
+                n.label = t;
+                double* v = &b.gaugeInch[c];
+                double* rel = &b.gauge[c];
+                n.nudge = [v, g](int st, bool fine) { *v = inRange(fine ? g + 0.0005 * st : (std::round(1000.0 * g) + st) / 1000.0, build_range::kGaugeInch); };
+                n.parse = [v](const std::wstring& x) {
+                    wchar_t* e = nullptr;
+                    double q = std::wcstod(x.c_str(), &e);
+                    if (e == x.c_str() || !(q > 0.0) || !std::isfinite(q)) return false;
+                    if (x.find(L"mm") != std::wstring::npos && x.find(L"in") == std::wstring::npos) q /= 25.4;
+                    else if (q >= 1.0) q /= 1000.0; // "46"
+                    *v = inRange(q, build_range::kGaugeInch);
+                    return true;
+                };
+                n.reset = [v, rel] { *v = 0.0; *rel = 0.0; };
+                drawCell(n, *v != 0.0 || *rel != 0.0, false);
+                cells_.push_back(std::move(n));
+            }
+            enumCell(cell(4), &b.material[c], kNumStringMaterials, -1, [](int i) { return stringMaterialInfo(static_cast<StringMaterial>(i)).label; });
+            if (stringMaterialInfo(mat).wound)
+                numCell(cell(5), {&b.coreRatio[c], 100.0, typicalCoreRatio(mat, s.outerDiameter), build_range::kCoreRatio, 1.0, 0, L"%"});
+            else { SelectObject(hdc_, fSmall_); text(cell(5), L"\u2013", RGB(95, 103, 120), DT_CENTER); }
+            numCell(cell(6), {&b.saddleShift[c], 1000.0, 0.0, build_range::kSaddleShift, 0.1, 1, L"mm"});
+            wchar_t t[48];
+            std::swprintf(t, 48, L"%.0f N   %.1f lb", s.tension, s.tension / 4.4482216);
+            SelectObject(hdc_, fSmall_);
+            text({x0 + kX[7] + 6, y, x0 + kX[8], y + rowH}, t, RGB(205, 212, 225), DT_LEFT);
+            const double stress = stringStressRatio(s, mat);
+            std::wstring rem;
+            COLORREF col = RGB(120, 200, 150);
+            if (stress > 1.0) { rem = L"would snap for real"; col = RGB(255, 120, 110); }
+            else if (stress > 0.85) { rem = L"close to breaking"; col = RGB(250, 185, 90); }
+            else if (s.tension < 0.45 * d.tension) { rem = L"floppy"; col = RGB(250, 185, 90); }
+            if (electric() && s.magneticWeight() < 1e-3) { rem = L"silent on pickups"; col = RGB(255, 120, 110); }
+            text({x0 + kX[8] + 4, y, x0 + kX[9], y + rowH}, rem, col, DT_LEFT);
+        }
+        return card.bottom;
+    }
+
+    // ---------------------------------------------------------------- everything else
+    void paintParams(int x0, int y0) {
+        using namespace build_range;
+        BuildOverrides& b = m_.build;
+        const int gap = 20;
+        const int cx[4] = {x0, x0 + kColW + gap, x0 + 2 * (kColW + gap), x0 + 3 * (kColW + gap)};
+        const StringParams &lo = defStr(0), &hi = defStr(courses() - 1);
+        const double scaleOwn = lo.length - lo.saddleSetback;
+        static constexpr double kUnit[2] = {0.0, 1.0}, kRadius[2] = {0.10, 2.0};
+        static constexpr double kDens[2] = {500.0, 20000.0}, kE[2] = {0.5, 450.0}, kLoss[2] = {1.0e-4, 0.2}, kMag[2] = {0.0, 2.0};
+
+        int y = y0;
+        title(cx[0], y, L"Pitch and string wear"); y += kRow;
+        numRow(cx[0], y, L"Reference A4", {&b.a4Hz, 1.0, 440.0, kA4, 1.0, 1, L"Hz"});
+        numRow(cx[0], y, L"String age", {&b.stringAge, 100.0, 0.0, kUnit, 5.0, 0, L"%"});
+        if (def_.courseSize[0] > 1) numRow(cx[0], y, L"Pair detune", {&b.pairDetuneCents, 1.0, 1.5, kPairCents, 0.5, 1, L"cents", -1.0});
+        numRow(cx[0], y, L"String behind nut", {&b.nutToPost, 1000.0, lo.nutToPostLength, kNutToPost, 5.0, 0, L"mm"});
+        numRow(cx[0], y, L"String behind saddle", {&b.tailLength, 1000.0, lo.tailLength, kTail, 5.0, 0, L"mm"});
+        bool usesCustom = false;
+        for (int c = 0; c < courses(); ++c) usesCustom |= b.material[c] == static_cast<int>(StringMaterial::Custom);
+        if (usesCustom) {
+            const CustomStringMaterial dm{};
+            y += 8;
+            title(cx[0], y, L"Custom string material"); y += kRow;
+            numRow(cx[0], y, L"Density", {&b.customMat.density, 1.0, dm.density, kDens, 50.0, 0, L"kg/m\u00B3", dm.density});
+            numRow(cx[0], y, L"Stiffness", {&b.customMat.youngsGPa, 1.0, dm.youngsGPa, kE, 1.0, 1, L"GPa", dm.youngsGPa});
+            numRow(cx[0], y, L"Internal loss", {&b.customMat.loss, 1000.0, dm.loss, kLoss, 0.5, 1, L"\u2030", dm.loss});
+            numRow(cx[0], y, L"Magnetic", {&b.customMat.magnetic, 100.0, dm.magnetic, kMag, 5.0, 0, L"%", dm.magnetic});
+        }
+
+        y = y0;
+        title(cx[1], y, L"Neck and action"); y += kRow;
+        numRow(cx[1], y, L"Scale, bass side", {&b.scaleLength, 1000.0, scaleOwn, kScale, 1.0, 1, L"mm"});
+        numRow(cx[1], y, L"Scale, treble side", {&b.scaleTreble, 1000.0, b.scaleLength > 0.0 ? b.scaleLength : scaleOwn, kScale, 1.0, 1, L"mm"});
+        // the average action of older presets shows up as the per-side defaults
+        numRow(cx[1], y, L"Action, bass side", {&b.actionBass, 1000.0, curStr(0).actionAt12th, kAction12, 0.1, 2, L"mm"});
+        numRow(cx[1], y, L"Action, treble side", {&b.actionTreble, 1000.0, curStr(courses() - 1).actionAt12th, kAction12, 0.1, 2, L"mm"});
+        numRow(cx[1], y, L"Height at the nut", {&b.nutAction, 1000.0, lo.nutAction, kNutAction, 0.05, 2, L"mm"});
+        numRow(cx[1], y, L"Fret height", {&b.fretCrownHeight, 1000.0, lo.fretCrownHeight, kFretHeight, 0.05, 2, L"mm"});
+        numRow(cx[1], y, hi.fretboardRadius > 0.0 ? L"Fretboard radius" : L"Fretboard radius (flat)", {&m_.fretboardRadiusM, 1.0 / 25.4e-3, hi.fretboardRadius, kRadius, 0.5, 1, L"in"});
+        numRow(cx[1], y, L"Angle over saddle", {&b.breakAngleDeg, 1.0, lo.breakAngleRad * 180.0 / kPi, kBreakAngle, 1.0, 0, L"\u00B0"});
+        if (!electric()) numRow(cx[1], y, L"Saddle height", {&b.saddleHeight, 1000.0, lo.saddleHeightM, kSaddleHeight, 0.5, 1, L"mm"});
+        label(cx[1], y, 130, L"Frets");
+        {
+            Cell c;
+            c.id = nextId_++; c.r = {cx[1] + kColW - kValW, y + 1, cx[1] + kColW, y + kRow - 1};
+            c.label = m_.fretless ? L"Fretless" : L"Fretted";
+            c.action = [this](HWND) { m_.fretless = !m_.fretless; touch(); return SetupAction::None; };
+            c.reset = [this] { m_.fretless = false; };
+            drawCell(c, m_.fretless, false);
+            cells_.push_back(std::move(c));
+        }
+
+        const auto wood = [](int i) { return woodInfo(static_cast<Wood>(i)).label; };
+        if (!electric()) {
+            const BodyDefaults d = bodyDefaults(inst());
+            y = y0;
+            title(cx[2], y, L"Body"); y += kRow;
+            enumRow(cx[2], y, L"Top wood", &b.topWood, kNumWoods, static_cast<int>(d.top), wood);
+            enumRow(cx[2], y, L"Back wood", &b.backWood, kNumWoods, static_cast<int>(d.back), wood);
+            numRow(cx[2], y, L"Top thickness", {&b.topThickness, 1000.0, d.topThickness, kTopThickness, 0.1, 2, L"mm"});
+            numRow(cx[2], y, L"Damping", {&b.bodyDamping, 100.0, 1.0, kBodyDamping, 5.0, 0, L"%"});
+            y = y0;
+            title(cx[3], y, L"Air cavity"); y += kRow;
+            numRow(cx[3], y, L"Body size", {&b.bodySize, 100.0, 1.0, kBodySize, 1.0, 0, L"%"});
+            numRow(cx[3], y, L"Body depth", {&b.bodyDepth, 1000.0, d.depth, kBodyDepth, 1.0, 0, L"mm"});
+            numRow(cx[3], y, L"Soundhole", {&b.soundhole, 1000.0, d.soundhole, kSoundhole, 1.0, 0, L"mm"});
+            return;
+        }
+
+        // Pickups: a small table over the two right columns
+        y = y0;
+        title(cx[2], y, L"Pickups");
+        static const wchar_t* const kPu[3] = {L"Bridge", L"Middle", L"Neck"};
+        const int px = cx[2] + 104, pw = (cx[3] + kColW - px) / 3;
+        SelectObject(hdc_, fSmall_);
+        for (int i = 0; i < 3; ++i) text({px + i * pw, y, px + (i + 1) * pw - 6, y + 22}, kPu[i], RGB(130, 142, 164), DT_CENTER);
+        y += kRow;
+        const bool hum = defPu_[0].humbuckerSpacing > 0.0;
+        static const wchar_t* const kRowL[4] = {L"Type", L"Position", L"Distance", L"Output"};
+        for (int r = 0; r < 4; ++r, y += kRow) {
+            label(cx[2], y, 100, kRowL[r]);
+            for (int i = 0; i < 3; ++i) {
+                const RECT rc{px + i * pw, y + 1, px + (i + 1) * pw - 6, y + kRow - 1};
+                if (r == 0) enumCell(rc, &b.pickupType[i], kNumPickupTypes, static_cast<int>(hum ? PickupType::Humbucker : PickupType::SingleCoil),
+                                     [](int k) { return pickupTypeInfo(static_cast<PickupType>(k)).label; });
+                else if (r == 1) { // shown as the distance from the saddle
+                    const double L = curStr(0).length;
+                    Cell c;
+                    c.id = nextId_++; c.r = rc;
+                    double* v = &b.pickupPos[i];
+                    const double cur = *v > 0.0 ? *v : defPu_[i].posNorm;
+                    wchar_t t[48];
+                    std::swprintf(t, 48, L"%.0f mm", 1000.0 * L * (1.0 - cur));
+                    c.label = t;
+                    c.nudge = [=](int st, bool fine) { *v = inRange(cur - st * (fine ? 0.5e-3 : 2.0e-3) / L, kPickupPos); };
+                    c.parse = [=](const std::wstring& x) { wchar_t* e = nullptr; const double q = std::wcstod(x.c_str(), &e); if (e == x.c_str() || !std::isfinite(q)) return false; *v = inRange(1.0 - 1.0e-3 * q / L, kPickupPos); return true; };
+                    c.reset = [v] { *v = 0.0; };
+                    drawCell(c, *v > 0.0, false);
+                    cells_.push_back(std::move(c));
+                } else if (r == 2) numCell(rc, {&b.pickupHeight[i], 1000.0, defPu_[i].poleHeightZ0, kPickupHeight, 0.1, 1, L"mm"});
+                else numCell(rc, {&b.pickupOutput[i], 100.0, 1.0, kPickupOutput, 5.0, 0, L"%"});
+            }
+        }
+        y += 10;
+        const int y1 = y;
+        title(cx[2], y, L"Body and neck"); y += kRow;
+        enumRow(cx[2], y, L"Body wood", &b.bodyWood, kNumWoods, static_cast<int>(solidBodyDefault(inst())), wood);
+        numRow(cx[2], y, L"Body damping", {&b.bodyDamping, 100.0, 1.0, kBodyDamping, 5.0, 0, L"%"});
+        numRow(cx[2], y, L"Neck stiffness", {&b.neckStiffness, 100.0, 1.0, kNeck, 5.0, 0, L"%"});
+        numRow(cx[2], y, L"Neck weight", {&b.neckMass, 100.0, 1.0, kNeck, 5.0, 0, L"%"});
+        label(cx[2], y, 84, L"Bridge");
+        menuCell({cx[2] + 84, y + 1, cx[2] + kColW, y + kRow - 1},
+                 m_.tremolo == 2 ? L"Floating tremolo" : m_.tremolo == 1 ? L"Decked tremolo" : L"Hardtail", m_.tremolo != 0,
+                 {L"Hardtail", L"Decked tremolo", L"Floating tremolo"}, m_.tremolo, [this](int s) { m_.tremolo = s; }, [this] { m_.tremolo = 0; });
+        y += kRow;
+        if (m_.tremolo != 0) numRow(cx[2], y, L"Tremolo springs", {&b.tremSpring, 1.0e-3, 4900.0, kTremSpring, 0.1, 1, L"N/mm"});
+        y = y1;
+        static constexpr double kL[2] = {0.5, 15.0}, kR[2] = {500.0, 25.0e3}, kC[2] = {10.0e-12, 1.0e-9}, kPot[2] = {10.0e3, 2.0e6}, kCap[2] = {1.0e-9, 220.0e-9};
+        title(cx[3], y, L"Circuit"); y += kRow;
+        numRow(cx[3], y, L"Coil inductance", {&b.coilL, 1.0, defCkt_.Lp, kL, 0.1, 1, L"H"});
+        numRow(cx[3], y, L"Coil resistance", {&b.coilR, 1.0e-3, defCkt_.Rp, kR, 0.1, 1, L"k\u03A9"});
+        numRow(cx[3], y, L"Coil capacitance", {&b.coilC, 1.0e12, defCkt_.Cp, kC, 5.0, 0, L"pF"});
+        numRow(cx[3], y, L"Volume pot", {&b.volPot, 1.0e-3, defCkt_.Rvol, kPot, 10.0, 0, L"k\u03A9"});
+        numRow(cx[3], y, L"Tone pot", {&b.tonePot, 1.0e-3, defCkt_.Rtone, kPot, 10.0, 0, L"k\u03A9"});
+        numRow(cx[3], y, L"Tone capacitor", {&b.toneCap, 1.0e9, defCkt_.Ct, kCap, 1.0, 0, L"nF"});
+    }
+};
+
+} // namespace pg::ui

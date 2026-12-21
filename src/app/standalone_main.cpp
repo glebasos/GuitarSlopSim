@@ -35,6 +35,7 @@ using std::min;
 #include "app/audio_settings_view.h"
 #include "app/guitar_view.h"
 #include "app/recorder.h"
+#include "app/setup_view.h"
 
 #include <array>
 #include <atomic>
@@ -82,6 +83,8 @@ enum class CmdType : uint8_t {
     TabSpeed,  // x = playback speed factor
     TabLoop,   // loop = LoopSettings, a = resetProgress
     TabResetTrainer,
+    ApplySetup, // Guitar Setup tab: newest gApp.setupTb slot (strings, tuning, body, pickups)
+    StrumOpen,  // x = velocity: all open strings (Guitar Setup audition)
     ChordLoop, // a = 1 play, 0 stop (the steps come through gApp.loopSeq)
     ApplyPreset    // ptr = const pg::GuitarPreset* (kept alive by gApp)
 };
@@ -151,6 +154,10 @@ struct AppState {
     // audio thread stay alive here (a handful of small structs per session).
     pg::GuitarPreset preset{};
     std::vector<std::unique_ptr<pg::GuitarPreset>> sentPresets;
+
+    // Guitar Setup tab: the UI thread publishes whole setups, the audio thread takes the newest
+    pg::ui::SetupView setupView;
+    pg::TripleBuffer<pg::ui::GuitarSetup> setupTb;
 
     // Scope ring buffer (mono visualization)
     static constexpr int kScopeN = 4096, kScopeShown = 640; // the rest keeps the writer clear of the reader
@@ -228,7 +235,7 @@ struct AppState {
     double tabSpeed = 1.0;
 
     // ---- Top-level navigation & TabView ----
-    int activeTab = 0;        // 0 = Guitar Simulator, 1 = Tab Player, 2 = Audio
+    int activeTab = 0;        // 0 = Guitar, 1 = Tab Player, 2 = Audio, 3 = Guitar Setup
     pg::ui::TabView tabView;
 };
 
@@ -569,6 +576,26 @@ void audioThreadMain() {
             case CmdType::RawMidi:
                 midi.route(engine, perf, cmd.a, cmd.b, static_cast<int>(cmd.y));
                 break;
+            case CmdType::ApplySetup: {
+                if (!gApp.setupTb.acquire()) break; // an earlier command already took the newest one
+                const pg::ui::GuitarSetup& su = gApp.setupTb.front();
+                if (su.instrument != cur.i(Ctl::Instrument)) break; // edited for an instrument that is gone
+                tuning = su.notes;
+                cur[Ctl::Fretless] = su.fretless;
+                cur[Ctl::Tremolo] = su.tremolo;
+                extra.radiusM = su.fretboardRadiusM;
+                engine.setBuildOverrides(su.build);
+                reinitEngine(engineSampleRate > 0.0 ? engineSampleRate : 48000.0);
+                break;
+            }
+            case CmdType::StrumOpen: {
+                loop.stop(engine, perf);
+                std::array<int, pg::kMaxStrings> open;
+                open.fill(-1);
+                for (int c = 0; c < engine.numCourses(); ++c) open[c] = 0;
+                perf.strumCourses(engine, open, true, cur[Ctl::StrumMs], std::clamp(cmd.x, 0.2, 1.0), style());
+                break;
+            }
             case CmdType::ChordLoop:
                 if (cmd.a == 0) { loop.stop(engine, perf); break; }
                 if (tabPlayer.playing()) tabPlayer.pause(engine);
@@ -588,7 +615,11 @@ void audioThreadMain() {
                 // a bass / 7 / 8-string track brings its native instrument (b), a 6-string track
                 // the user's 6-string instrument
                 const bool instChange = cmd.b >= 0 && cmd.b != cur.i(Ctl::Instrument);
-                if (instChange) cur[Ctl::Instrument] = std::clamp(cmd.b, 0, pg::kNumInstruments - 1);
+                if (instChange) {
+                    cur[Ctl::Instrument] = std::clamp(cmd.b, 0, pg::kNumInstruments - 1);
+                    engine.setBuildOverrides(pg::BuildOverrides{}); // custom parts stay with their instrument
+                    extra.radiusM = 0.0;
+                }
                 if (want != tuning || instChange) { tuning = want; reinitEngine(engineSampleRate > 0.0 ? engineSampleRate : 48000.0); }
                 else perf.allNotesOff(engine);
                 tabPlayer.setTab(engine, tab);
@@ -806,14 +837,16 @@ constexpr int kMinWinH = 780;
 constexpr int kTopBarH = 44;
 
 inline RECT getTopTabBtnRect(int idx) {
-    static constexpr int kWidths[3] = {140, 120, 94};
+    // Shown left to right: Guitar, Guitar Setup, Tab Player, Audio
+    static constexpr int kWidths[4] = {100, 110, 74, 116};
+    static constexpr int kPos[4] = {0, 2, 3, 1};
     int x = 218;
-    for (int i = 0; i < idx; ++i) x += kWidths[i] + 8;
+    for (int i = 0; i < 4; ++i) if (kPos[i] < kPos[idx]) x += kWidths[i] + 8;
     return {x, 8, x + kWidths[idx], 36};
 }
 
 inline RECT getTopStatusRect(RECT clientRc) {
-    return {605, 8, clientRc.right - 12, 36};
+    return {658, 8, clientRc.right - 12, 36};
 }
 
 double getSmoothTabTime() {
@@ -915,7 +948,36 @@ void selectInstrument(int i) {
     setUiInstrument(std::clamp(i, 0, pg::kNumInstruments - 1));
     gApp.preset.build = pg::BuildOverrides{};
     gApp.preset.tuning.fill(0);
+    gApp.preset.fretboardRadiusM = 0.0;
     pushCmd(AudioCmd{CmdType::SetInstrument, gApp.ui.i(Ctl::Instrument), 0, 0, 0, {}});
+}
+// ---- Guitar Setup tab
+pg::ui::GuitarSetup currentSetup() {
+    pg::ui::GuitarSetup s;
+    s.instrument = gApp.ui.i(Ctl::Instrument);
+    s.notes = gApp.engineTuning;
+    s.build = gApp.preset.build;
+    s.fretboardRadiusM = gApp.preset.fretboardRadiusM;
+    s.tremolo = gApp.ui.i(Ctl::Tremolo);
+    s.fretless = gApp.ui.i(Ctl::Fretless) != 0;
+    return s;
+}
+// Take the setup view's edits into the app state and hand them to the audio thread
+void commitSetup() {
+    const pg::ui::GuitarSetup& s = gApp.setupView.setup();
+    if (s.instrument != gApp.ui.i(Ctl::Instrument)) return;
+    const auto standard = standardTuningOf(s.instrument);
+    gApp.engineTuning = s.notes;
+    for (int c = 0; c < pg::kMaxStrings; ++c) gApp.preset.tuning[c] = (c < gApp.numCourses && s.notes[c] != standard[c]) ? s.notes[c] : 0;
+    gApp.preset.build = s.build;
+    gApp.preset.fretboardRadiusM = s.fretboardRadiusM;
+    gApp.ui[Ctl::Tremolo] = s.tremolo;
+    gApp.ui[Ctl::Fretless] = s.fretless;
+    gApp.setupTb.back() = s;
+    gApp.setupTb.publish();
+    AudioCmd c{};
+    c.type = CmdType::ApplySetup;
+    pushCmd(c);
 }
 void setCtl(Ctl c, double v) {
     const pg::ui::CtlSpec s = pg::ui::ctlSpec(c);
@@ -1067,6 +1129,11 @@ void sendSelectedTrack(bool autoplay, double startTime) {
     c.b = inst;
     if (gApp.tab) gApp.retiredTabs.push_back(std::move(gApp.tab));
     gApp.tab = std::move(tab);
+    if (inst != gApp.ui.i(Ctl::Instrument)) { // custom parts stay with their instrument
+        gApp.preset.build = pg::BuildOverrides{};
+        gApp.preset.tuning.fill(0);
+        gApp.preset.fretboardRadiusM = 0.0;
+    }
     setUiInstrument(inst);
     gApp.engineTuning = gApp.tab->engineTuning;
     std::wstring name = widen(gApp.tab->trackName, gApp.tab->legacyEncoding);
@@ -1560,9 +1627,9 @@ void paintTopNavBar(HDC hdc, RECT rc, HFONT fontTitle, HFONT fontUi, HFONT fontS
     TextOutA(hdc, 18, 12, "PhysicalGuitar", 14);
 
     // Navigation Tabs
-    static const char* kTabLabels[3] = {"Guitar", "Tab Player", "Audio"};
+    static const char* kTabLabels[4] = {"Guitar", "Tab Player", "Audio", "Guitar Setup"};
     SelectObject(hdc, fontUi);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const bool sel = (gApp.activeTab == i);
         RECT tr = getTopTabBtnRect(i);
         drawRoundedRect(hdc, tr,
@@ -1694,6 +1761,9 @@ void paintTo(HDC hdc, const RECT& rc) {
                            gApp.tabLiveSpeed.load(std::memory_order_relaxed),
                            gApp.tabLoopPass.load(std::memory_order_relaxed),
                            gApp.masterPeak.load(std::memory_order_relaxed));
+    } else if (gApp.activeTab == 3) {
+        gApp.setupView.sync(currentSetup());
+        gApp.setupView.paint(hdc, area, fontTitle, fontUi, fontSmall);
     } else {
         paintGuitarTab(hdc, area);
     }
@@ -1833,6 +1903,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER:
         purgeRetiredTabs();
+        if (gApp.setupView.takeCommit()) commitSetup();
         if (gApp.engine) {
             // keep the body IR prepared for the running host rate (allocates: UI thread only)
             pg::BodyIrSlot& slot = gApp.engine->bodyIrSlot();
@@ -1862,8 +1933,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto inRect = [&](RECT r) { return PtInRect(&r, pt) != 0; };
 
         // Top navigation tab buttons
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             if (inRect(getTopTabBtnRect(i))) {
+                if (gApp.activeTab == 3) gApp.setupView.leave();
                 gApp.activeTab = i;
                 if (i == 2) gApp.audioView.refreshDevices(gApp.audioCtrl.getSettings(), gApp.midiDeviceNameW);
                 else gApp.audioView.closeDropdown();
@@ -1875,6 +1947,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT clientRc{};
             GetClientRect(hwnd, &clientRc);
             if (inRect(getTopStatusRect(clientRc))) {
+                if (gApp.activeTab == 3) gApp.setupView.leave();
                 gApp.activeTab = 2;
                 gApp.audioView.refreshDevices(gApp.audioCtrl.getSettings(), gApp.midiDeviceNameW);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -1902,6 +1975,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        if (gApp.activeTab == 3) {
+            const auto act = gApp.setupView.onMouseDown(hwnd, mx, my, rightBtn);
+            using SA = pg::ui::SetupAction;
+            if (act == SA::SelectInstrument) selectInstrument(gApp.setupView.chosenInstrument());
+            else if (act != SA::None && gApp.setupView.flush()) commitSetup();
+            if (act == SA::LoadPreset || act == SA::SavePreset) openPresetDialog(hwnd, act == SA::SavePreset);
+            if (act == SA::Strum) pushCmd(AudioCmd{CmdType::StrumOpen, 0, 0, kKeyVel + 0.05, 0, {}});
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         guitarMouseDown(hwnd, mx, my, rightBtn);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -1922,6 +2006,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (needRepaint) InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        if (gApp.activeTab == 3) {
+            gApp.setupView.onMouseMove(mx, my);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         guitarMouseMove(mx, my);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -1930,6 +2019,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP: {
         gApp.draggingStrum = false;
         gApp.draggingSlider = Ctl::Count;
+        if (gApp.activeTab == 3) {
+            gApp.setupView.onMouseUp();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (gApp.activeTab == 1) {
             auto act = gApp.tabView.onMouseUp(gApp.song.get(), gApp.tab.get());
             applyTabViewAction(hwnd, act);
@@ -1946,6 +2039,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp != VK_F10) break;
         [[fallthrough]];
     case WM_KEYDOWN: {
+        if (gApp.activeTab == 3 && gApp.setupView.isEditing()) { // a value is being typed (WM_CHAR)
+            gApp.setupView.onKeyDown(wp);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (lp & (1 << 30)) return 0; // Ignore key auto-repeat
         if (wp == 'O' && (GetKeyState(VK_CONTROL) & 0x8000)) {
             if (GetKeyState(VK_SHIFT) & 0x8000) openPresetDialog(hwnd, false); // Ctrl+Shift+O: preset
@@ -1954,7 +2052,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)) { openPresetDialog(hwnd, true); return 0; }
         if (wp == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
-            gApp.activeTab = (gApp.activeTab + 1) % 3;
+            static constexpr int kNextTab[4] = {3, 2, 0, 1}; // in the order shown
+            if (gApp.activeTab == 3) gApp.setupView.leave();
+            gApp.activeTab = kNextTab[gApp.activeTab];
             if (gApp.activeTab == 2) gApp.audioView.refreshDevices(gApp.audioCtrl.getSettings(), gApp.midiDeviceNameW);
             else gApp.audioView.closeDropdown();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -2042,6 +2142,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_CHAR:
+        if (gApp.activeTab == 3 && gApp.setupView.isEditing()) {
+            gApp.setupView.onChar(static_cast<wchar_t>(wp));
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
     case WM_KEYUP: {
         if (wp == VK_UP || wp == VK_DOWN) {
             pushCmd(AudioCmd{CmdType::SetPitchBend, 0, 0, 0.0, 0, {}});
@@ -2065,6 +2171,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             gApp.tabView.onMouseWheel(pt.x, pt.y, GET_WHEEL_DELTA_WPARAM(wp), shiftDown, ctrlDown, gApp.song.get());
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (gApp.activeTab == 3) {
+            gApp.setupView.onMouseWheel(pt.x, pt.y, GET_WHEEL_DELTA_WPARAM(wp), (GetKeyState(VK_SHIFT) & 0x8000) != 0);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -2096,7 +2207,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
-// PhysicalGuitarApp --snapshot out.png [--size WxH] [--view 0|1|2] [--instrument N] [--line-out] [--chords] [--tab file.gp5]
+// PhysicalGuitarApp --snapshot out.png [--size WxH] [--view 0|1|2|3] [--instrument N] [--line-out] [--chords] [--tab file.gp5]
 // Paints one frame to a PNG with no window and no sound (documentation, layout checks).
 int snapshot(int argc, LPWSTR* argv) {
     int w = kWinW, h = kWinH, inst = 3;
@@ -2107,7 +2218,7 @@ int snapshot(int argc, LPWSTR* argv) {
         if (i + 1 >= argc) break;
         const wchar_t* v = argv[++i];
         if (k == L"--size") swscanf_s(v, L"%dx%d", &w, &h);
-        else if (k == L"--view") gApp.activeTab = std::clamp(_wtoi(v), 0, 2);
+        else if (k == L"--view") gApp.activeTab = std::clamp(_wtoi(v), 0, 3);
         else if (k == L"--instrument") inst = std::clamp(_wtoi(v), 0, pg::kNumInstruments - 1);
         else if (k == L"--tab") { const int keep = gApp.activeTab; loadTabFile(nullptr, v); gApp.activeTab = keep; }
     }

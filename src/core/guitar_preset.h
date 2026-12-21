@@ -3,7 +3,8 @@
 // JSON guitar presets / "Guitar Builder" (roadmap 2.4).
 // One file carries everything the CLAP plugin and the standalone app can set: the instrument,
 // solver, per-course tuning, fretless board, body output + user IR path, the electronics, the
-// technique settings and the deep build overrides (scale, gauges, action, pickups, circuit).
+// technique settings and the build overrides (guitar_build.h: strings, tuning offsets, scale,
+// setup, body, neck, pickups, circuit).
 // Main thread only (allocates). Unknown keys are ignored and missing keys keep their defaults,
 // so older and newer files load both ways.
 
@@ -335,17 +336,54 @@ inline std::string presetToJson(const GuitarPreset& p) {
     if (p.hasChords) o << "  \"chords\": " << chordBookToJson(p.chords) << ",\n";
     const BuildOverrides& b = p.build;
     o << "  \"build\": {\n";
-    o << "    \"_comment\": \"0 keeps the instrument's own value\",\n";
-    num("scaleLengthMm", 1000.0 * b.scaleLength);
-    o << "    \"gauge\": [";
-    for (int c = 0; c < nCourses; ++c) o << (c ? ", " : "") << b.gauge[c];
+    o << "    \"_comment\": \"0 (or 'preset') keeps the instrument's own value; per-string lists start at the low string\",\n";
+    auto list = [&](const char* k, const auto& v, int n, double scale = 1.0) {
+        o << "    \"" << k << "\": [";
+        for (int i = 0; i < n; ++i) o << (i ? ", " : "") << scale * v[i];
+        o << "],\n";
+    };
+    list("gauge", b.gauge, nCourses);
+    list("gaugeInch", b.gaugeInch, nCourses);
+    o << "    \"stringMaterial\": [";
+    for (int c = 0; c < nCourses; ++c)
+        o << (c ? ", " : "") << '"' << stringMaterialInfo(static_cast<StringMaterial>(b.material[c])).key << '"';
     o << "],\n";
+    list("coreRatio", b.coreRatio, nCourses);
+    list("detuneCents", b.cents, nCourses);
+    list("saddleShiftMm", b.saddleShift, nCourses, 1000.0);
+    o << "    \"customMaterial\": { \"density\": " << b.customMat.density << ", \"youngsGPa\": " << b.customMat.youngsGPa
+      << ", \"loss\": " << b.customMat.loss << ", \"magnetic\": " << b.customMat.magnetic << " },\n";
+    num("stringAge", b.stringAge);
+    num("pairDetuneCents", b.pairDetuneCents);
+    num("a4Hz", b.a4Hz);
+    num("scaleLengthMm", 1000.0 * b.scaleLength);
+    num("scaleLengthTrebleMm", 1000.0 * b.scaleTreble);
     num("actionAt12thMm", 1000.0 * b.actionAt12th);
+    num("actionBassMm", 1000.0 * b.actionBass);
+    num("actionTrebleMm", 1000.0 * b.actionTreble);
     num("nutActionMm", 1000.0 * b.nutAction);
     num("fretCrownHeightMm", 1000.0 * b.fretCrownHeight);
-    o << "    \"pickupPosition\": [" << b.pickupPos[0] << ", " << b.pickupPos[1] << ", " << b.pickupPos[2] << "],\n";
-    o << "    \"pickupHeightMm\": [" << 1000.0 * b.pickupHeight[0] << ", " << 1000.0 * b.pickupHeight[1] << ", "
-      << 1000.0 * b.pickupHeight[2] << "],\n";
+    num("saddleBreakAngleDeg", b.breakAngleDeg);
+    num("saddleHeightMm", 1000.0 * b.saddleHeight);
+    num("nutToPostMm", 1000.0 * b.nutToPost);
+    num("tailLengthMm", 1000.0 * b.tailLength);
+    str("topWood", woodInfo(static_cast<Wood>(b.topWood)).key);
+    str("backWood", woodInfo(static_cast<Wood>(b.backWood)).key);
+    num("topThicknessMm", 1000.0 * b.topThickness);
+    num("bodySize", b.bodySize);
+    num("bodyDepthMm", 1000.0 * b.bodyDepth);
+    num("soundholeMm", 1000.0 * b.soundhole);
+    num("bodyDamping", b.bodyDamping);
+    str("bodyWood", woodInfo(static_cast<Wood>(b.bodyWood)).key);
+    num("neckStiffness", b.neckStiffness);
+    num("neckMass", b.neckMass);
+    num("tremoloSpringNPerM", b.tremSpring);
+    o << "    \"pickupType\": [";
+    for (int i = 0; i < 3; ++i) o << (i ? ", " : "") << '"' << pickupTypeInfo(static_cast<PickupType>(b.pickupType[i])).key << '"';
+    o << "],\n";
+    list("pickupPosition", b.pickupPos, 3);
+    list("pickupHeightMm", b.pickupHeight, 3, 1000.0);
+    list("pickupOutput", b.pickupOutput, 3);
     num("coilH", b.coilL);
     num("coilOhm", b.coilR);
     num("coilPf", 1.0e12 * b.coilC);
@@ -458,13 +496,73 @@ inline bool presetFromJson(const std::string& text, GuitarPreset& out, std::stri
     const json::Value* bu = root.get("build");
     BuildOverrides& b = p.build;
     double v = 0.0;
-    v = 1000.0 * b.scaleLength; num(bu, "scaleLengthMm", v, 0.0, 950.0); b.scaleLength = 1.0e-3 * v;
-    arr(bu, "gauge", b.gauge.data(), kMaxStrings, 1.0, 0.6, 1.6);
-    v = 1000.0 * b.actionAt12th; num(bu, "actionAt12thMm", v, 0.0, 6.0); b.actionAt12th = 1.0e-3 * v;
-    v = 1000.0 * b.nutAction; num(bu, "nutActionMm", v, 0.0, 2.0); b.nutAction = 1.0e-3 * v;
-    v = 1000.0 * b.fretCrownHeight; num(bu, "fretCrownHeightMm", v, 0.0, 1.6); b.fretCrownHeight = 1.0e-3 * v;
-    arr(bu, "pickupPosition", b.pickupPos, 3, 1.0, 0.55, 0.98);
-    arr(bu, "pickupHeightMm", b.pickupHeight, 3, 1.0e-3, 0.8e-3, 8.0e-3);
+    // 0 = keep the preset value; anything else is clamped to its range (scale: file unit -> SI)
+    auto dim = [&](const json::Value* sec, const char* k, double& dst, const double (&r)[2], double scale = 1.0) {
+        const json::Value* x = sec ? sec->get(k) : nullptr;
+        if (x && x->kind == json::Value::Kind::Number && std::isfinite(x->num))
+            dst = (x->num <= 0.0) ? 0.0 : inRange(x->num * scale, r);
+    };
+    auto signedArr = [&](const char* k, double* dst, int n, const double (&r)[2], double scale = 1.0) {
+        const json::Value* x = bu ? bu->get(k) : nullptr;
+        if (!x || x->kind != json::Value::Kind::Array) return;
+        for (int i = 0; i < n && i < static_cast<int>(x->arr.size()); ++i)
+            if (x->arr[i].kind == json::Value::Kind::Number && std::isfinite(x->arr[i].num)) dst[i] = inRange(x->arr[i].num * scale, r);
+    };
+    auto keys = [&](const char* k, int* dst, int n, int count, auto info) {
+        const json::Value* x = bu ? bu->get(k) : nullptr;
+        if (!x) return;
+        auto one = [&](const json::Value& e, int& d) {
+            if (e.kind != json::Value::Kind::String) return;
+            for (int i = 0; i < count; ++i) if (e.str == info(i)) d = i;
+        };
+        if (x->kind == json::Value::Kind::Array) for (int i = 0; i < n && i < static_cast<int>(x->arr.size()); ++i) one(x->arr[i], dst[i]);
+        else one(*x, dst[0]);
+    };
+    auto matKey = [](int i) { return stringMaterialInfo(static_cast<StringMaterial>(i)).key; };
+    auto woodKey = [](int i) { return woodInfo(static_cast<Wood>(i)).key; };
+    auto puKey = [](int i) { return pickupTypeInfo(static_cast<PickupType>(i)).key; };
+    constexpr double kMm = 1.0e-3;
+    arr(bu, "gauge", b.gauge.data(), kMaxStrings, 1.0, 0.4, 2.5);
+    arr(bu, "gaugeInch", b.gaugeInch.data(), kMaxStrings, 1.0, build_range::kGaugeInch[0], build_range::kGaugeInch[1]);
+    keys("stringMaterial", b.material.data(), kMaxStrings, kNumStringMaterials, matKey);
+    arr(bu, "coreRatio", b.coreRatio.data(), kMaxStrings, 1.0, build_range::kCoreRatio[0], build_range::kCoreRatio[1]);
+    signedArr("detuneCents", b.cents.data(), kMaxStrings, build_range::kCents);
+    signedArr("saddleShiftMm", b.saddleShift.data(), kMaxStrings, build_range::kSaddleShift, kMm);
+    if (const json::Value* cm = bu ? bu->get("customMaterial") : nullptr) {
+        num(cm, "density", b.customMat.density, 500.0, 20000.0);
+        num(cm, "youngsGPa", b.customMat.youngsGPa, 0.5, 450.0);
+        num(cm, "loss", b.customMat.loss, 1.0e-4, 0.2);
+        num(cm, "magnetic", b.customMat.magnetic, 0.0, 2.0);
+    }
+    num(bu, "stringAge", b.stringAge, 0.0, 1.0);
+    num(bu, "pairDetuneCents", b.pairDetuneCents, -1.0, build_range::kPairCents[1]);
+    dim(bu, "a4Hz", b.a4Hz, build_range::kA4);
+    dim(bu, "scaleLengthMm", b.scaleLength, build_range::kScale, kMm);
+    dim(bu, "scaleLengthTrebleMm", b.scaleTreble, build_range::kScale, kMm);
+    dim(bu, "actionAt12thMm", b.actionAt12th, build_range::kAction12, kMm);
+    dim(bu, "actionBassMm", b.actionBass, build_range::kAction12, kMm);
+    dim(bu, "actionTrebleMm", b.actionTreble, build_range::kAction12, kMm);
+    dim(bu, "nutActionMm", b.nutAction, build_range::kNutAction, kMm);
+    dim(bu, "fretCrownHeightMm", b.fretCrownHeight, build_range::kFretHeight, kMm);
+    dim(bu, "saddleBreakAngleDeg", b.breakAngleDeg, build_range::kBreakAngle);
+    dim(bu, "saddleHeightMm", b.saddleHeight, build_range::kSaddleHeight, kMm);
+    dim(bu, "nutToPostMm", b.nutToPost, build_range::kNutToPost, kMm);
+    dim(bu, "tailLengthMm", b.tailLength, build_range::kTail, kMm);
+    keys("topWood", &b.topWood, 1, kNumWoods, woodKey);
+    keys("backWood", &b.backWood, 1, kNumWoods, woodKey);
+    dim(bu, "topThicknessMm", b.topThickness, build_range::kTopThickness, kMm);
+    dim(bu, "bodySize", b.bodySize, build_range::kBodySize);
+    dim(bu, "bodyDepthMm", b.bodyDepth, build_range::kBodyDepth, kMm);
+    dim(bu, "soundholeMm", b.soundhole, build_range::kSoundhole, kMm);
+    dim(bu, "bodyDamping", b.bodyDamping, build_range::kBodyDamping);
+    keys("bodyWood", &b.bodyWood, 1, kNumWoods, woodKey);
+    dim(bu, "neckStiffness", b.neckStiffness, build_range::kNeck);
+    dim(bu, "neckMass", b.neckMass, build_range::kNeck);
+    dim(bu, "tremoloSpringNPerM", b.tremSpring, build_range::kTremSpring);
+    keys("pickupType", b.pickupType, 3, kNumPickupTypes, puKey);
+    arr(bu, "pickupPosition", b.pickupPos, 3, 1.0, build_range::kPickupPos[0], build_range::kPickupPos[1]);
+    arr(bu, "pickupHeightMm", b.pickupHeight, 3, kMm, build_range::kPickupHeight[0], build_range::kPickupHeight[1]);
+    arr(bu, "pickupOutput", b.pickupOutput, 3, 1.0, build_range::kPickupOutput[0], build_range::kPickupOutput[1]);
     num(bu, "coilH", b.coilL, 0.0, 15.0);
     num(bu, "coilOhm", b.coilR, 0.0, 25.0e3);
     v = 1.0e12 * b.coilC; num(bu, "coilPf", v, 0.0, 1000.0); b.coilC = 1.0e-12 * v;
