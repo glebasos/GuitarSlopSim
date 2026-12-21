@@ -1,0 +1,17 @@
+{
+  "format": "PhysicalGuitar preset",
+  "version": 1,
+  "name": "Campfire guitar (old strings, badly out of tune)",
+  "instrument": {
+    "index": 2,
+    "tuning": [0, 0, 0, 0, 0, 0]
+  },
+  "build": {
+    "detuneCents": [-14, 9, -22, 6, 17, -31],
+    "stringAge": 0.75,
+    "actionBassMm": 3.4,
+    "actionTrebleMm": 2.8,
+    "topWood": "mahogany",
+    "bodyDamping": 1.3
+  }
+}

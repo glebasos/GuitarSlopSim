@@ -1,0 +1,17 @@
+{
+  "format": "PhysicalGuitar preset",
+  "version": 1,
+  "name": "Drop C, 12-54 nickel, humbuckers",
+  "instrument": {
+    "index": 4,
+    "tuning": [36, 43, 48, 53, 57, 62]
+  },
+  "electronics": {
+    "pickupSelector": 0
+  },
+  "build": {
+    "gaugeInch": [0.054, 0.042, 0.032, 0.02, 0.016, 0.012],
+    "stringMaterial": ["nickel-plated", "nickel-plated", "nickel-plated", "plain-steel", "plain-steel", "plain-steel"],
+    "pickupHeightMm": [2.0, 2.2, 2.6]
+  }
+}

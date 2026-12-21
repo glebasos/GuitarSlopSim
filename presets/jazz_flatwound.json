@@ -1,0 +1,20 @@
+{
+  "format": "PhysicalGuitar preset",
+  "version": 1,
+  "name": "Jazz box feel: 12-52 flat-wounds, neck pickup",
+  "instrument": {
+    "index": 4,
+    "tuning": [0, 0, 0, 0, 0, 0]
+  },
+  "electronics": {
+    "pickupSelector": 4,
+    "tone": 0.5
+  },
+  "build": {
+    "gaugeInch": [0.052, 0.042, 0.032, 0.024, 0.016, 0.012],
+    "stringMaterial": ["flatwound", "flatwound", "flatwound", "flatwound", "plain-steel", "plain-steel"],
+    "stringAge": 0.25,
+    "actionBassMm": 2.6,
+    "actionTrebleMm": 2.0
+  }
+}

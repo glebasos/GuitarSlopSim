@@ -8,6 +8,7 @@
 #include "core/guitar_build.h"
 #include "core/guitar_engine.h"
 #include "core/guitar_preset.h"
+#include "core/output_stage.h"
 #include "core/performance_layer.h"
 #include "core/wav_writer.h"
 
@@ -65,12 +66,17 @@ int cmdRender(const GuitarPreset& p, const char* out) {
     std::string err;
     applyPreset(p, *eng, perf, fs, &err);
     if (!err.empty()) std::printf("body IR: %s\n", err.c_str());
+    OutputStage stage; // the preset's own amp / line out and room
+    stage.init(fs);
+    applyPresetOutput(p, stage);
+    stage.reset();
     std::vector<double> L, R;
     auto run = [&](double sec) {
         for (int n = static_cast<int>(sec * fs); n > 0; --n) {
-            double l = 0.0, r = 0.0;
+            double l = 0.0, r = 0.0, outL = 0.0, outR = 0.0;
             eng->stepHostSample(l, r);
-            L.push_back(l); R.push_back(r);
+            stage.process(*eng, l, r, outL, outR);
+            L.push_back(outL); R.push_back(outR);
         }
     };
     const auto style = static_cast<PluckStyle>(p.pluckStyle);

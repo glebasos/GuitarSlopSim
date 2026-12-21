@@ -1,0 +1,15 @@
+{
+  "format": "PhysicalGuitar preset",
+  "version": 1,
+  "name": "Multi-scale 8-string (28\" to 26.5\")",
+  "instrument": {
+    "index": 8,
+    "tuning": [0, 0, 0, 0, 0, 0, 0, 0]
+  },
+  "build": {
+    "gaugeInch": [0.074, 0.056, 0.046, 0.036, 0.026, 0.017, 0.013, 0.01],
+    "stringMaterial": ["nickel-plated", "nickel-plated", "nickel-plated", "nickel-plated", "nickel-plated", "plain-steel", "plain-steel", "plain-steel"],
+    "scaleLengthMm": 711.2,
+    "scaleLengthTrebleMm": 673.1
+  }
+}
