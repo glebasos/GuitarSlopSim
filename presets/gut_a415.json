@@ -1,0 +1,15 @@
+{
+  "format": "PhysicalGuitar preset",
+  "version": 1,
+  "name": "Gut trebles, A = 415 Hz, cedar top",
+  "instrument": {
+    "index": 1,
+    "tuning": [0, 0, 0, 0, 0, 0]
+  },
+  "build": {
+    "gaugeInch": [0, 0, 0, 0, 0, 0],
+    "stringMaterial": ["preset", "preset", "preset", "gut", "gut", "gut"],
+    "a4Hz": 415,
+    "soundholeMm": 80
+  }
+}

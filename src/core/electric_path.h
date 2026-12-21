@@ -1,5 +1,6 @@
 #pragma once
 
+#include "guitar_build.h"
 #include "guitar_types.h"
 #include <algorithm>
 #include <array>
@@ -72,6 +73,7 @@ public:
 
     void init(InstrumentType type, double sampleRate, int numStrings = kStdStrings) {
         type_ = type;
+        coilPerPickup_ = false;
         fs_ = sampleRate;
         dt_ = 1.0 / sampleRate;
         nStr_ = std::clamp(numStrings, 1, kMaxStrings);
@@ -140,12 +142,7 @@ public:
             m.freqHz = t.f * bankFreqScale;
             m.zeta = t.zeta * woodDampScale;
             m.mass = t.mass * bankMassScale;
-            m.omega = kTwoPi * m.freqHz;
-            m.c = 2.0 * m.mass * m.zeta * m.omega;
-            m.k = m.mass * m.omega * m.omega;
-            m.gamma = dt_ / (m.mass + 0.5 * dt_ * m.c + 0.25 * dt_ * dt_ * m.k);
-            m.aV = (m.mass - 0.5 * dt_ * m.c - 0.25 * dt_ * dt_ * m.k) * m.gamma / dt_;
-            m.aQ = m.k * m.gamma;
+            updateModeCoefs(m);
             const double half = 0.5 * (nStr_ - 1);
             for (int s = 0; s < nStr_; ++s) {
                 double u = (half > 0.0) ? (s - half) / half : 0.0; // -1 (bass side) .. +1 (treble side)
@@ -164,11 +161,46 @@ public:
         reset();
     }
 
-    // Builder overrides (main thread / init time): pickup positions & heights, coil and pots
+    // Builder overrides (init time, right after init()): body wood, pickups, coil and pots
     void applyBuild(const BuildOverrides& b) {
+        // Solid body: heavier wood = heavier modes at the same shape, damping per wood
+        double massS = 1.0, dampS = (b.bodyDamping > 0.0) ? inRange(b.bodyDamping, build_range::kBodyDamping) : 1.0;
+        const Wood w0 = solidBodyDefault(type_);
+        if (b.bodyWood > 0 && static_cast<Wood>(b.bodyWood) != w0) {
+            const WoodInfo& w = woodInfo(static_cast<Wood>(b.bodyWood));
+            massS = w.bodyRho / woodInfo(w0).bodyRho;
+            dampS *= w.bodyDamp / woodInfo(w0).bodyDamp;
+        }
+        if (massS != 1.0 || dampS != 1.0) {
+            for (auto& m : modes_) { m.mass *= massS; m.zeta *= dampS; updateModeCoefs(m); }
+            computeBridgeMobilityMatrix();
+        }
+
+        coilPerPickup_ = false;
+        for (auto& c : coils_) c = {ckt_.Lp, ckt_.Rp, ckt_.Cp, ckt_.Reddy};
+        const bool humPreset = pickups_[0].humbuckerSpacing > 0.0;
         for (int i = 0; i < 3; ++i) {
-            if (b.pickupPos[i] > 0.0) pickups_[i].posNorm = std::clamp(b.pickupPos[i], 0.55, 0.98);
-            if (b.pickupHeight[i] > 0.0) pickups_[i].poleHeightZ0 = std::clamp(b.pickupHeight[i], 0.8e-3, 8.0e-3);
+            PickupSpec& pu = pickups_[i];
+            const PickupType t = static_cast<PickupType>(std::clamp(b.pickupType[i], 0, kNumPickupTypes - 1));
+            const bool same = t == PickupType::Preset || t == (humPreset ? PickupType::Humbucker : PickupType::SingleCoil);
+            if (!same) {
+                // Typical coils (Strat single, PAF and P90 values; the P90's are hand-set)
+                coilPerPickup_ = true;
+                const double heightTrim = 1.0 - 0.03 * i; // presets: slightly weaker towards the neck
+                if (t == PickupType::Humbucker) {
+                    pu.apertureW = 8.5e-3; pu.humbuckerSpacing = 19.0e-3; pu.poleRadiusA = 2.8e-3; pu.sensitivity = kHumSens * heightTrim;
+                    coils_[i] = {4.6, 8200.0, 155.0e-12, 280.0e3};
+                } else if (t == PickupType::P90) {
+                    pu.apertureW = 10.5e-3; pu.humbuckerSpacing = 0.0; pu.poleRadiusA = 2.8e-3; pu.sensitivity = kP90Sens * heightTrim;
+                    coils_[i] = {6.6, 8000.0, 110.0e-12, 0.0};
+                } else {
+                    pu.apertureW = 7.5e-3; pu.humbuckerSpacing = 0.0; pu.poleRadiusA = 2.4e-3; pu.sensitivity = kSingleSens * heightTrim;
+                    coils_[i] = {2.4, 6200.0, 110.0e-12, 0.0};
+                }
+            }
+            if (b.pickupPos[i] > 0.0) pu.posNorm = inRange(b.pickupPos[i], build_range::kPickupPos);
+            if (b.pickupHeight[i] > 0.0) pu.poleHeightZ0 = inRange(b.pickupHeight[i], build_range::kPickupHeight);
+            if (b.pickupOutput[i] > 0.0) pu.sensitivity *= inRange(b.pickupOutput[i], build_range::kPickupOutput);
         }
         if (b.coilL > 0.0) ckt_.Lp = std::clamp(b.coilL, 0.5, 15.0);
         if (b.coilR > 0.0) ckt_.Rp = std::clamp(b.coilR, 500.0, 25.0e3);
@@ -176,6 +208,12 @@ public:
         if (b.volPot > 0.0) ckt_.Rvol = std::clamp(b.volPot, 10.0e3, 2.0e6);
         if (b.tonePot > 0.0) ckt_.Rtone = std::clamp(b.tonePot, 10.0e3, 2.0e6);
         if (b.toneCap > 0.0) ckt_.Ct = std::clamp(b.toneCap, 1.0e-9, 220.0e-9);
+        for (auto& c : coils_) { // explicit coil values win over the pickup type
+            if (b.coilL > 0.0) c.L = ckt_.Lp;
+            if (b.coilR > 0.0) c.R = ckt_.Rp;
+            if (b.coilC > 0.0) c.C = ckt_.Cp;
+        }
+        selectCoil();
         rebuildCircuitMatrices();
     }
 
@@ -187,6 +225,7 @@ public:
 
     void setSelector(PickupSelector sel) {
         selector_ = sel;
+        selectCoil();
         rebuildCircuitMatrices();
     }
 
@@ -470,6 +509,27 @@ public:
     }
 
 private:
+    static constexpr double kSingleSens = 1.00, kHumSens = 1.75, kP90Sens = 1.40; // PickupSpec::sensitivity by type
+    struct Coil { double L = 0.0, R = 0.0, C = 0.0, eddy = 0.0; };
+    // Mixed pickup types: the circuit sees the coil(s) of the selected position (mean of two;
+    // rebuildCircuitMatrices handles their parallel connection)
+    void selectCoil() {
+        if (!coilPerPickup_) return;
+        const auto w = pickupMixWeights();
+        Coil c;
+        for (int i = 0; i < 3; ++i) { c.L += w[i] * coils_[i].L; c.R += w[i] * coils_[i].R; c.C += w[i] * coils_[i].C; c.eddy += (coils_[i].eddy > 0.0) ? w[i] / coils_[i].eddy : 0.0; } // conductance
+        c.eddy = (c.eddy > 0.0) ? 1.0 / c.eddy : 0.0;
+        ckt_.Lp = c.L; ckt_.Rp = c.R; ckt_.Cp = c.C; ckt_.Reddy = c.eddy;
+    }
+    void updateModeCoefs(StructuralMode& m) const {
+        m.omega = kTwoPi * m.freqHz;
+        m.c = 2.0 * m.mass * m.zeta * m.omega;
+        m.k = m.mass * m.omega * m.omega;
+        m.gamma = dt_ / (m.mass + 0.5 * dt_ * m.c + 0.25 * dt_ * dt_ * m.k);
+        m.aV = (m.mass - 0.5 * dt_ * m.c - 0.25 * dt_ * dt_ * m.k) * m.gamma / dt_;
+        m.aQ = m.k * m.gamma;
+    }
+
     void computeBridgeMobilityMatrix() {
         for (int i = 0; i < kMaxBridgeCh; ++i)
             for (int j = 0; j < kMaxBridgeCh; ++j)
@@ -597,6 +657,8 @@ private:
 
     std::array<PickupSpec, 3> pickups_{};
     CircuitSpec ckt_{};
+    std::array<Coil, 3> coils_{};
+    bool coilPerPickup_ = false; // pickup types were mixed by the build overrides
     PickupSelector selector_ = PickupSelector::Neck;
     double volume01_ = 1.0;
     double tone01_ = 0.85;

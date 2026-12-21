@@ -44,6 +44,10 @@ target_link_libraries(physguitar_feature_tests PRIVATE physguitar_core)
 add_executable(physguitar_irtool tools/ir_tool.cpp)
 target_link_libraries(physguitar_irtool PRIVATE physguitar_core)
 
+# Parametric guitar setups: preset templates, string tensions, audition renders
+add_executable(physguitar_setup tools/setup_tool.cpp)
+target_link_libraries(physguitar_setup PRIVATE physguitar_core)
+
 # Headless audio showcase renderer
 add_executable(physguitar_render tools/render_demos.cpp)
 target_link_libraries(physguitar_render PRIVATE physguitar_core)

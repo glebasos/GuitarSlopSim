@@ -731,6 +731,247 @@ static void testChordLoop() {
     check(!pl.playing(), "F6g emptying the loop while it plays stops it");
 }
 
+// ---- F7: parametric guitar (guitar_build.h) --------------------------------------------------
+// One open string (or a strum, course < 0) on the engine's output
+static std::vector<double> renderOut(GuitarEngine& e, int course, double seconds, double fs = 48000.0) {
+    const PluckEvent ev = makePluckPreset(PluckStyle::MediumPick, 0.7);
+    if (course >= 0) e.pluckString(course, ev);
+    else for (int c = 0; c < e.numCourses(); ++c) e.pluckString(c, ev);
+    std::vector<double> y(static_cast<size_t>(seconds * fs));
+    for (double& v : y) { double r = 0.0; e.stepHostSample(v, r); }
+    return y;
+}
+static void testParametricGuitar() {
+    std::printf("\n=== Test F7: parametric guitar (strings, tuning, body, pickups) ===\n");
+    const double fs = 48000.0;
+    auto eng = std::make_unique<GuitarEngine>();
+    auto build = [&](InstrumentType t, const BuildOverrides& b, const std::array<int, kMaxStrings>* tun = nullptr) {
+        eng->setBuildOverrides(b);
+        eng->init(t, fs, StringSolverType::ModalSav, tun);
+    };
+
+    {   // F7a: a neutral build is exactly the preset
+        bool same = !BuildOverrides{}.any();
+        for (int i = 0; i < kNumInstruments; ++i) {
+            const auto t = static_cast<InstrumentType>(i);
+            const StringLayout a = makeStringLayout(t), b = buildStringLayout(t, BuildOverrides{});
+            for (int s = 0; s < a.numStrings; ++s)
+                same &= a.strings[s].tension == b.strings[s].tension && a.strings[s].linearDensity == b.strings[s].linearDensity &&
+                        a.strings[s].f0 == b.strings[s].f0 && a.strings[s].actionAt12th == b.strings[s].actionAt12th;
+        }
+        check(same, "F7a no overrides = the instrument preset, bit for bit");
+    }
+    {   // F7b: D'Addario EXL110 catalogue tensions at 25.5" (lb): E 17.5, A 19.5, D 18.4, high E 16.2
+        BuildOverrides b;
+        applyStringSet(b, kStringSets[1]);
+        const StringLayout lay = buildStringLayout(InstrumentType::ElectricStrat, b);
+        const int idx[4] = {0, 1, 2, 5};
+        const double lb[4] = {17.5, 19.5, 18.4, 16.2};
+        double worst = 0.0;
+        std::string d;
+        for (int i = 0; i < 4; ++i) {
+            const double t = lay.strings[idx[i]].tension / 4.4482216;
+            worst = std::max(worst, std::abs(t / lb[i] - 1.0));
+            d += (i ? ", " : "") + std::to_string(t).substr(0, 5) + " / " + std::to_string(lb[i]).substr(0, 4);
+        }
+        check(worst < 0.03, "F7b nickel 10-46 model tensions vs catalogue (lb)", d);
+    }
+    {   // F7c: every material and gauge still lands on its note with a sane string
+        bool ok = true;
+        std::string bad;
+        for (int m = 0; m < kNumStringMaterials; ++m)
+            for (double g : {0.010, 0.017, 0.030, 0.046, 0.105}) {
+                BuildOverrides b;
+                b.material.fill(m);
+                b.gaugeInch.fill(g);
+                const StringLayout lay = buildStringLayout(InstrumentType::ElectricStrat, b);
+                for (int s = 0; s < 6; ++s) {
+                    const StringParams& p = lay.strings[s];
+                    const double k = kPi / p.length;
+                    const double f = k * std::sqrt((p.tension + p.bendingStiffness * k * k) / p.linearDensity) / kTwoPi;
+                    const bool fine = p.tension > 5.0 ? std::abs(1200.0 * std::log2(f / p.f0)) < 0.01 : true;
+                    if (!fine || !(p.linearDensity > 0.0) || std::abs(p.outerDiameter - g * 25.4e-3) > 1e-9) { ok = false; bad = stringMaterialInfo(static_cast<StringMaterial>(m)).key; }
+                }
+            }
+        check(ok, "F7c all materials x gauges .010-.105: exact gauge, fundamental on the note", bad);
+    }
+    {   // F7d: detune and reference pitch are what the string really plays
+        BuildOverrides b;
+        b.cents[1] = 37.0;
+        b.cents[2] = -22.5;
+        build(InstrumentType::ElectricStrat, b);
+        double worst = 0.0;
+        std::string d;
+        for (int c = 1; c <= 2; ++c) {
+            const double want = eng->courseParams(c).midiNoteOpen, target = midiToHz(static_cast<int>(want)) * std::pow(2.0, b.cents[c] / 1200.0);
+            const PluckEvent ev = makePluckPreset(PluckStyle::MediumPick, 0.3);
+            eng->pluckString(c, ev);
+            const double f = estimateF0(renderBridge(*eng, eng->courseString(c), static_cast<int>(0.3 * fs), 65536), fs, 0.95 * target, 1.05 * target);
+            worst = std::max(worst, std::abs(centsOff(f, target)));
+            d += std::to_string(centsOff(f, midiToHz(static_cast<int>(want)))) + " cents  ";
+        }
+        check(worst < 4.0, "F7d strings detuned by +37 / -22.5 cents sound that far off", d);
+        BuildOverrides r;
+        r.a4Hz = 432.0;
+        const StringLayout lay = buildStringLayout(InstrumentType::Acoustic12String, r);
+        check(std::abs(lay.strings[lay.course[1][0]].f0 / midiToHz(45) / std::pow(2.0, 1.5 / 1200.0) - 432.0 / 440.0) < 1e-9 ||
+                  std::abs(lay.strings[lay.course[1][0]].f0 / midiToHz(45) - 432.0 / 440.0) < 1e-9,
+              "F7e A4 = 432 Hz moves every string by the same ratio (12-string pair detune kept)");
+    }
+    {   // F7f: retuning reaches an octave either way, multi-scale and side-dependent action
+        BuildOverrides b;
+        b.scaleLength = 0.6858;
+        b.scaleTreble = 0.6477;
+        b.actionBass = 3.0e-3;
+        b.actionTreble = 1.0e-3;
+        b.saddleShift[0] = 3.0e-3;
+        std::array<int, kMaxStrings> t{30, 0, 0, 0, 0, 0};
+        const StringLayout lay = buildStringLayout(InstrumentType::ElectricStrat, b, &t);
+        const auto& lo = lay.strings[0];
+        const auto& hi = lay.strings[5];
+        check(lo.midiNoteOpen == 30 && std::abs(lo.length - 0.6888) < 1e-12 && std::abs(hi.length - 0.6477) < 1e-12 &&
+                  std::abs(lo.fretPosition(12) - 0.5 * 0.6858) < 1e-12 && std::abs(lo.actionAt12th - 3.0e-3) < 1e-12 && std::abs(hi.actionAt12th - 1.0e-3) < 1e-12,
+              "F7f multi-scale 27\"-25.5\", F#1 low string, 3 -> 1 mm action, 3 mm saddle shift");
+    }
+    {   // F7g: a cedar top on the spruce classical is the cedar classical
+        BuildOverrides b;
+        b.topWood = static_cast<int>(Wood::Cedar);
+        eng = std::make_unique<GuitarEngine>();
+        build(InstrumentType::ClassicalSpruce, b);
+        const auto y = renderOut(*eng, 1, 0.25);
+        eng = std::make_unique<GuitarEngine>(); // fresh engines: the pick-noise generator runs on across init()
+        build(InstrumentType::ClassicalCedar, BuildOverrides{});
+        const auto ref = renderOut(*eng, 1, 0.25);
+        double e = 0.0;
+        for (size_t i = 0; i < y.size(); ++i) e = std::max(e, std::abs(y[i] - ref[i]));
+        check(e < 1e-6 * rmsOf(ref), "F7g spruce body + cedar top = the Classical Cedar preset", "max error / rms " + std::to_string(e / rmsOf(ref)));
+    }
+    {   // F7h: Helmholtz air mode and plate react the right way
+        auto peakLF = [&](const BuildOverrides& b) {
+            build(InstrumentType::ClassicalSpruce, b);
+            return eng->acousticBody().lowFreqTriplet();
+        };
+        BuildOverrides small, wide;
+        small.bodySize = 0.85;
+        wide.soundhole = 0.110;
+        const auto l0 = peakLF({}), lS = peakLF(small), lW = peakLF(wide);
+        auto fH = [](const auto& l) { return std::sqrt(l.K[1][1] / l.M[1]) / kTwoPi; };
+        auto fP = [](const auto& l) { return std::sqrt(l.kP / l.mP) / kTwoPi; };
+        check(fH(lW) > 1.1 * fH(l0) && fH(lS) > 1.1 * fH(l0) && fP(lS) > 1.3 * fP(l0) && lS.isStiffnessSPD() && lW.isStiffnessSPD(),
+              "F7h wider soundhole / smaller body raise the air mode, smaller plate raises the top",
+              std::to_string(fH(l0)) + " -> " + std::to_string(fH(lW)) + " / " + std::to_string(fH(lS)) + " Hz");
+    }
+    {   // F7i: nylon is silent on a magnetic pickup; a humbucker is darker and louder than a single coil
+        build(InstrumentType::ElectricStrat, {});
+        const double ref = rmsOf(renderOut(*eng, 3, 0.3));
+        BuildOverrides b;
+        b.material.fill(static_cast<int>(StringMaterial::Nylon));
+        b.gaugeInch = {.044, .036, .030, .040, .032, .028};
+        build(InstrumentType::ElectricStrat, b);
+        const double nyl = rmsOf(renderOut(*eng, 3, 0.3));
+        BuildOverrides h;
+        for (int& t : h.pickupType) t = static_cast<int>(PickupType::Humbucker);
+        build(InstrumentType::ElectricStrat, h);
+        const double hum = rmsOf(renderOut(*eng, 3, 0.3));
+        check(nyl < 1e-4 * ref && hum > 1.2 * ref && eng->electricPath().circuit().Lp > 4.0,
+              "F7i nylon strings are silent on a magnetic pickup; humbuckers are hotter",
+              "rms steel " + std::to_string(ref) + ", nylon " + std::to_string(nyl) + ", humbucker " + std::to_string(hum));
+    }
+    {   // F7j: old strings lose their highs, not their pitch
+        auto decay = [&](double age) {
+            BuildOverrides b;
+            b.stringAge = age;
+            const StringLayout lay = buildStringLayout(InstrumentType::AcousticDreadnought, b);
+            const StringParams& p = lay.strings[0];
+            const double k = 20.0 * kPi / p.length;
+            return p.modeZeta(p.tension, k, k * p.waveSpeed());
+        };
+        check(decay(1.0) > 4.0 * decay(0.0), "F7j dead strings damp the 20th partial several times faster",
+              std::to_string(decay(0.0)) + " -> " + std::to_string(decay(1.0)));
+    }
+    {   // F7k: preset file round trip of every new field
+        GuitarPreset a;
+        a.instrument = InstrumentType::ElectricStrat;
+        BuildOverrides& b = a.build;
+        applyStringSet(b, kStringSets[6]);
+        randomDetune(b, 6, 25.0, 7);
+        b.coreRatio[1] = 0.4; b.saddleShift[0] = -1.5e-3; b.customMat = {4500.0, 116.0, 2.0e-3, 0.0};
+        b.material[5] = static_cast<int>(StringMaterial::Custom);
+        b.stringAge = 0.35; b.pairDetuneCents = 0.0; b.a4Hz = 415.0; b.scaleLength = 0.66; b.scaleTreble = 0.63;
+        b.actionBass = 2.5e-3; b.actionTreble = 1.5e-3; b.nutAction = 0.3e-3; b.fretCrownHeight = 1.3e-3; b.breakAngleDeg = 12.0;
+        b.saddleHeight = 9.0e-3; b.nutToPost = 0.05; b.tailLength = 0.1;
+        b.topWood = 5; b.backWood = 7; b.topThickness = 2.2e-3; b.bodySize = 0.9; b.bodyDepth = 0.08; b.soundhole = 0.09; b.bodyDamping = 1.5;
+        b.bodyWood = 9; b.neckStiffness = 1.4; b.neckMass = 0.8; b.tremSpring = 6000.0;
+        b.pickupType[0] = 2; b.pickupType[2] = 3; b.pickupOutput[1] = 1.3;
+        const std::string js = presetToJson(a);
+        GuitarPreset r;
+        std::string err;
+        const bool ok = presetFromJson(js, r, &err) && presetToJson(r) == js && r.build.material == b.material &&
+                        r.build.cents == b.cents && r.build.pairDetuneCents == 0.0 && r.build.pickupType[2] == 3 && r.build.topWood == 5;
+        check(ok && js.size() < 8000, "F7k every build field survives save and load", err + std::to_string(js.size()) + " bytes");
+    }
+    {   // F7m: string-breaking warnings: none on stock guitars, one for E4 on a 31.5" scale
+        double stock = 0.0;
+        for (int i = 0; i < kNumInstruments; ++i) {
+            const StringLayout lay = buildStringLayout(static_cast<InstrumentType>(i), BuildOverrides{});
+            for (int k = 0; k < lay.numStrings; ++k) stock = std::max(stock, stringStressRatio(lay.strings[k], StringMaterial::Preset));
+        }
+        BuildOverrides b;
+        b.scaleLength = 0.80; // 31.5" scale: a plain E4 does not survive this in reality
+        const double longScale = stringStressRatio(buildStringLayout(InstrumentType::ElectricStrat, b).strings[5], StringMaterial::Preset);
+        check(stock < 0.85 && longScale > 0.85, "F7m breaking warnings: none on stock guitars, but on E4 at a 31.5\" scale",
+              "stock max " + std::to_string(stock) + ", long scale " + std::to_string(longScale));
+    }
+    {   // F7l: extreme and random guitars stay finite and bounded
+        uint64_t x = 88172645463325252ULL;
+        auto rnd = [&](const double (&r)[2]) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            return r[0] + (r[1] - r[0]) * static_cast<double>(x >> 11) / 9007199254740992.0;
+        };
+        using namespace build_range;
+        int bad = 0;
+        double worst = 0.0;
+        const int kRuns = 60;
+        for (int k = 0; k < kRuns; ++k) {
+            const auto t = static_cast<InstrumentType>(k % kNumInstruments);
+            BuildOverrides b;
+            std::array<int, kMaxStrings> tun{};
+            const StringLayout std0 = makeStringLayout(t);
+            const double unit[2] = {0.0, 1.0};
+            for (int c = 0; c < std0.numCourses; ++c) {
+                b.gaugeInch[c] = rnd(kGaugeInch);
+                b.material[c] = static_cast<int>(rnd(unit) * kNumStringMaterials) % kNumStringMaterials;
+                b.coreRatio[c] = rnd(kCoreRatio);
+                b.cents[c] = rnd(kCents);
+                b.saddleShift[c] = rnd(kSaddleShift);
+                tun[c] = std0.strings[std0.course[c][0]].midiNoteOpen - 12 + static_cast<int>(25 * rnd(unit));
+            }
+            b.stringAge = rnd(unit); b.a4Hz = rnd(kA4); b.scaleLength = rnd(kScale); b.scaleTreble = rnd(kScale);
+            b.actionBass = rnd(kAction12); b.actionTreble = rnd(kAction12); b.nutAction = rnd(kNutAction);
+            b.fretCrownHeight = rnd(kFretHeight); b.breakAngleDeg = rnd(kBreakAngle); b.saddleHeight = rnd(kSaddleHeight);
+            b.nutToPost = rnd(kNutToPost); b.tailLength = rnd(kTail);
+            b.topWood = k % kNumWoods; b.backWood = (k * 5) % kNumWoods; b.bodyWood = (k * 7) % kNumWoods;
+            b.topThickness = rnd(kTopThickness); b.bodySize = rnd(kBodySize); b.bodyDepth = rnd(kBodyDepth);
+            b.soundhole = rnd(kSoundhole); b.bodyDamping = rnd(kBodyDamping); b.neckStiffness = rnd(kNeck); b.neckMass = rnd(kNeck);
+            b.tremSpring = rnd(kTremSpring);
+            for (int i = 0; i < 3; ++i) { b.pickupType[i] = (k + i) % kNumPickupTypes; b.pickupPos[i] = rnd(kPickupPos); b.pickupHeight[i] = rnd(kPickupHeight); b.pickupOutput[i] = rnd(kPickupOutput); }
+            build(t, b, &tun);
+            for (int c = 0; c < eng->numCourses(); ++c) eng->setFret(c, (k + c) % 13);
+            const auto y = renderOut(*eng, -1, 0.12);
+            const double e0 = eng->totalMechanicalEnergy();
+            const auto y2 = renderOut(*eng, 0, 0.12);
+            double pk = 0.0;
+            bool finite = std::isfinite(e0);
+            for (const auto* v : {&y, &y2}) for (double s : *v) { finite &= std::isfinite(s); pk = std::max(pk, std::abs(s)); }
+            const double e1 = eng->totalMechanicalEnergy();
+            if (!finite || !std::isfinite(e1) || e1 > 50.0) { ++bad; std::printf("    run %d (%s): finite %d, energy %g -> %g J, peak %g\n", k, instrumentName(t), finite, e0, e1, pk); }
+            worst = std::max(worst, e1);
+        }
+        check(bad == 0, "F7l " + std::to_string(kRuns) + " random extreme guitars stay finite and bounded", "max stored energy " + std::to_string(worst) + " J");
+    }
+    eng->setBuildOverrides(BuildOverrides{});
+}
+
 int main() {
     std::printf("PhysicalGuitar feature tests (roadmap 2.2-2.5)\n");
     testChordVoicing();
@@ -740,6 +981,7 @@ int main() {
     testPresets();
     testChordLibrary();
     testChordLoop();
+    testParametricGuitar();
     if (gFails) { std::printf("\n%d FEATURE TEST(S) FAILED\n", gFails); return 1; }
     std::printf("\nALL FEATURE TESTS PASSED\n");
     return 0;

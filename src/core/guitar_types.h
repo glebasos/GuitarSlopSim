@@ -595,28 +595,6 @@ inline StringLayout makeStringLayout(InstrumentType instrument) {
     return lay;
 }
 
-// Deep instrument build ("Guitar Builder", roadmap 2.4). Applied by GuitarEngine::init on top of
-// the instrument preset; 0 keeps the preset value. Tensions are recalibrated so every string
-// still lands on its note.
-struct BuildOverrides {
-    double scaleLength = 0.0;                  // m, nut to (compensated) saddle; setbacks are kept
-    std::array<double, kMaxStrings> gauge{};   // per course: core radius x g (density x g^2, EI x g^4)
-    double actionAt12th = 0.0;                 // m, average 12th-fret action (per-string profile kept)
-    double nutAction = 0.0;                    // m
-    double fretCrownHeight = 0.0;              // m
-    // electric
-    double pickupPos[3] = {0.0, 0.0, 0.0};     // x / L of the bridge, middle and neck pickups
-    double pickupHeight[3] = {0.0, 0.0, 0.0};  // resting string-to-pole distance z0 (m)
-    double coilL = 0.0, coilR = 0.0, coilC = 0.0; // H, Ohm, F
-    double volPot = 0.0, tonePot = 0.0, toneCap = 0.0; // Ohm, Ohm, F
-
-    bool any() const {
-        bool a = scaleLength > 0.0 || actionAt12th > 0.0 || nutAction > 0.0 || fretCrownHeight > 0.0 ||
-                 coilL > 0.0 || coilR > 0.0 || coilC > 0.0 || volPot > 0.0 || tonePot > 0.0 || toneCap > 0.0;
-        for (double g : gauge) a = a || (g > 0.0 && g != 1.0);
-        for (int i = 0; i < 3; ++i) a = a || pickupPos[i] > 0.0 || pickupHeight[i] > 0.0;
-        return a;
-    }
-};
+// Deep instrument build (BuildOverrides, string materials, woods): guitar_build.h
 
 } // namespace pg
