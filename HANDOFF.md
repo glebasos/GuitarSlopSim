@@ -1,13 +1,27 @@
 # PhysicalGuitar — Session Handoff
 
-**Date:** 2026-12-18  
+**Date:** 2026-12-22  
 **Workspace:** `E:\Projects\Antigravity\PhysicalGuitar`  
 **Branch:** `main`  
 **Rule:** Keep all project records, docs, downloaded papers, prototypes, and source code inside `E:\Projects\Antigravity\PhysicalGuitar`. Follow `AGENTS.md` (no AI attribution in commits or metadata).
 
 ---
 
-## 1. Completed in This Session (2026-12-18, uncommitted on `main`)
+## 0. Session 2026-12-22 (uncommitted on `main`)
+
+- **Sound:** string damping refitted to published string Qs (`guitar_types.h` `modeZeta`), body modes up to ~10.8 kHz, magnetic (core) mass for pickup level, silent fretting, soft-flesh hammer-ons, gentler pluck force curve and release, `setTouch`, `setHumanize`, tab velocities centred on relaxed playing. See §10.2 of `docs/expressive_techniques_research.md`.
+- **Fretting a ringing string:** `catchString` / `carryDown` in `articulation.h` (a moving clamp target); it removed a slap on every fretted note played over a ringing one (let-ring riffs, chord changes). Test P5.
+- **Output stage** (`output_stage.h`): Line Out (jack volts / 4.46 V, exactly linear), amp + cab, room, master. Used by the app, the plugin, `physguitar_tabtool` and `physguitar_render`. `lastJackVolts()` is the calibrated source; do not put gain or saturation before `di()`.
+- **Plugin:** params 31–39 appended, second output port "Line Out (DI)", state v5 (older states keep their loudness: Line Out, +12 dB trim, no room).
+- **App:** Guitar tab rewritten (`guitar_view.h`: one `Ctl` list drives layout, painting, mouse, presets and the audio thread), recorder (`recorder.h`), `--snapshot`. Digits are now black keys; instruments moved to Ctrl+digit.
+- **Chords:** `chord_library.h` (18 types, naming, shape finder, `ChordBook` = 10 pads + 16 loop steps, key fill), `chord_player.h` (loop with pattern grids, audio thread; drives `PerformanceLayer::setChordShape` / `strumAction` / `pickChordString`, which were split out of the MIDI strum mode), editor in `guitar_view.h` (replaces the three cards), `chords` section in presets, `%APPDATA%\PhysicalGuitar\chords.json` between runs. Feature tests F6a–g. The plugin has no loop.
+- **Fixes:** choke damps at a non-node position, knob zipper noise, held notes on focus loss, Space ignored alternate strumming, packed 24-bit devices, non-ASCII file paths (`file_path.h`).
+- **Tests changed on purpose:** strum-onset detection in F2 (relative to the strum, since choked strings are now quieter) and the bent-note level band in the technique suite (−6 to −6.5 dB at the neck pickup; measured −6.1).
+- CPU tests need an idle machine: on 2026-12-22 the previous commit measured 249–313 / 298–371 ms in the same runs where this tree measured 269–287 / 279–303 ms (limit 300).
+
+---
+
+## 1. Session 2026-12-18
 
 Roadmap items 2.1a, 2.2, 2.3, 2.4 (except VST3) and 2.5 are implemented; see the Status lines in `docs/improvements_roadmap.md` and §4.1 of `docs/papers_literature_review.md`.
 
@@ -44,7 +58,7 @@ The `setActionScale` feature (roadmap §2.6: action ×0.5–×2.0 with a smooth 
 
 ## 4. Prioritized Next-Session Improvements
 
-1. Run the full test pass listed above (golden harness, `physguitar_tests` Test 10, feature F5, `test_clap_host`), then try the standalone by hand: bass tab, 12-string strum, fretless glide, side profile, preset save/load, body IR load.
+1. Listen: Line Out into a real amp sim, the plugin in a real DAW (only the test host has loaded it), hammer-ons and picking touch by ear.
 2. **§2.4 VST3:** add `clap-wrapper` + VST3 SDK (needs the owner's OK to download; check licences into `.licenses/`).
 3. **§2.7 FDTD performance:** profile first (FDTD is 10–20× slower than real time), then AVX2 lane-packing; gates: Test 10 passivity, golden hashes.
 4. Lit-review leftovers: Foster $R\|L$ eddy ladder (currently one parallel R), body-knock test.

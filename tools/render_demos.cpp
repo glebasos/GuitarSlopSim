@@ -1,4 +1,5 @@
 #include "core/guitar_engine.h"
+#include "core/output_stage.h"
 #include "core/performance_layer.h"
 #include "core/wav_writer.h"
 
@@ -17,9 +18,29 @@ using namespace pg;
 
 namespace {
 
+// Runs an engine through the output stage (electrics: built-in amp, plus the dry line-out signal)
+struct Take {
+    std::unique_ptr<OutputStage> out = std::make_unique<OutputStage>();
+    std::vector<double> di;
+    explicit Take(int hostFs) { out->init(hostFs); }
+    void step(GuitarEngine& eng, double& l, double& r) {
+        double a = 0.0, b = 0.0;
+        eng.stepHostSample(a, b);
+        out->process(eng, a, b, l, r);
+        di.push_back(out->di());
+    }
+};
+// The six reference demos of the electrics also get their line out, at its true level
+void writeLineOut(const std::string& path, const Take& take, int hostFs) {
+    const std::string p = path.substr(0, path.size() - 4) + "_line_out.wav";
+    writeWav24Mono(p, take.di, hostFs, false);
+    std::cout << "  Wrote " << p << "\n";
+}
+
 void renderClassicalArpeggio(InstrumentType type, const std::string& path, int hostFs) {
     GuitarEngine eng;
     eng.init(type, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     PerformanceLayer perf;
     perf.init(hostFs);
 
@@ -41,6 +62,7 @@ void renderClassicalArpeggio(InstrumentType type, const std::string& path, int h
     };
 
     const int totalSamples = static_cast<int>(hostFs * 6.5);
+    Take take(hostFs);
     std::vector<double> L(totalSamples), R(totalSamples);
     size_t evIdx = 0;
 
@@ -52,7 +74,7 @@ void renderClassicalArpeggio(InstrumentType type, const std::string& path, int h
             eng.setFret(e.str, e.fret, 1.0);
             eng.pluckString(e.str, makePluckPreset(PluckStyle::FingerNail, e.vel, 0.80, true));
         }
-        eng.stepHostSample(L[i], R[i]);
+        take.step(eng, L[i], R[i]);
     }
     writeWav24(path, L, R, hostFs, true, -1.5);
     std::cout << "  Wrote " << path << "\n";
@@ -61,6 +83,7 @@ void renderClassicalArpeggio(InstrumentType type, const std::string& path, int h
 void renderAcousticStrum(const std::string& path, int hostFs) {
     GuitarEngine eng;
     eng.init(InstrumentType::AcousticDreadnought, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     PerformanceLayer perf;
     perf.init(hostFs);
     perf.setPickPosition(0.83);
@@ -81,6 +104,7 @@ void renderAcousticStrum(const std::string& path, int hostFs) {
     };
 
     const int totalSamples = static_cast<int>(hostFs * 7.2);
+    Take take(hostFs);
     std::vector<double> L(totalSamples), R(totalSamples);
     size_t idx = 0;
 
@@ -91,7 +115,7 @@ void renderAcousticStrum(const std::string& path, int hostFs) {
             perf.strumChord(eng, s.frets, s.down, s.ms, s.vel, PluckStyle::MediumPick);
         }
         perf.tick(eng);
-        eng.stepHostSample(L[i], R[i]);
+        take.step(eng, L[i], R[i]);
     }
     writeWav24(path, L, R, hostFs, true, -1.5);
     std::cout << "  Wrote " << path << "\n";
@@ -103,6 +127,7 @@ void renderElectricStratLeadAndChords(const std::string& path,
                                       int hostFs) {
     GuitarEngine eng;
     eng.init(InstrumentType::ElectricStrat, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     eng.setPickupSelector(sel);
     eng.setElectricKnobs(1.0, tone01);
 
@@ -112,6 +137,7 @@ void renderElectricStratLeadAndChords(const std::string& path,
 
     // Clean Strat glassy chord + soulful blues bend (+2 semitones on B string fret 8 -> 10) + vibrato
     const int totalSamples = static_cast<int>(hostFs * 6.0);
+    Take take(hostFs);
     std::vector<double> L(totalSamples), R(totalSamples);
 
     bool s0 = false, s1 = false, s2 = false, s3 = false, s4 = false;
@@ -152,15 +178,17 @@ void renderElectricStratLeadAndChords(const std::string& path,
         }
 
         perf.tick(eng);
-        eng.stepHostSample(L[i], R[i]);
+        take.step(eng, L[i], R[i]);
     }
     writeWav24(path, L, R, hostFs, true, -1.5);
+    writeLineOut(path, take, hostFs);
     std::cout << "  Wrote " << path << "\n";
 }
 
 void renderElectricLesPaulJazz(const std::string& path, int hostFs) {
     GuitarEngine eng;
     eng.init(InstrumentType::ElectricLesPaulPAF, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     eng.setPickupSelector(ElectricPath::PickupSelector::Neck);
     eng.setElectricKnobs(0.95, 0.58); // Warm rolled-off PAF neck jazz tone
 
@@ -177,6 +205,7 @@ void renderElectricLesPaulJazz(const std::string& path, int hostFs) {
     };
 
     const int totalSamples = static_cast<int>(hostFs * 6.0);
+    Take take(hostFs);
     std::vector<double> L(totalSamples), R(totalSamples);
     size_t idx = 0;
 
@@ -187,9 +216,10 @@ void renderElectricLesPaulJazz(const std::string& path, int hostFs) {
             perf.strumChord(eng, c.frets, true, c.ms, c.vel, PluckStyle::FingerFlesh);
         }
         perf.tick(eng);
-        eng.stepHostSample(L[i], R[i]);
+        take.step(eng, L[i], R[i]);
     }
     writeWav24(path, L, R, hostFs, true, -1.5);
+    writeLineOut(path, take, hostFs);
     std::cout << "  Wrote " << path << "\n";
 }
 
@@ -205,13 +235,14 @@ void runTimeline(Engine& eng, PerformanceLayer& perf, std::vector<Cue> cues, dou
                  const std::string& path, int hostFs) {
     std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.t < b.t; });
     const int totalSamples = static_cast<int>(hostFs * seconds);
+    Take take(hostFs);
     std::vector<double> L(totalSamples), R(totalSamples);
     size_t idx = 0;
     for (int i = 0; i < totalSamples; ++i) {
         const double t = static_cast<double>(i) / hostFs;
         while (idx < cues.size() && t >= cues[idx].t) cues[idx++].fn();
         perf.tick(eng);
-        eng.stepHostSample(L[i], R[i]);
+        take.step(eng, L[i], R[i]);
     }
     writeWav24(path, L, R, hostFs, true, -1.5);
     std::cout << "  Wrote " << path << "\n";
@@ -222,6 +253,7 @@ void renderStratLegatoBendTrem(const std::string& path, int hostFs) {
     auto engHolder = std::make_unique<GuitarEngine>();
     GuitarEngine& eng = *engHolder;
     eng.init(InstrumentType::ElectricStrat, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     eng.setPickupSelector(ElectricPath::PickupSelector::Neck);
     eng.setElectricKnobs(1.0, 0.85);
     eng.setTremoloType(TremoloType::Floating);
@@ -272,6 +304,7 @@ void renderAcousticHarmonics(const std::string& path, int hostFs) {
     auto engHolder = std::make_unique<GuitarEngine>();
     GuitarEngine& eng = *engHolder;
     eng.init(InstrumentType::AcousticDreadnought, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     PerformanceLayer perf;
     perf.init(hostFs);
     auto nat = [&](int s, int q, double v) { eng.setFret(s, 0, 0.0); eng.playHarmonic(s, HarmonicType::Natural, q, v, PluckStyle::FingerFlesh); };
@@ -294,6 +327,7 @@ void renderBottleneck(const std::string& path, int hostFs) {
     auto engHolder = std::make_unique<GuitarEngine>();
     GuitarEngine& eng = *engHolder;
     eng.init(InstrumentType::ElectricStrat, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     eng.setPickupSelector(ElectricPath::PickupSelector::MiddleNeck);
     PerformanceLayer perf;
     perf.init(hostFs);
@@ -317,6 +351,7 @@ void renderPercussive(const std::string& path, int hostFs) {
     auto engHolder = std::make_unique<GuitarEngine>();
     GuitarEngine& eng = *engHolder;
     eng.init(InstrumentType::AcousticDreadnought, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     PerformanceLayer perf;
     perf.init(hostFs);
     auto slap = [&](int s, int fret, PluckStyle st, double v) {
@@ -344,6 +379,7 @@ void renderLegatoMidiLine(const std::string& path, int hostFs) {
     auto engHolder = std::make_unique<GuitarEngine>();
     GuitarEngine& eng = *engHolder;
     eng.init(InstrumentType::ElectricLesPaulPAF, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     eng.setPickupSelector(ElectricPath::PickupSelector::Bridge);
     PerformanceLayer perf;
     perf.init(hostFs);
@@ -372,6 +408,7 @@ void renderStratHammerPull(const std::string& path, int hostFs) {
     auto engHolder = std::make_unique<GuitarEngine>();
     GuitarEngine& eng = *engHolder;
     eng.init(InstrumentType::ElectricStrat, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     eng.setPickupSelector(ElectricPath::PickupSelector::MiddleNeck);
     eng.setElectricKnobs(1.0, 0.9);
     PerformanceLayer perf;
@@ -433,6 +470,7 @@ void renderClassicalSlurs(const std::string& path, int hostFs) {
     auto engHolder = std::make_unique<GuitarEngine>();
     GuitarEngine& eng = *engHolder;
     eng.init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
+    eng.setHumanize(0.4);
     PerformanceLayer perf;
     perf.init(hostFs);
     auto pluck = [&](int s, int fret, double vel) {

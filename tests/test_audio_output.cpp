@@ -62,6 +62,14 @@ void testFrameRouting() {
     pg::audio::writeRoutedFrame(i32buf, 0, 2, pg::audio::SampleFormat::Int32,
                                 pg::audio::ChannelMode::StereoPair, 0, 0.5f, -0.5f);
     check(i32buf[0] > 1070000000 && i32buf[1] < -1070000000, "Int32 stereo half-scale mapping");
+
+    // packed 24-bit: the second frame starts at byte 6, little endian, sign extended
+    uint8_t b24[12] = {};
+    pg::audio::writeRoutedFrame(b24, 1, 2, pg::audio::SampleFormat::Int24,
+                                pg::audio::ChannelMode::StereoPair, 0, 1.0f, -0.5f);
+    const int32_t r24 = static_cast<int32_t>(static_cast<uint32_t>(b24[9] | (b24[10] << 8) | (b24[11] << 16)) << 8) >> 8;
+    check(b24[5] == 0 && b24[6] == 0xFF && b24[7] == 0xFF && b24[8] == 0x7F && std::abs(r24 + 4194304) <= 1,
+          "Int24 packed mapping");
 }
 
 void testSettingsPersistence() {

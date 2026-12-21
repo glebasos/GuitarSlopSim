@@ -1,5 +1,6 @@
 #pragma once
 
+#include "file_path.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -38,7 +39,7 @@ inline bool writeWav24(const std::string& path,
     const uint32_t dataBytes = static_cast<uint32_t>(numFrames) * blockAlign;
     const uint32_t riffSize = 36 + dataBytes;
 
-    std::ofstream f(path, std::ios::binary);
+    std::ofstream f(pathFromUtf8(path), std::ios::binary);
     if (!f) return false;
 
     auto writeU32 = [&](uint32_t v) {

@@ -7,7 +7,10 @@
 // Main thread only (allocates). Unknown keys are ignored and missing keys keep their defaults,
 // so older and newer files load both ways.
 
+#include "chord_library.h"
+#include "file_path.h"
 #include "guitar_engine.h"
+#include "output_stage.h"
 #include "performance_layer.h"
 
 #include <algorithm>
@@ -55,6 +58,18 @@ struct GuitarPreset {
     bool strumAlternate = true;
     int strumTriggerKey = 84;
     double outputGainDb = 0.0;
+    double touch = 0.5;                      // GuitarEngine::setTouch
+    double humanize = 0.4;                   // spread between strokes (GuitarEngine::setHumanize)
+    // output (OutputStage). hasOutput = false: a file without this section leaves the host's own
+    // output settings alone (a DAW track must not jump from Line Out to the amp)
+    bool hasOutput = false;
+    int electricOutput = 1;                  // ElectricOutput: 0 = Line Out (dry DI), 1 = built-in amp
+    double lineTrimDb = 0.0;
+    double ampGain = 0.30, ampBass = 0.5, ampMid = 0.5, ampTreble = 0.5;
+    double room = 0.25;
+    // chord pads and chord loop of the standalone app; hasChords = false leaves the app's own alone
+    bool hasChords = false;
+    ChordBook chords{};
     // deep build
     BuildOverrides build{};
 };
@@ -209,6 +224,50 @@ inline std::string escape(const std::string& s) {
 
 } // namespace json
 
+// ------------------------------------------------------------------------------- chord pads + loop
+inline std::string chordBookToJson(const ChordBook& b) {
+    std::ostringstream o;
+    o.precision(10);
+    o << "{\n    \"pads\": [";
+    for (int k = 0; k < ChordBook::kPads; ++k) {
+        o << (k ? ", [" : "[");
+        for (int s = 0; s < 6; ++s) o << (s ? ", " : "") << b.pads[k][s];
+        o << "]";
+    }
+    o << "],\n    \"steps\": [";
+    for (int k = 0; k < b.numSteps; ++k) o << (k ? ", " : "") << "[" << b.steps[k].pad << ", " << b.steps[k].beats << "]";
+    o << "],\n    \"tempo\": " << b.bpm << ",\n    \"swing\": " << b.swing << ",\n    \"level\": " << b.level
+      << ",\n    \"pattern\": " << b.pattern << ",\n    \"repeat\": " << (b.repeat ? "true" : "false") << "\n  }";
+    return o.str();
+}
+inline ChordBook chordBookFromJson(const json::Value& v) {
+    using K = json::Value::Kind;
+    ChordBook b;
+    auto num = [&](const char* k, double& d, double lo, double hi) {
+        const json::Value* x = v.get(k);
+        if (x && x->kind == K::Number && std::isfinite(x->num)) d = std::clamp(x->num, lo, hi);
+    };
+    auto integer = [](const json::Value& x, int lo, int hi, int def) {
+        return x.kind == K::Number && std::isfinite(x.num) ? static_cast<int>(std::lround(std::clamp(x.num, double(lo), double(hi)))) : def;
+    };
+    if (const json::Value* p = v.get("pads"); p && p->kind == K::Array)
+        for (size_t k = 0; k < p->arr.size() && k < b.pads.size(); ++k)
+            for (size_t s = 0; s < p->arr[k].arr.size() && s < 6; ++s) b.pads[k][s] = integer(p->arr[k].arr[s], -1, kMaxChordFret, -1);
+    if (const json::Value* p = v.get("steps"); p && p->kind == K::Array) {
+        b.numSteps = 0;
+        for (const json::Value& x : p->arr)
+            if (x.arr.size() >= 2) b.addStep(integer(x.arr[0], 0, ChordBook::kPads - 1, 0), integer(x.arr[1], 1, 16, 4));
+    }
+    num("tempo", b.bpm, 40.0, 240.0);
+    num("swing", b.swing, 0.0, 1.0);
+    num("level", b.level, 0.2, 1.0);
+    double pat = b.pattern;
+    num("pattern", pat, 0.0, 63.0); // the player and the control clamp it to the patterns they know
+    b.pattern = static_cast<int>(std::lround(pat));
+    if (const json::Value* r = v.get("repeat"); r && r->kind == K::Bool) b.repeat = r->b;
+    return b;
+}
+
 // ------------------------------------------------------------------------------- write / read
 inline std::string presetToJson(const GuitarPreset& p) {
     std::ostringstream o;
@@ -260,8 +319,20 @@ inline std::string presetToJson(const GuitarPreset& p) {
     num("strumMs", p.strumMs);
     flag("strumAlternate", p.strumAlternate);
     num("strumTriggerKey", p.strumTriggerKey);
+    num("touch", p.touch);
+    num("humanize", p.humanize);
     num("outputGainDb", p.outputGainDb, false);
     o << "  },\n";
+    o << "  \"output\": {\n";
+    num("electricOutput", p.electricOutput);
+    num("lineTrimDb", p.lineTrimDb);
+    num("ampGain", p.ampGain);
+    num("ampBass", p.ampBass);
+    num("ampMid", p.ampMid);
+    num("ampTreble", p.ampTreble);
+    num("room", p.room, false);
+    o << "  },\n";
+    if (p.hasChords) o << "  \"chords\": " << chordBookToJson(p.chords) << ",\n";
     const BuildOverrides& b = p.build;
     o << "  \"build\": {\n";
     o << "    \"_comment\": \"0 keeps the instrument's own value\",\n";
@@ -367,6 +438,22 @@ inline bool presetFromJson(const std::string& text, GuitarPreset& out, std::stri
     flag(te, "strumAlternate", p.strumAlternate);
     inum(te, "strumTriggerKey", p.strumTriggerKey, 36, 108);
     num(te, "outputGainDb", p.outputGainDb, -18.0, 18.0);
+    num(te, "touch", p.touch, 0.0, 1.0);
+    num(te, "humanize", p.humanize, 0.0, 1.0);
+
+    const json::Value* ou = root.get("output");
+    p.hasOutput = ou != nullptr;
+    if (const json::Value* ch = root.get("chords"); ch && ch->kind == json::Value::Kind::Object) {
+        p.hasChords = true;
+        p.chords = chordBookFromJson(*ch);
+    }
+    inum(ou, "electricOutput", p.electricOutput, 0, 1);
+    num(ou, "lineTrimDb", p.lineTrimDb, OutputStage::kMinTrimDb, OutputStage::kMaxTrimDb);
+    num(ou, "ampGain", p.ampGain, 0.0, 1.0);
+    num(ou, "ampBass", p.ampBass, 0.0, 1.0);
+    num(ou, "ampMid", p.ampMid, 0.0, 1.0);
+    num(ou, "ampTreble", p.ampTreble, 0.0, 1.0);
+    num(ou, "room", p.room, 0.0, 1.0);
 
     const json::Value* bu = root.get("build");
     BuildOverrides& b = p.build;
@@ -390,19 +477,28 @@ inline bool presetFromJson(const std::string& text, GuitarPreset& out, std::stri
 }
 
 inline bool savePresetFile(const std::string& path, const GuitarPreset& p, std::string* err = nullptr) {
-    std::ofstream f(path, std::ios::binary);
+    std::ofstream f(pathFromUtf8(path), std::ios::binary);
     if (!f) { if (err) *err = "cannot write " + path; return false; }
     f << presetToJson(p);
     return static_cast<bool>(f);
 }
 
 inline bool loadPresetFile(const std::string& path, GuitarPreset& out, std::string* err = nullptr) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(pathFromUtf8(path), std::ios::binary);
     if (!f) { if (err) *err = "cannot open " + path; return false; }
     std::ostringstream ss;
     ss << f.rdbuf();
     if (ss.str().size() > (1u << 20)) { if (err) *err = "file too large for a preset"; return false; }
     return presetFromJson(ss.str(), out, err);
+}
+
+// The preset's output section (the output stage must be init()ed)
+inline void applyPresetOutput(const GuitarPreset& p, OutputStage& out) {
+    out.setElectricOutput(static_cast<ElectricOutput>(p.electricOutput));
+    out.setLineTrimDb(p.lineTrimDb);
+    out.setAmp(p.ampGain, p.ampBass, p.ampMid, p.ampTreble);
+    out.setRoom(p.room);
+    out.setMasterDb(p.outputGainDb);
 }
 
 // Apply a preset to an engine + performance layer (main thread / init time: re-inits the engine
@@ -425,6 +521,8 @@ inline void applyPreset(const GuitarPreset& p, GuitarEngine& e, PerformanceLayer
     e.setElectricCableCapPf(p.cableCapPf);
     e.setElectricPoleOffsetY(1.0e-3 * p.poleOffsetMm);
     e.setSqueakLevel(p.squeak);
+    e.setTouch(p.touch);
+    e.setHumanize(p.humanize);
     e.setBodyOutputMode(static_cast<BodyOutputMode>(p.bodyOutput));
     if (p.irPath.empty()) e.bodyIrSlot().clear();
     else if (!e.loadBodyIr(p.irPath, irErr)) e.bodyIrSlot().clear();

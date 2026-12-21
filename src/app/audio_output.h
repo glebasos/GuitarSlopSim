@@ -217,20 +217,25 @@ inline AudioSettings loadAudioSettings(const std::filesystem::path& path = defau
 enum class SampleFormat : uint8_t {
     Float32,
     Int16,
+    Int24, // packed, 3 bytes per sample
     Int32
 };
+
+inline SampleFormat pcmFormat(int containerBits) {
+    return containerBits == 32 ? SampleFormat::Int32 : containerBits == 24 ? SampleFormat::Int24 : SampleFormat::Int16;
+}
 
 inline SampleFormat detectSampleFormat(const WAVEFORMATEX* pwfx) {
     if (!pwfx) return SampleFormat::Float32;
     if (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return SampleFormat::Float32;
     if (pwfx->wFormatTag == WAVE_FORMAT_PCM) {
-        return (pwfx->wBitsPerSample == 32) ? SampleFormat::Int32 : SampleFormat::Int16;
+        return pcmFormat(pwfx->wBitsPerSample);
     }
     if (pwfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && pwfx->cbSize >= 22) {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(pwfx);
         if (ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) return SampleFormat::Float32;
         if (ext->SubFormat == KSDATAFORMAT_SUBTYPE_PCM) {
-            return (pwfx->wBitsPerSample == 32) ? SampleFormat::Int32 : SampleFormat::Int16;
+            return pcmFormat(pwfx->wBitsPerSample);
         }
     }
     return SampleFormat::Float32;
@@ -271,6 +276,14 @@ inline void writeRoutedFrame(void* buffer,
             const double scaled = std::clamp(static_cast<double>(sampleForChannel(c)) * 2147483647.0,
                                              -2147483647.0, 2147483647.0);
             out[c] = static_cast<int32_t>(scaled);
+        }
+    } else if (fmt == SampleFormat::Int24) {
+        uint8_t* out = reinterpret_cast<uint8_t*>(buffer) + static_cast<size_t>(frameIdx) * static_cast<size_t>(nChannels) * 3;
+        for (int c = 0; c < nChannels; ++c) {
+            const int32_t v = static_cast<int32_t>(std::lround(static_cast<double>(sampleForChannel(c)) * 8388607.0));
+            out[3 * c] = static_cast<uint8_t>(v & 0xFF);
+            out[3 * c + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+            out[3 * c + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
         }
     } else {
         int16_t* out = reinterpret_cast<int16_t*>(buffer) + static_cast<size_t>(frameIdx) * static_cast<size_t>(nChannels);

@@ -147,8 +147,8 @@ int main() {
     const uint32_t nParams = params->count(plug);
     clap_note_port_info_t npi{};
     nPorts->get(plug, 0, true, &npi);
-    ok &= check("Extensions: 31 params (8 original + 10 technique + 7 physics/circuit + Action + 5 layout/strum/body), MPE note dialect",
-                nParams == 31 && (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0,
+    ok &= check("Extensions: 40 params (31 up to v0.5 + 9 output stage / touch / humanize), stereo out + mono DI port, MPE note dialect",
+                nParams == 40 && aPorts->count(plug, false) == 2 && (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0,
                 "params=" + std::to_string(nParams) + ", audioOut=" + std::to_string(aPorts->count(plug, false)) +
                     ", noteIn=" + std::to_string(nPorts->count(plug, true)));
     bool infoOk = true;
@@ -179,8 +179,8 @@ int main() {
         const bool rt = state->save(plug, &os) && state->load(plug, &is);
         uint32_t ver = 0;
         if (ms.data.size() >= 8) std::memcpy(&ver, ms.data.data() + 4, 4);
-        ok &= check("State v4 save/load round trip with partial reads (params + IR path + build JSON)",
-                    rt && ver == 4 && ms.data.size() > 12 + 8 * 31 + 8,
+        ok &= check("State v5 save/load round trip with partial reads (params + IR path + build JSON)",
+                    rt && ver == 5 && ms.data.size() > 12 + 8 * 40 + 8,
                     std::to_string(ms.data.size()) + " bytes");
     }
     // State: a v2 blob (26 params, no IR path) still loads; the 5 newer params keep their defaults
@@ -218,6 +218,9 @@ int main() {
         params->get_value(plug, 0, &inst);
         params->get_value(plug, 26, &fl);
         params->get_value(plug, 28, &st);
+        double om = -1;
+        params->get_value(plug, 31, &om); // no "output" section in this file
+        ok &= check("A preset without output settings leaves the plugin on Line Out", om == 0.0);
         const bool bad = pl && pl->from_location(plug, CLAP_PRESET_DISCOVERY_LOCATION_FILE, "build\\no_such_preset.json", nullptr);
         ok &= check("Preset-load: a JSON preset sets instrument, fretless and strum speed; a missing file is refused",
                     loaded && inst == 5.0 && fl == 1.0 && st == 40.0 && !bad);
@@ -271,8 +274,8 @@ int main() {
             clap_ostream_t os{&out, MemStream::write};
             state->save(plug, &os);
             uint32_t n = 0;
-            if (out.data.size() >= 16 + 8 * 31) std::memcpy(&n, out.data.data() + 12 + 8 * 31, 4);
-            return std::string(reinterpret_cast<const char*>(out.data.data() + 16 + 8 * 31), n);
+            if (out.data.size() >= 16 + 8 * 40) std::memcpy(&n, out.data.data() + 12 + 8 * 40, 4);
+            return std::string(reinterpret_cast<const char*>(out.data.data() + 16 + 8 * 40), n);
         };
         MemStream good = stateWithPath(wavPath);
         clap_istream_t isG{&good, MemStream::read};
@@ -341,6 +344,7 @@ int main() {
 
     for (int b = 0; b < 40; ++b) {
         EventList evs;
+        if (b == 0) evs.add(paramEv(32, 0.0)); // Line Out trim: the old states above loaded +12 dB
         if (b == 0) for (int key : {40, 47, 52, 56, 59, 64}) evs.add(note(CLAP_EVENT_NOTE_ON, key, 0.85));
         process(evs);
     }
@@ -480,6 +484,42 @@ int main() {
         }
         ok &= check("Strum mode via parameters (held chord + trigger keys) is finite and bounded",
                     allFinite && maxAbs > 0.001f && maxAbs <= 1.0f, "peak=" + std::to_string(maxAbs));
+    }
+
+    // Line Out port: the same dry signal whatever the main output plays; in Line Out mode at 0 dB
+    // the main output is that signal, untouched
+    {
+        std::vector<float> bufD(blk, 0.0f);
+        float* dPtr[1] = {bufD.data()};
+        clap_audio_buffer_t bufs[2] = {outBuf, {}};
+        bufs[1].data32 = dPtr;
+        bufs[1].channel_count = 1;
+        float diff = 0.0f, diffAmp = 0.0f, diPeak = 0.0f;
+        for (int b = 0; b < 120; ++b) {
+            EventList evs;
+            if (b == 0) { evs.add(paramEv(8, 0.0)); evs.add(paramEv(31, 0.0)); evs.add(paramEv(32, 0.0)); evs.add(paramEv(7, 0.0)); }
+            if (b == 60) evs.add(note(CLAP_EVENT_NOTE_ON, 45, 0.8));
+            if (b == 80) evs.add(paramEv(31, 1.0));
+            clap_input_events_t inEv{&evs, EventList::sz, EventList::get};
+            clap_output_events_t out{&outEv, OutEvents::push};
+            clap_process_t proc{};
+            proc.frames_count = blk;
+            proc.audio_outputs = bufs;
+            proc.audio_outputs_count = 2;
+            proc.in_events = &inEv;
+            proc.out_events = &out;
+            plug->process(plug, &proc);
+            for (uint32_t i = 0; i < blk; ++i) {
+                if (b >= 60 && b < 80) {
+                    diff = std::max({diff, std::abs(bufL[i] - bufD[i]), std::abs(bufR[i] - bufD[i])});
+                    diPeak = std::max(diPeak, std::abs(bufD[i]));
+                }
+                if (b >= 100) diffAmp = std::max(diffAmp, std::abs(bufL[i] - bufD[i]));
+            }
+        }
+        ok &= check("Line Out mode: main output equals the DI port exactly; Amp mode leaves the DI port dry",
+                    diff < 1e-7f && diPeak > 0.01f && diffAmp > 0.01f,
+                    "diff=" + std::to_string(diff) + ", DI peak=" + std::to_string(diPeak) + ", amp-DI=" + std::to_string(diffAmp));
     }
 
     plug->stop_processing(plug);

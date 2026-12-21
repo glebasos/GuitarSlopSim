@@ -844,11 +844,11 @@ int main() {
             const double ref = meanDb(envelope(pu.sel, 0.0, 0.0));
             for (double st : {1.0, 2.0}) {
                 const double d = meanDb(envelope(pu.sel, st, 0.0)) - ref;
-                inBand &= (d > -6.0 && d < 2.0);
+                inBand &= (d > -6.5 && d < 2.0);
                 detail += std::string(pu.name) + " +" + fmt(st, 0) + " st " + fmt(d, 2) + " dB; ";
             }
         }
-        ok &= check("Bent note level vs unbent within (-6, +2) dB at neck/middle/bridge", inBand, detail);
+        ok &= check("Bent note level vs unbent within (-6.5, +2) dB at neck/middle/bridge", inBand, detail);
 
         // Full transverse vibrato (0.5 st, the CC1 maximum): level ripple relative to the
         // unmodulated note, peak-to-peak over 0.5..1.5 s

@@ -82,7 +82,7 @@ inline void virtualMicPresetPositions(VirtualMicPreset preset, Vec3& outL, Vec3&
 //     - Dreadnought: Calibrated LF triplet (95.7 / 178.0 / 213.4 Hz, >25c/>20c chromatic
 //       detuning, low Q1~16, 3.1 st active-back spacing), ~2.2-2.5x lower bridge admittance
 //       (Carruth; Perry Ch. 8), suppressed bridge rocking, and ~300 Hz monopole-dipole crossover.
-//     - Upper statistical modes (0.9-6.2 kHz): calibrated directly to Perry's measured HF eta(f)
+//     - Upper statistical modes (0.9-11 kHz): calibrated directly to Perry's measured HF eta(f)
 //       roll-off (~0.06-0.08 in 600-2000 Hz, ~0.02-0.04 in 1500-2000 Hz, ~0.01-0.015 > 2 kHz).
 //  3. True 3D Virtual Microphones (micL_, micR_) synthesizing exact monopole + near-field reactive
 //     dipole (1/r * a) + far-field radiative dipole (1/c * da/dt via bandlimited bilinear diff).
@@ -505,22 +505,27 @@ public:
                     md.shape, sh, eta, dip, md.monoSign, md.dipDir, rock);
         }
 
-        // Statistical extension above the measured band (0.9-6.2 kHz, 47 modes):
-        // Calibrated directly to Perry (2015, Table 8.1, pp. 125-128, 140, 182):
-        //   eta(f) rolls off smoothly from ~0.065 near 950 Hz -> ~0.03 at 1.5 kHz ->
-        //   ~0.02 at 2 kHz -> ~0.011-0.015 across 3-6 kHz, with ~80-85% dipole power
-        //   and quasi-random 3D dipole orientations (destroying single-axis beaming above 600 Hz).
+        // Statistical extension above the measured band (0.9-11 kHz, 116 modes).
+        // Mobility: the measured modes above give a mean bridge conductance of ~5e-3 s/kg around
+        // 0.4-0.85 kHz (mean mass ~0.6 kg, ~85 Hz apart). The extension continues from that level
+        // (top + back plate + air modes stay about evenly spaced) and then rolls off above
+        // ~2.8 kHz, where the bridge's own mass takes over. (An earlier version was ~20 dB less
+        // mobile right above 900 Hz and stopped at 6 kHz, which left bass strings without attack.)
+        // Radiation: Perry (2015, Table 8.1, pp. 125-128, 140, 182): eta(f) rolls off smoothly from
+        // ~0.065 near 950 Hz to ~0.02 at 2 kHz and ~0.011-0.015 above, with ~80-85% dipole power
+        // and quasi-random 3D dipole orientations (destroying single-axis beaming above 600 Hz).
         uint64_t rng = 0x517CC1B727220A95ULL;
         auto nextRand01 = [&]() {
             rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
             return static_cast<double>((rng >> 33) & 0x7FFFFFFF) / 2147483647.0;
         };
-        const int nUpper = 47;
+        const int nUpper = 116;
         for (int i = 0; i < nUpper; ++i) {
             double frac = static_cast<double>(i) / static_cast<double>(nUpper - 1);
-            double f = (910.0 + 5200.0 * std::pow(frac, 1.25) + 45.0 * (nextRand01() - 0.5)) * freqScale;
-            double zeta = (0.006 + 0.012 * frac + 0.004 * nextRand01()) * dampScale;
-            double mass = (0.75 + 1.8 * frac + 0.6 * nextRand01()) * massScale;
+            double f = (910.0 + 9900.0 * std::pow(frac, 1.15) + 45.0 * (nextRand01() - 0.5)) * freqScale;
+            double zeta = (0.006 + 0.016 * frac + 0.004 * nextRand01()) * dampScale;
+            const double fm = f / 2800.0;
+            double mass = (0.40 + 0.25 * nextRand01()) * (1.0 + fm * fm) * massScale;
             double c0 = 2.0 * nextRand01() - 1.0, c1 = 2.0 * nextRand01() - 1.0, c2 = 2.0 * nextRand01() - 1.0;
             double sv[kStdStrings];
             for (int s = 0; s < kStdStrings; ++s) {

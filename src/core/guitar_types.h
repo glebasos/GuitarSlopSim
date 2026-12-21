@@ -94,11 +94,16 @@ struct StringParams {
     bool isNylon = false;
     bool fretless = false;       // no fret crowns: the board itself is the barrier (roadmap 2.2)
 
-    // Woodhouse (2004) / Debut & Antunes (2020) Eq. 49 3-parameter physical loss:
-    // zeta_m = 0.5 * (T0*(etaF + etaA/omega_m) + etaB*EI*p_m^2) / (T0 + EI*p_m^2)
-    double etaF = 1.8e-4;        // Internal viscoelastic friction
-    double etaA = 0.90;          // Air viscous drag (rad/s)
-    double etaB = 2.0e-3;        // Bending viscoelastic loss factor
+    // Woodhouse (2004) / Debut & Antunes (2020) Eq. 49 loss law with a physical air term:
+    // zeta_m = 0.5 * (T0*(etaF + etaAir(omega_m)) + etaB*EI*p_m^2) / (T0 + EI*p_m^2)
+    // etaAir is the viscous drag on a vibrating cylinder (airLossFactor below), so it follows
+    // from the string's diameter and mass instead of being a hand-set 1/omega constant.
+    // etaF / etaB are fitted to Wright (1996) Tables 6.1 and 6.2 (Q of strings on a rigid bar):
+    //   nylon B: 580..1920, wound classical A: 2390..5380, steel B: 2420 (mode 1), 5170 (mode 5).
+    double etaF = 0.7e-4;        // Internal / inter-winding friction (frequency independent)
+    double etaB = 2.0e-3;        // Bending viscoelastic loss factor (of EI)
+    double outerDiameter = 0.0;  // Outside diameter incl. winding (m); 0 = solid string (2 r_core)
+    double magneticArea = 0.0;   // Steel cross-section seen by a magnetic pickup (m^2); 0 = core only
 
     // FDTD 2-param fallback (auto-fitted from Woodhouse curve in calibrate())
     double sigma0 = 0.25;        // Frequency-independent loss (1/s)
@@ -126,6 +131,28 @@ struct StringParams {
     double fretSlip = 0.5;         // eta_slip: 1 = frictionless over fret/nut, 0 = pinned at the fret
     double windingPitch = 0.0;     // Helical wrap-wire pitch p_w (m); 0 = plain string (no squeak)
 
+    // Loss factor (1/Q) of air drag on the string at angular frequency w: Stokes' result as given
+    // by Fletcher & Rossing, eta = (rho_a/rho) (2 sqrt2 M + 1) / M^2 with M = (d/4) sqrt(w/nu),
+    // times the empirical (d[mm] + 0.2) correction for real strings (euphonics.org 5.4.5).
+    double airLossFactor(double w) const {
+        constexpr double rhoAir = 1.2, nuAir = 1.5e-5;
+        const double d = (outerDiameter > 0.0) ? outerDiameter : 2.0 * coreRadius;
+        const double rho = linearDensity / (0.25 * kPi * d * d); // effective density incl. voids
+        const double M = 0.25 * d * std::sqrt(std::max(1.0, w) / nuAir);
+        return (rhoAir / rho) * (2.8284271247461903 * M + 1.0) / (M * M) * (1.0e3 * d + 0.2);
+    }
+    // Damping ratio of the transverse mode with wavenumber p at tension T (shared by both solvers)
+    double modeZeta(double T, double p, double omega) const {
+        const double b = bendingStiffness * p * p;
+        return 0.5 * (T * (etaF + airLossFactor(omega)) + etaB * b) / (T + b);
+    }
+    // Pickup signal per unit velocity relative to a plain .017 G string: a thin steel cylinder
+    // magnetised across its axis carries a dipole moment proportional to its cross-section.
+    double magneticWeight() const {
+        const double a = (magneticArea > 0.0) ? magneticArea : kPi * coreRadius * coreRadius;
+        return a / 1.4644e-7;
+    }
+
     // Compute derived constants and exact tuning tension T0 = 4 * L^2 * f0^2 * mu
     // (accounting for fundamental inharmonicity shift so actual f1 == f0!)
     void calibrate() {
@@ -149,9 +176,7 @@ struct StringParams {
         auto woodhouseDecayRate = [&](int m) {
             double pm = m * kPi / length;
             double om = pm * std::sqrt((tension + bendingStiffness * pm * pm) / linearDensity);
-            double zeta = 0.5 * (tension * (etaF + etaA / om) + etaB * bendingStiffness * pm * pm)
-                        / (tension + bendingStiffness * pm * pm);
-            return zeta * om; // decay rate alpha_m (1/s)
+            return modeZeta(tension, pm, om) * om; // decay rate alpha_m (1/s)
         };
         double a1 = woodhouseDecayRate(1);
         double a10 = woodhouseDecayRate(10);
@@ -216,6 +241,16 @@ struct StringParams {
     }
 };
 
+// Ferromagnetic cross-section of a wound electric string: the steel core plus the nickel-steel
+// wrap. The wrap's turns are separate rings with a much weaker transverse moment, so only
+// kWrapMagnetic of its (90% filled) area counts. Hand-set: it puts the open-string DI balance
+// at about 0 / -2.5 / -4.5 / -1 / -3.5 / -6 dB (E A D G B E) for equal pick force, close to what
+// flat-pole single coils do. Phosphor-bronze wraps are not magnetic at all.
+inline double woundMagneticArea(double outerDia, double coreDia) {
+    constexpr double kWrapMagnetic = 0.35, kFill = 0.90;
+    return 0.25 * kPi * (coreDia * coreDia + kWrapMagnetic * kFill * (outerDia * outerDia - coreDia * coreDia));
+}
+
 inline double midiToHz(int midiNote) {
     return 440.0 * std::pow(2.0, (midiNote - 69) / 12.0);
 }
@@ -247,9 +282,10 @@ inline std::array<StringParams, kStdStrings> makeElectricSteelSet() {
         s.coreRadius = 0.5e-3 * specs[i].coreDiaMm;
         s.isWound = specs[i].wound;
         s.isNylon = false;
-        s.etaF = specs[i].wound ? 2.4e-4 : 1.5e-4;
-        s.etaA = 0.85;
+        s.etaF = specs[i].wound ? 1.5e-4 : 0.7e-4;
         s.etaB = specs[i].wound ? 3.5e-3 : 1.8e-3;
+        s.outerDiameter = 1.0e-3 * (specs[i].coreDiaMm + 2.0 * specs[i].wrapMm);
+        s.magneticArea = woundMagneticArea(s.outerDiameter, 1.0e-3 * specs[i].coreDiaMm);
         s.actionAt12th = 2.0e-3 - 0.08e-3 * i;
         s.nutAction = 0.45e-3;
         s.breakAngleRad = 0.35; // ~20 deg electric saddle
@@ -289,9 +325,9 @@ inline std::array<StringParams, kStdStrings> makeAcousticSteelSet() {
         s.coreRadius = 0.5e-3 * specs[i].coreDiaMm;
         s.isWound = specs[i].wound;
         s.isNylon = false;
-        s.etaF = specs[i].wound ? 2.8e-4 : 1.7e-4;
-        s.etaA = 0.95;
+        s.etaF = specs[i].wound ? 1.7e-4 : 0.7e-4;
         s.etaB = specs[i].wound ? 4.0e-3 : 2.0e-3;
+        s.outerDiameter = outerInch[i] * 25.4e-3;
         s.actionAt12th = 2.6e-3 - 0.12e-3 * i;
         s.nutAction = 0.55e-3;
         s.breakAngleRad = 0.56; // ~32 deg acoustic saddle
@@ -337,10 +373,12 @@ inline std::array<StringParams, kStdStrings> makeClassicalNylonSet() {
         s.bendingStiffness = specs[i].ei;
         s.isWound = specs[i].wound;
         s.isNylon = true;
-        // Higher viscoelastic loss than steel (especially in bending)
-        s.etaF = specs[i].wound ? 1.1e-3 : 1.5e-3;
-        s.etaA = 1.35;
-        s.etaB = specs[i].wound ? 1.4e-2 : 2.2e-2;
+        // Least-squares fit to the 12 measured modes per string of Wright (1996) Table 6.2, with
+        // the air term above: rms factor 1.23 (nylon B) and 1.19 (wound A). The light, thick
+        // treble strings lose most of their energy to the air, not inside the nylon.
+        s.etaF = 2.0e-5;
+        s.etaB = specs[i].wound ? 3.2e-2 : 1.5e-2;
+        s.outerDiameter = 1.0e-3 * specs[i].diaMm;
         s.actionAt12th = 3.5e-3 - 0.15e-3 * i;
         s.nutAction = 0.65e-3;
         s.breakAngleRad = 0.52; // ~30 deg classical tie-block saddle
@@ -392,8 +430,9 @@ inline StringParams makeSteelString(const StringSpec& sp, double scaleM, double 
     s.coreRadius = 0.5 * 25.4e-3 * (sp.wound ? sp.coreInch : sp.gaugeInch);
     s.isWound = sp.wound;
     s.isNylon = false;
-    s.etaF = sp.wound ? (acoustic ? 2.8e-4 : 2.4e-4) : (acoustic ? 1.7e-4 : 1.5e-4);
-    s.etaA = acoustic ? 0.95 : 0.85;
+    s.etaF = sp.wound ? (acoustic ? 1.7e-4 : 1.5e-4) : 0.7e-4;
+    s.outerDiameter = sp.gaugeInch * 25.4e-3;
+    if (!acoustic) s.magneticArea = sp.wound ? woundMagneticArea(s.outerDiameter, sp.coreInch * 25.4e-3) : 0.0;
     s.etaB = sp.wound ? (acoustic ? 4.0e-3 : 3.5e-3) : (acoustic ? 2.0e-3 : 1.8e-3);
     s.actionAt12th = action12;
     s.nutAction = nutAction;
@@ -450,8 +489,8 @@ inline StringLayout makeBassLayout(int numStrings) {
         const auto& sp = k5[first + i];
         StringParams s = makeSteelString(sp, 0.8636 + kSetback[first + i], kAction12[first + i], 0.60e-3, false, 0.0, 3.1);
         s.saddleSetback = kSetback[first + i];
-        s.etaF = 3.0e-4;       // heavier nickel wrap: a little more internal friction
-        s.etaA = 0.70;         // relatively less air drag on the thick strings
+        s.etaF = 3.0e-4;       // multi-layer wrap: more inter-winding friction (dominant on bass, cf.
+                               // Pate et al. 2014 Sec. III.D)
         s.etaB = 5.0e-3;
         s.fretboardRadius = 0.3048;
         s.tailLength = 0.05;

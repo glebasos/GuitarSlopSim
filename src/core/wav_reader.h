@@ -3,6 +3,7 @@
 // WAV reader (RIFF/WAVE: PCM 8/16/24/32-bit, IEEE float 32/64, WAVE_FORMAT_EXTENSIBLE) and an
 // offline windowed-sinc resampler. Both allocate: main thread / offline tools only.
 
+#include "file_path.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -21,7 +22,7 @@ struct WavData {
 
 inline bool readWav(const std::string& path, WavData& out, std::string* err = nullptr) {
     auto fail = [&](const char* m) { if (err) *err = m; return false; };
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(pathFromUtf8(path), std::ios::binary);
     if (!f) return fail("cannot open file");
     std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (buf.size() < 12 || std::memcmp(buf.data(), "RIFF", 4) != 0 || std::memcmp(buf.data() + 8, "WAVE", 4) != 0)

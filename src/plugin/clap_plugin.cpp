@@ -53,7 +53,17 @@ enum ParamId : clap_id {
     kParamStrumMs       = 28,
     kParamStrumAlt      = 29,
     kParamStrumKey      = 30,
-    kNumParams          = 31
+    // v0.6: line out / amp / room (OutputStage) and stroke spread
+    kParamElecOutput    = 31,
+    kParamLineTrim      = 32,
+    kParamAmpGain       = 33,
+    kParamAmpBass       = 34,
+    kParamAmpMid        = 35,
+    kParamAmpTreble     = 36,
+    kParamRoom          = 37,
+    kParamHumanize      = 38,
+    kParamTouch         = 39,
+    kNumParams          = 40
 };
 constexpr int kNumLegacyParams = 8; // v0.1 state blob: 8 raw doubles, no header
 
@@ -94,11 +104,20 @@ constexpr ParamDef kParamDefs[kNumParams] = {
     {"Strum Speed (ms)",      2.0, 120.0, 22.0,  false},
     {"Strum Alternate",       0.0,   1.0,  1.0,  true},
     {"Strum Trigger Key",    36.0, 108.0, 84.0,  true},
+    {"Electric Output",       0.0,   1.0,  0.0,  true},   // in a DAW the amp sim comes after us
+    {"Line Out Trim (dB)",  pg::OutputStage::kMinTrimDb, pg::OutputStage::kMaxTrimDb, 0.0, false},
+    {"Amp Gain",              0.0,   1.0,  0.30, false},
+    {"Amp Bass",              0.0,   1.0,  0.5,  false},
+    {"Amp Mid",               0.0,   1.0,  0.5,  false},
+    {"Amp Treble",            0.0,   1.0,  0.5,  false},
+    {"Room",                  0.0,   1.0,  0.25, false},
+    {"Humanize",              0.0,   1.0,  0.4,  false},
+    {"Touch",                 0.0,   1.0,  0.5,  false},   // soft .. firm picking attack
 };
 constexpr double kRadiusM[5] = {0.0 /* instrument */, 0.1842, 0.2413, 0.3048, 0.4064};
 
 constexpr uint32_t kStateMagic = 0x31534750; // "PGS1"
-constexpr uint32_t kStateVersion = 4; // v3 = v2 + IR path; v4 = v3 + build/tuning JSON
+constexpr uint32_t kStateVersion = 5; // v3 = v2 + IR path; v4 = v3 + build/tuning JSON; v5 = output stage params
 constexpr size_t kMaxBuildJson = 16384;
 constexpr size_t kMaxIrPath = 4096;
 
@@ -142,6 +161,7 @@ struct PluginInstance {
 
     pg::GuitarEngine engine;
     pg::PerformanceLayer perf;
+    pg::OutputStage output;
 
     PluginInstance() {
         for (int i = 0; i < kNumParams; ++i) { params[i].store(kParamDefs[i].defV); applied[i] = -1e9; }
@@ -219,6 +239,16 @@ struct PluginInstance {
             engine.setBodyOutputMode(static_cast<pg::BodyOutputMode>(roundIdx(p(kParamBodyOutput), 0, 1)));
         if (changed(kParamStrumMs, p(kParamStrumMs), 1e-3)) perf.setStrumSpeedMs(p(kParamStrumMs));
         if (changed(kParamStrumAlt, p(kParamStrumAlt))) perf.setStrumAlternate(roundIdx(p(kParamStrumAlt), 0, 1) != 0);
+        if (changed(kParamElecOutput, p(kParamElecOutput)))
+            output.setElectricOutput(static_cast<pg::ElectricOutput>(roundIdx(p(kParamElecOutput), 0, 1)));
+        if (changed(kParamLineTrim, p(kParamLineTrim), 1e-4)) output.setLineTrimDb(p(kParamLineTrim));
+        if (changed(kParamGainDb, p(kParamGainDb), 1e-4)) output.setMasterDb(p(kParamGainDb));
+        const bool ampG = changed(kParamAmpGain, p(kParamAmpGain), 1e-4), ampB = changed(kParamAmpBass, p(kParamAmpBass), 1e-4);
+        const bool ampM = changed(kParamAmpMid, p(kParamAmpMid), 1e-4), ampT = changed(kParamAmpTreble, p(kParamAmpTreble), 1e-4);
+        if (ampG || ampB || ampM || ampT) output.setAmp(p(kParamAmpGain), p(kParamAmpBass), p(kParamAmpMid), p(kParamAmpTreble));
+        if (changed(kParamRoom, p(kParamRoom), 1e-4)) output.setRoom(p(kParamRoom));
+        if (changed(kParamHumanize, p(kParamHumanize), 1e-4)) engine.setHumanize(p(kParamHumanize));
+        if (changed(kParamTouch, p(kParamTouch), 1e-4)) engine.setTouch(p(kParamTouch));
         if (changed(kParamStrumKey, p(kParamStrumKey))) perf.setStrumTriggerKey(roundIdx(p(kParamStrumKey), 36, 108));
     }
 
@@ -342,18 +372,26 @@ static const clap_plugin_descriptor_t kDescriptor = {
     "https://github.com/physicalguitar",
     "",
     "",
-    "0.2.0",
-    "First-principles physical guitar simulator (Acoustic/Classical + Clean Electric)",
+    "0.6.0",
+    "First-principles physical guitar simulator (acoustic, classical, electric and bass; dry line out for amp sims)",
     kFeatures
 };
 
 // ---- Audio Ports Extension ----
 static uint32_t CLAP_ABI audioPortsCount(const clap_plugin_t*, bool isInput) {
-    return isInput ? 0 : 1;
+    return isInput ? 0 : 2;
 }
 static bool CLAP_ABI audioPortsGet(const clap_plugin_t*, uint32_t index, bool isInput, clap_audio_port_info_t* info) {
-    if (isInput || index != 0) return false;
+    if (isInput || index > 1) return false;
     std::memset(info, 0, sizeof(*info));
+    if (index == 1) { // always dry, whatever the main output plays
+        info->id = 1;
+        std::snprintf(info->name, sizeof(info->name), "Line Out (DI)");
+        info->channel_count = 1;
+        info->port_type = CLAP_PORT_MONO;
+        info->in_place_pair = CLAP_INVALID_ID;
+        return true;
+    }
     info->id = 0;
     std::snprintf(info->name, sizeof(info->name), "Main Stereo Out");
     info->flags = CLAP_AUDIO_PORT_IS_MAIN;
@@ -390,7 +428,9 @@ static bool CLAP_ABI paramsGetInfo(const clap_plugin_t*, uint32_t idx, clap_para
     info->flags = CLAP_PARAM_IS_AUTOMATABLE | (d.stepped ? CLAP_PARAM_IS_STEPPED : 0u);
     std::snprintf(info->name, sizeof(info->name), "%s", d.name);
     std::snprintf(info->module, sizeof(info->module), "%s",
-                  idx >= kParamStrumMs ? "Techniques"
+                  idx == kParamHumanize || idx == kParamTouch ? "Techniques"
+                  : idx >= kParamElecOutput ? "Output"
+                  : idx >= kParamStrumMs ? "Techniques"
                   : (idx == kParamAction || idx == kParamFretless || idx == kParamBodyOutput) ? "Instrument"
                   : idx >= kParamMicPreset ? "Physics" : (idx >= kParamPlayMode ? "Techniques" : "Instrument"));
     info->min_value = d.minV;
@@ -442,6 +482,8 @@ static bool CLAP_ABI paramsValueToText(const clap_plugin_t*, clap_id id, double 
         return true;
     }
     case kParamHarmonicQ: std::snprintf(buf, cap, "q = %d", roundIdx(val, 2, 7)); return true;
+    case kParamElecOutput: std::snprintf(buf, cap, "%s", roundIdx(val, 0, 1) ? "Amp" : "Line Out (DI)"); return true;
+    case kParamLineTrim:
     case kParamGainDb: std::snprintf(buf, cap, "%+.1f dB", val); return true;
     case kParamPalmDistMm: std::snprintf(buf, cap, "%.1f mm", val); return true;
     case kParamHarmOffMm: std::snprintf(buf, cap, "%+.2f mm", val); return true;
@@ -491,6 +533,9 @@ static const clap_plugin_params_t kParamsExt = {
 };
 
 // ---- State Extension ----
+// v5 layout: v4 with the output-stage parameters. A project saved before them had a dry direct
+//            electric output at about 12 dB above today's line level, no room and no stroke spread:
+//            stateLoad restores that instead of the new defaults.
 // v3 layout: uint32 magic "PGS1", uint32 version, uint32 count, count x double,
 //            uint32 n, n bytes UTF-8 body IR path (the IR itself is not embedded: user-supplied).
 // v2 layout: the same without the IR path. v1 (0.1.0) layout: 8 raw doubles.
@@ -575,6 +620,12 @@ static bool CLAP_ABI stateLoad(const clap_plugin_t* p, const clap_istream_t* str
         }
         inst->params[i].store(v);
     }
+    if (count <= kParamElecOutput) {
+        inst->params[kParamElecOutput].store(0.0);
+        inst->params[kParamLineTrim].store(12.0);
+        inst->params[kParamRoom].store(0.0);
+        inst->params[kParamHumanize].store(0.0);
+    }
     // state load runs on the main thread: (re)load the user's IR here. A missing file just leaves
     // the slot empty (Body Output = Piezo + IR then falls back to modal radiation).
     PluginInstance::Build bd{};
@@ -643,6 +694,17 @@ static bool applyPresetToPlugin(PluginInstance* inst, const pg::GuitarPreset& pr
     set(kParamStrumMs, pr.strumMs);
     set(kParamStrumAlt, pr.strumAlternate ? 1.0 : 0.0);
     set(kParamStrumKey, pr.strumTriggerKey);
+    if (pr.hasOutput) {
+        set(kParamElecOutput, pr.electricOutput);
+        set(kParamLineTrim, pr.lineTrimDb);
+        set(kParamAmpGain, pr.ampGain);
+        set(kParamAmpBass, pr.ampBass);
+        set(kParamAmpMid, pr.ampMid);
+        set(kParamAmpTreble, pr.ampTreble);
+        set(kParamRoom, pr.room);
+    }
+    set(kParamHumanize, pr.humanize);
+    set(kParamTouch, pr.touch);
     PluginInstance::Build bd{};
     bd.b = pr.build;
     bd.tuning = pr.tuning;
@@ -674,6 +736,7 @@ static bool CLAP_ABI pluginActivate(const clap_plugin_t* p, double sampleRate, u
     inst->appliedInstrument = -1;
     inst->resetMidiState();
     inst->syncParamsToEngine();
+    inst->output.init(inst->sampleRate); // after the sync: starts at the saved settings, no glide
     inst->engine.prepareBodyIrForRate(); // main thread: re-prepare a loaded IR for the new rate
     inst->engine.bodyIrSlot().collect();
     inst->active = true;
@@ -688,6 +751,7 @@ static void CLAP_ABI pluginReset(const clap_plugin_t* p) {
     auto* inst = static_cast<PluginInstance*>(p->plugin_data);
     inst->engine.reset();
     inst->perf.reset();
+    inst->output.reset();
 }
 
 static clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* p, const clap_process_t* proc) {
@@ -698,13 +762,13 @@ static clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* p, const 
 
     float* outL = proc->audio_outputs[0].data32[0];
     float* outR = (proc->audio_outputs[0].channel_count > 1) ? proc->audio_outputs[0].data32[1] : outL;
+    const auto* diPort = (proc->audio_outputs_count > 1 && proc->audio_outputs[1].data32 && proc->audio_outputs[1].channel_count > 0)
+                             ? &proc->audio_outputs[1] : nullptr;
     const uint32_t nFrames = proc->frames_count;
     const uint32_t nEv = proc->in_events ? proc->in_events->size(proc->in_events) : 0;
     uint32_t evIdx = 0;
 
     inst->syncParamsToEngine();
-    const double gainLin = std::pow(10.0, inst->params[kParamGainDb].load() / 20.0) *
-                           (inst->engine.isElectric() ? 0.28 : 0.0022);
 
     for (uint32_t f = 0; f < nFrames; ++f) {
         while (evIdx < nEv) {
@@ -720,14 +784,18 @@ static clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* p, const 
         inst->engine.stepHostSample(l, r);
         if (!std::isfinite(l) || !std::isfinite(r) || std::abs(l) > 1e6 || std::abs(r) > 1e6) {
             inst->engine.reset();
+            inst->output.reset();
             l = r = 0.0;
         }
 
-        // Soft studio safety ceiling (never hard-clips)
-        const double sL = std::tanh(l * gainLin);
-        const double sR = std::tanh(r * gainLin);
+        double sL = 0.0, sR = 0.0;
+        inst->output.process(inst->engine, l, r, sL, sR);
         outL[f] = static_cast<float>(std::isfinite(sL) ? sL : 0.0);
         if (outR != outL) outR[f] = static_cast<float>(std::isfinite(sR) ? sR : 0.0);
+        if (diPort) {
+            const float d = static_cast<float>(std::isfinite(inst->output.di()) ? inst->output.di() : 0.0);
+            for (uint32_t c = 0; c < diPort->channel_count; ++c) diPort->data32[c][f] = d;
+        }
     }
     inst->pushModeNotify(proc->out_events);
 

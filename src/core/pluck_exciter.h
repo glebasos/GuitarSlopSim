@@ -18,8 +18,10 @@ enum class PluckStyle {
 
 struct PluckEvent {
     double posNorm = 0.80;      // beta = x_p / L (0.80 = near soundhole/neck; 0.90 = near bridge)
-    double forceN = 2.5;        // Peak plucking force (N), ~0.4 (pp) to ~7.5 (ff)
-    double angleRad = 0.55;     // Angle from vertical normal (0=pure V, pi/2=pure H)
+    double forceN = 2.5;        // Peak plucking force (N), ~0.4 (pp) to ~5 (ff)
+    // Pull direction from the top's normal (0 = pure V, pi/2 = pure H). A pick or finger pulls the
+    // string mostly ACROSS the strings (~55-65 deg); steeper pulls throw it into the frets.
+    double angleRad = 1.0;
     double widthM = 3.0e-3;     // Spatial contact half-width w_p (m)
     double attackSec = 4.5e-3;  // Stick/loading phase duration (s)
     double releaseSec = 0.55e-3;// Slip/release duration tau_r (s)
@@ -33,40 +35,49 @@ inline PluckEvent makePluckPreset(PluckStyle style, double velocity01,
     PluckEvent e;
     e.posNorm = std::clamp(posNorm, 0.08, 0.96);
     double v = std::clamp(velocity01, 0.05, 1.0);
-    // Nonlinear musical force curve (0.4 N .. 7.0 N)
-    e.forceN = 0.4 + 6.6 * v * v;
+    // Playing-force curve: 0.6 N (v 0.2), 1.8 N (0.6), 3.2 N (0.8), 5.2 N (1.0). Normal playing
+    // (v <= 0.8) rings clear of the frets at the preset action; only a hard dig-in slaps them.
+    e.forceN = 0.3 + 1.2 * v + 3.7 * v * v * v;
+    // Digging in also turns the stroke toward the top (up to ~10 deg at full velocity)
+    const double dig = 0.18 * std::max(0.0, v - 0.85) / 0.15;
     e.downstroke = downstroke;
 
+    // Release times: the string slides off a pick edge in 0.1-0.5 ms and off a fingertip in about
+    // 1 ms, faster when played harder: the pick, not the frets, sets the brightness. Below
+    // ~0.28 ms the medium pick only adds 4-10 kHz click to the attack, not brightness to the ring.
     switch (style) {
     case PluckStyle::StiffPick:
-        e.widthM = 2.2e-3;
+        e.widthM = 1.5e-3;
         e.attackSec = 3.0e-3 - 1.2e-3 * v;
-        e.releaseSec = 0.32e-3 - 0.10e-3 * v;
-        e.angleRad = downstroke ? 0.52 : 0.72;
+        e.releaseSec = 0.26e-3 - 0.14e-3 * v;
+        e.angleRad = downstroke ? 0.98 : 1.12;
         e.contactDamp = 5.0;
         e.scrapeLevel = 0.025 * v;
+        e.angleRad -= dig;
         break;
     case PluckStyle::MediumPick:
-        e.widthM = 3.2e-3;
+        e.widthM = 2.2e-3;
         e.attackSec = 4.2e-3 - 1.5e-3 * v;
-        e.releaseSec = 0.55e-3 - 0.15e-3 * v;
-        e.angleRad = downstroke ? 0.48 : 0.68;
+        e.releaseSec = 0.48e-3 - 0.20e-3 * v;
+        e.angleRad = downstroke ? 1.00 : 1.14;
         e.contactDamp = 4.0;
         e.scrapeLevel = 0.018 * v;
+        e.angleRad -= dig;
         break;
     case PluckStyle::FingerNail:
-        e.widthM = 4.5e-3;
+        e.widthM = 3.5e-3;
         e.attackSec = 6.0e-3 - 2.0e-3 * v;
-        e.releaseSec = 0.75e-3 - 0.20e-3 * v;
-        e.angleRad = 0.42; // classical rest/free stroke drives vertical strongly
+        e.releaseSec = 0.66e-3 - 0.26e-3 * v;
+        e.angleRad = 0.85; // free stroke: the fingertip also presses the string toward the top
         e.contactDamp = 6.5;
         e.scrapeLevel = 0.012 * v;
+        e.angleRad -= dig;
         break;
     case PluckStyle::FingerFlesh:
         e.widthM = 6.5e-3;
         e.attackSec = 7.5e-3 - 2.0e-3 * v;
-        e.releaseSec = 1.8e-3 - 0.4e-3 * v;
-        e.angleRad = 0.62;
+        e.releaseSec = 1.5e-3 - 0.5e-3 * v;
+        e.angleRad = 0.95;
         e.contactDamp = 9.0;
         e.scrapeLevel = 0.005 * v;
         break;

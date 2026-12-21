@@ -1066,7 +1066,11 @@ private:
             n.accent = (a & 0x08) != 0;
         }
         if (const XmlNode* tr2 = nn.child("Trill")) {
-            n.trillFret = toInt(tr2->text, -1);
+            // GPIF stores the trill note as a MIDI pitch (GP3-5 store a fret): convert it,
+            // falling back to a fret for files that hold a small fret number instead
+            const int v = toInt(tr2->text, -1);
+            const int open = (n.string >= 1 && n.string <= tr.stringCount()) ? tr.tuning[n.string - 1] : 0;
+            n.trillFret = (v - open >= 0 && v - open <= 30) ? v - open : (v >= 0 && v <= 30) ? v : -1;
             n.trillTicks = 120;
         }
         return n;

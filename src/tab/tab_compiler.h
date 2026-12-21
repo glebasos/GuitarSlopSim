@@ -565,6 +565,10 @@ private:
                     gi.t0 = t0 - gd; gi.t1 = t0; gi.len = gd;
                     gi.s = gS; gi.fret = gF; gi.tabRow = n.string - 1; gi.tabFret = g.fret;
                     gi.n = &g; gi.b = &b; gi.vel = velocityOf(g) * 0.85f; gi.down = down;
+                    // resolveStrings links on the instance, not the note: a hammer / slide
+                    // transition must reach it or the main note is picked a second time
+                    gi.hammerOut = g.hammer;
+                    gi.slideOut = g.slideOut;
                     insts_.push_back(std::move(gi));
                 }
             }
@@ -603,10 +607,12 @@ private:
     }
 
     static float velocityOf(const Note& n) {
-        float v = 0.06f + 0.86f * std::clamp(n.velocity, 1, 127) / 127.0f;
+        // Forte (95, what most tabs leave everywhere) is relaxed playing, 0.58; accents and fff
+        // have room above it before the strings start to slap
+        float v = 0.05f + 0.71f * std::clamp(n.velocity, 1, 127) / 127.0f;
         if (n.ghost) v *= 0.55f;
-        if (n.accent) v *= 1.12f;
-        if (n.heavyAccent) v *= 1.25f;
+        if (n.accent) v *= 1.18f;
+        if (n.heavyAccent) v *= 1.35f;
         return std::clamp(v, 0.08f, 1.0f);
     }
 

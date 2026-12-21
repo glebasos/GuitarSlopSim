@@ -173,6 +173,63 @@ int main() {
         expect(std::abs(player.speed() - 0.70) < 1e-6, "speed stepped to 70% after 2 passes");
     }
 
+    // 4. Legato scheduling: the destination of a hammer-on / pull-off / legato slide, plain or
+    //    from a GP3-5 grace note, must not be picked again
+    {
+        auto legatoSong = [](bool grace, GraceTransition gt, int fromFret, int toFret) {
+            Song s;
+            s.tempo = 120.0;
+            Track tr;
+            tr.name = "Guitar";
+            tr.tuning = {64, 59, 55, 50, 45, 40};
+            s.masterBars.push_back(MasterBar{});
+            Bar bar;
+            std::vector<Beat> v;
+            auto beat = [&](int start, int dur, int fret, bool hammer) {
+                Beat b;
+                b.startTick = start;
+                b.durationTicks = dur;
+                Note n;
+                n.string = 3; // G
+                n.fret = fret;
+                n.hammer = hammer;
+                b.notes.push_back(n);
+                v.push_back(b);
+                return &v.back().notes.back();
+            };
+            if (grace) {
+                Note* n = beat(kTicksPerQuarter, kTicksPerQuarter, toFret, false);
+                n->graceFret = fromFret;
+                n->graceTicks = 120;
+                n->graceTransition = gt;
+            } else {
+                beat(0, kTicksPerQuarter / 2, fromFret, true);
+                beat(kTicksPerQuarter / 2, kTicksPerQuarter / 2, toFret, false);
+            }
+            bar.voices.push_back(std::move(v));
+            tr.bars.push_back(std::move(bar));
+            s.tracks.push_back(std::move(tr));
+            return s;
+        };
+        // picks and legato moves on the G string (engine course 3) from 1 ms before `t` on
+        auto count = [](const CompiledTab& c, double t, Op op) {
+            int k = 0;
+            for (const auto& a : c.actions) if (a.s == 3 && a.op == op && a.t >= t - 0.001) ++k;
+            return k;
+        };
+        const double t8 = 0.25, tMain = 0.5;
+        const CompiledTab h = TabCompiler::compile(legatoSong(false, GraceTransition::None, 5, 7), 0);
+        expect(count(h, t8, Op::Pluck) == 0 && count(h, t8, Op::Hammer) == 1, "5h7: hammered, not picked");
+        const CompiledTab p = TabCompiler::compile(legatoSong(false, GraceTransition::None, 7, 5), 0);
+        expect(count(p, t8, Op::Pluck) == 0 && count(p, t8, Op::Hammer) == 1, "7p5: pulled off, not picked");
+        const CompiledTab gh = TabCompiler::compile(legatoSong(true, GraceTransition::Hammer, 5, 7), 0);
+        expect(count(gh, tMain, Op::Pluck) == 0 && count(gh, tMain, Op::Hammer) == 1, "grace 5 -hammer-> 7: main note not picked");
+        const CompiledTab gs = TabCompiler::compile(legatoSong(true, GraceTransition::Slide, 5, 7), 0);
+        expect(count(gs, tMain, Op::Pluck) == 0 && count(gs, tMain - 0.05, Op::SlideTo) == 1, "grace 5 -slide-> 7: main note slid into, not picked");
+        const CompiledTab gn = TabCompiler::compile(legatoSong(true, GraceTransition::None, 5, 7), 0);
+        expect(count(gn, tMain, Op::Pluck) == 1, "grace without transition: main note picked");
+    }
+
     if (gFailures > 0) {
         std::fprintf(stderr, "\n%d test(s) failed.\n", gFailures);
         return 1;

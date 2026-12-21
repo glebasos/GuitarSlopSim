@@ -162,6 +162,28 @@ public:
         resetNeckState();
     }
 
+    // Add the static deflection of a string held at height h at x to the vertical displacement
+    // (velocity untouched): q_m = R phi_m(x) / (T p_m^2 + EI p_m^4), R the holding force. Using
+    // the stiff-string shape, not the ideal triangle, leaves no high-mode residue to ring.
+    void shiftRestShape(double x, double h) {
+        if (h == 0.0 || x <= 0.0 || x >= L_) return;
+        fillPhi(x, extra_);
+        double comp = 0.0, slopeSq = 0.0;
+        for (int m = 0; m < Nm_; ++m) {
+            const double phi = extra_[m];
+            extra_[m] = phi / (pWaveSq_[m] * (effectiveTension_ + p_.bendingStiffness * pWaveSq_[m]));
+            comp += phi * extra_[m];
+            slopeSq += pWaveSq_[m] * extra_[m] * extra_[m];
+        }
+        const double R = h / comp;
+        msimd::axpy(q_[0].data(), R, extra_.data(), Np_);
+        msimd::axpy(qPrev_[0].data(), R, extra_.data(), Np_);
+        // Its share on the saddle, including the tension the stretch itself adds
+        const double dT = cfg_.enableNonlinearity
+            ? std::max(0.0, p_.axialStiffness - effectiveTension_) / L_ * 0.5 * R * R * slopeSq : 0.0;
+        art_.addPreload(R * x / L_ * (1.0 + dT / effectiveTension_));
+    }
+
     // Configure optional 3-mode cantilevered neck flexural mobility at the stopping fret
     // (Fleischer & Zwicker 1998/1999; Pate et al. 2014). Allocation-free.
     void setNeckMobility(const NeckMobilitySpec& spec) {
@@ -252,6 +274,11 @@ public:
         //    and the control-rate tension update (bends, vibrato, tremolo; no cache flush)
         Probe probe{this};
         art_.advance(probe, frame_);
+        if (frame_.refret) {
+            shiftRestShape(frame_.refretFromX, -frame_.refretFromH);
+            shiftRestShape(frame_.refretToX, frame_.refretToH);
+            art_.catchString(probe, frame_);
+        }
         if (++ctrlCount_ >= kCtrlInterval) {
             ctrlCount_ = 0;
             if (art_.updateControl()) applyTension(art_.tension());
@@ -284,6 +311,8 @@ public:
             }
             for (int pol = 0; pol < 2; ++pol) { fPhi[pol] = fComb_[pol].data(); fScale[pol] = k; }
         }
+
+        fRamp[0] -= art_.bridgePreload();
 
         // 2. Pass A: nonlinear potential V'(z^n), Kirchhoff-Carrier tension, contact gradients
         const double Vp = evaluateNonlinearPotential();
@@ -399,7 +428,7 @@ public:
         cg_ = cg;
         bScale_ = bS;
         BridgePrep prep{};
-        prep.deltaTension = deltaTension_;
+        prep.deltaTension = art_.dynamicTension(deltaTension_, frame_.refret);
         for (int pol = 0; pol < 2; ++pol) {
             PolSolve& s = sol_[pol];
             s.xU -= sm_ * s.wvU;
@@ -1111,9 +1140,7 @@ private:
         for (int m = 0; m < Nm_; ++m) {
             double pm = pWave_[m];
             double omExact = pm * std::sqrt((T + p_.bendingStiffness * pm * pm) / mu_);
-            double zeta = 0.5 * (T * (p_.etaF + p_.etaA / omExact) + p_.etaB * p_.bendingStiffness * pm * pm)
-                        / (T + p_.bendingStiffness * pm * pm);
-            cMode_[m] = 2.0 * mu_ * zeta * omExact;
+            cMode_[m] = 2.0 * mu_ * p_.modeZeta(T, pm, omExact) * omExact;
         }
         dampTension_ = T;
         updateDampingPrecomp();

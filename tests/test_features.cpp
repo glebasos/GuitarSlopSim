@@ -2,6 +2,7 @@
 // string count / bass / 12-string / fretless, JSON guitar presets, and the live string snapshot.
 // Fast (well under a minute): the long physics suites live in test_physics / test_techniques.
 
+#include "core/chord_player.h"
 #include "core/chord_voicer.h"
 #include "core/guitar_engine.h"
 #include "core/guitar_preset.h"
@@ -137,17 +138,21 @@ static void testStrumMode() {
           "min voiced / low E kinetic = " + std::to_string(kMin / std::max(k1[0], 1e-30)));
 
     // Alternation: from damped strings, Down -> (0.4 s) -> Down: the second hit is an upstroke
+    // Onset = first time a string reaches 3 % of the strum's highest kinetic energy (a string that
+    // is only fretted, or shaken through the bridge, stays far below that)
     auto onsets = [&](std::vector<int>& at) {
         at.assign(6, -1);
-        std::vector<double> k0(6);
-        for (int s = 0; s < 6; ++s) k0[s] = eng->stringKineticEnergy(s);
-        for (int i = 0; i < static_cast<int>(0.06 * fs); ++i) {
+        const int n = static_cast<int>(0.06 * fs);
+        std::vector<double> ke(static_cast<size_t>(n) * 6);
+        double top = 0.0;
+        for (int i = 0; i < n; ++i) {
             perf->tick(*eng);
             double l, r;
             eng->stepHostSample(l, r);
-            for (int s = 0; s < 6; ++s)
-                if (at[s] < 0 && eng->stringKineticEnergy(s) > 30.0 * k0[s] + 1e-9) at[s] = i;
+            for (int s = 0; s < 6; ++s) top = std::max(top, ke[i * 6 + s] = eng->stringKineticEnergy(s));
         }
+        for (int s = 0; s < 6; ++s)
+            for (int i = 0; i < n && at[s] < 0; ++i) if (ke[i * 6 + s] > 0.03 * top) at[s] = i;
     };
     perf->noteOn(*eng, 84 + static_cast<int>(StrumAction::Choke), 0.9);
     runFor(*eng, *perf, static_cast<int>(0.4 * fs));
@@ -585,6 +590,147 @@ static void testPresets() {
     check(std::abs(eng->courseParams(0).length - ref.length) < 1e-12, "F5d clearing the build restores the preset geometry");
 }
 
+// ---- F6: chord library and chord loop ---------------------------------------------------------
+static void testChordLibrary() {
+    std::printf("\n=== Test F6: chord names, shapes, and the chord loop ===\n");
+    // F6a: the default shape of everyday chords is the one players use
+    struct Known { int root, type; const char* shape; };
+    const Known known[] = {{0, 0, "x32010"}, {7, 0, "320003"}, {2, 0, "xx0232"}, {9, 0, "x02220"}, {4, 0, "022100"}, {5, 0, "133211"},
+                           {11, 0, "x24442"}, {10, 0, "x13331"}, {6, 0, "244322"}, {4, 1, "022000"}, {9, 1, "x02210"}, {2, 1, "xx0231"},
+                           {11, 1, "x24432"}, {7, 1, "355333"}, {5, 1, "133111"}, {7, 2, "320001"}, {9, 2, "x02223"}, {4, 2, "020100"}, {2, 2, "xx0212"}, {4, 5, "022xxx"}, {7, 5, "355xxx"}};
+    int hits = 0;
+    std::string miss;
+    for (const Known& k : known) {
+        const ChordShapes s = findChordShapes(k.root, k.type);
+        const std::string got = s.list.empty() ? "none" : chordFretText(s.list[s.best]);
+        if (got == k.shape) ++hits;
+        else miss += std::string(" ") + pitchClassName(k.root) + kChordTypes[k.type].suffix + "=" + got + "(" + k.shape + ")";
+    }
+    check(hits == static_cast<int>(std::size(known)), "F6a everyday chords get their usual shape first", std::to_string(hits) + "/" + std::to_string(std::size(known)) + miss);
+
+    // F6b: all 12 x 18 chords have several shapes; each is playable and is named as what was asked for
+    int fewest = 99, bad = 0;
+    std::string firstBad;
+    for (int r = 0; r < 12; ++r)
+        for (int t = 0; t < kNumChordTypes; ++t) {
+            const ChordShapes s = findChordShapes(r, t);
+            fewest = std::min(fewest, static_cast<int>(s.list.size()));
+            for (const ChordFrets& f : s.list) {
+                int mn = 99, mx = 0;
+                for (int v : f) if (v > 0) { mn = std::min(mn, v); mx = std::max(mx, v); }
+                const ChordIdent id = identifyChord(f);
+                if (id.root != r || id.type != t || id.bass != r || (mx > 0 && mx - mn > 3) || mx > kMaxChordFret) {
+                    ++bad;
+                    if (firstBad.empty()) firstBad = std::string(pitchClassName(r)) + kChordTypes[t].suffix + " " + chordFretText(f) + " named " + chordName(f);
+                }
+            }
+        }
+    check(bad == 0 && fewest >= 2, "F6b every chord type on every root: 2+ shapes, reachable, recognised by name", "fewest " + std::to_string(fewest) + ", bad " + std::to_string(bad) + " " + firstBad);
+
+    // F6c: names of hand-made shapes
+    check(chordName({-1, 5, 3, 5, 5, -1}) == "Dm9" && chordName({0, 3, 2, 0, 1, 0}) == "C/E" && chordName({-1, -1, -1, -1, -1, -1}) == "(empty)" &&
+          chordName({-1, 0, 1, 2, 3, 4}) == "x01234", "F6c names: extended, slash, empty and unknown shapes",
+          chordName({-1, 5, 3, 5, 5, -1}) + ", " + chordName({0, 3, 2, 0, 1, 0}) + ", " + chordName({-1, 0, 1, 2, 3, 4}));
+    ChordBook key;
+    key.fillFromKey(9, false);
+    check(chordName(key.pads[0]) == "A" && chordName(key.pads[1]) == "Bm" && chordName(key.pads[2]) == "C#m" && chordName(key.pads[3]) == "D" &&
+          chordName(key.pads[4]) == "E" && chordName(key.pads[5]) == "F#m", "F6d pads from a key: A major = A Bm C#m D E F#m ...");
+
+    // F6e: pads and loop survive the preset file; a preset without them says so
+    GuitarPreset p, q;
+    p.hasChords = true;
+    p.chords.fillFromKey(4, true);
+    p.chords.numSteps = 0;
+    p.chords.addStep(5, 2);
+    p.chords.addStep(1, 8);
+    p.chords.bpm = 132.0;
+    p.chords.pattern = 5;
+    p.chords.repeat = false;
+    std::string err;
+    const bool okRead = presetFromJson(presetToJson(p), q, &err);
+    GuitarPreset none;
+    presetFromJson(presetToJson(GuitarPreset{}), none, &err);
+    GuitarPreset wild;
+    const bool okWild = presetFromJson("{\"chords\": {\"pads\": [[99, \"x\", 1]], \"steps\": [[50, 0], 3], \"tempo\": 1e9}}", wild, &err) &&
+                        wild.chords.pads[0][0] == kMaxChordFret && wild.chords.numSteps == 1 && wild.chords.steps[0].pad == 9 && wild.chords.steps[0].beats == 1 && wild.chords.bpm == 240.0;
+    check(okRead && q.hasChords && q.chords.pads == p.chords.pads && q.chords.numSteps == 2 && q.chords.steps[1].pad == 1 && q.chords.steps[1].beats == 8 &&
+          q.chords.bpm == 132.0 && q.chords.pattern == 5 && !q.chords.repeat && !none.hasChords && okWild, "F6e chords round-trip through a preset, bad values are clamped", err);
+}
+
+static void testChordLoop() {
+    constexpr double fs = 48000.0;
+    // F6f: steps start on time (within one sample per step) and the loop wraps; every instrument sounds
+    for (InstrumentType t : {InstrumentType::AcousticDreadnought, InstrumentType::ElectricBass4, InstrumentType::Electric7String}) {
+        auto eng = std::make_unique<GuitarEngine>();
+        PerformanceLayer perf;
+        ChordPlayer pl;
+        eng->init(t, fs);
+        perf.init(fs);
+        pl.init(fs);
+        ChordBook b;
+        b.numSteps = 0;
+        b.addStep(0, 1);
+        b.addStep(2, 2);
+        pl.setSequence(makeSequence(b));
+        pl.setTempo(240.0); // a beat = 12000 samples
+        pl.setPattern(6);   // its first stroke is on beat 2: the 1-beat chord must still sound
+        pl.play();
+        std::vector<int> changes;
+        int last = pl.step();
+        double peak = 0.0, firstPeak = 0.0;
+        for (int i = 0; i < 47000; ++i) {
+            pl.tick(*eng, perf);
+            perf.tick(*eng);
+            double l, r;
+            eng->stepHostSample(l, r);
+            peak = std::max(peak, std::isfinite(l) ? std::abs(l) : 1e9);
+            if (i == 11000) firstPeak = peak;
+            if (pl.step() != last) { changes.push_back(i + 1); last = pl.step(); }
+        }
+        const bool timed = changes.size() == 2 && std::abs(changes[0] - 12000) <= 2 && std::abs(changes[1] - 36000) <= 3;
+        check(timed && firstPeak > 1e-2 && peak < 200.0, std::string("F6f loop on ") + instrumentName(t) + ": chord changes on the beat, short chords sound",
+              (changes.size() == 2 ? std::to_string(changes[0]) + ", " + std::to_string(changes[1]) : std::to_string(changes.size()) + " changes") + ", first peak " + std::to_string(firstPeak));
+    }
+    // F6g: changing chords stops the old notes; common strings ring on; stop() silences; play once ends
+    auto eng = std::make_unique<GuitarEngine>();
+    PerformanceLayer perf;
+    ChordPlayer pl;
+    eng->init(InstrumentType::AcousticDreadnought, fs);
+    perf.init(fs);
+    pl.init(fs);
+    ChordBook b;
+    b.numSteps = 0;
+    b.addStep(5, 2); // E  022100
+    b.addStep(4, 2); // D  xx0232: the low E and A strings must be quiet
+    pl.setSequence(makeSequence(b));
+    pl.setTempo(120.0);
+    pl.setPattern(0);
+    pl.setRepeat(false);
+    auto ring = [&](int s) { return std::max(0.0, eng->stringEnergy(s) - 1.0e-4); }; // less the energy at rest
+    auto run = [&](int n) { for (int i = 0; i < n; ++i) { pl.tick(*eng, perf); perf.tick(*eng); double l, r; eng->stepHostSample(l, r); } };
+    pl.play();
+    run(46000);
+    const double eBefore = ring(0);
+    run(2000 + 14400); // 0.3 s into the D chord
+    const double eAfter = ring(0);
+    check(pl.playing() && pl.step() == 1 && eAfter < 0.05 * eBefore && eng->speakingFret(4) == 3 && ring(4) > 10.0 * eAfter,
+          "F6g a chord change damps the strings the new chord leaves out", "low E " + std::to_string(1e6 * eBefore) + " -> " + std::to_string(1e6 * eAfter) + " uJ");
+    run(48000);
+    check(!pl.playing(), "F6g play once stops after the last chord");
+    pl.setRepeat(true);
+    pl.play();
+    run(12000);
+    const double ringing = ring(1);
+    pl.stop(*eng, perf);
+    run(24000);
+    check(!pl.playing() && ring(1) < 0.05 * ringing, "F6g stop chokes the strings");
+    pl.play();
+    run(6000);
+    pl.setSequence(ChordSequence{});
+    run(10);
+    check(!pl.playing(), "F6g emptying the loop while it plays stops it");
+}
+
 int main() {
     std::printf("PhysicalGuitar feature tests (roadmap 2.2-2.5)\n");
     testChordVoicing();
@@ -592,6 +738,8 @@ int main() {
     testVariableStrings();
     testStringVis();
     testPresets();
+    testChordLibrary();
+    testChordLoop();
     if (gFails) { std::printf("\n%d FEATURE TEST(S) FAILED\n", gFails); return 1; }
     std::printf("\nALL FEATURE TESTS PASSED\n");
     return 0;

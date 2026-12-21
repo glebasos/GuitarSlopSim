@@ -69,6 +69,8 @@ struct StringVisSnapshot {
     int numStrings = 0;
     int numCourses = 0;
     int courseOf[kMaxStrings]{};   // course of each physical string
+    int numPickups = 0;
+    double pickupPos[3]{};         // x / L of the bridge, middle and neck pickups
     uint64_t frame = 0;            // bumps on every capture
     Str str[kMaxStrings]{};
 };

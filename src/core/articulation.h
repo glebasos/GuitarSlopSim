@@ -82,6 +82,11 @@ struct ArticulationFrame {
     int nStrikeFrets = 0;
     double chokeCoef = 0.0;    // fretboard-radius choke-out: lift(k) = lam (1 - lam) chokeCoef
     double chokeBaseX = 0.0;   // x of the fret the bend is pushed across
+    // Silent fretting: the static shape the string rests in moved (triangle of height h at x,
+    // h = 0 for the open string). The solver shifts its displacement by the difference, so a
+    // plain fretted note starts with the string already down on its fret, as a player's does.
+    bool refret = false;
+    double refretFromX = 0.0, refretFromH = 0.0, refretToX = 0.0, refretToH = 0.0;
     bool obstacleChanged = false; // barrier geometry/candidates changed: re-sync the SAV scalar
 };
 
@@ -98,6 +103,7 @@ public:
     void init(const StringParams& p, double dt) {
         p_ = p;
         dt_ = dt;
+        driveRise_ = 1.0 - std::exp(-dt / 4.0e-3);
         L_ = p.length;
         mu_ = p.linearDensity;
         T0_ = p.tension;
@@ -112,6 +118,9 @@ public:
         vibMode_ = p.isNylon ? VibratoMode::Axial : VibratoMode::Transverse;
         for (auto& f : fingers_) f = FingerSlot{};
         for (auto& d : dyn_) d = DynPoint{};
+        landing_ = Landing{};
+        refretPending_ = false;
+        preload_ = dTRest_ = dTLast_ = 0.0;
         bottleneck_ = Bottleneck{}; // a re-init (new instrument) must not keep a slide / fretless stop
         bendTarget_ = bendCur_ = 0.0;
         tensionOffset_ = 0.0;
@@ -149,8 +158,40 @@ public:
 
     // ------------------------------------------------------------------ fretting / legato
     // Plain fretting: slot 0 takes the fret (teleports, keeps its press), all other fingers lift.
+    // The string's rest shape moves with the finger (see ArticulationFrame::refret): pulling it
+    // 1-3 mm down to the fret at note-on would act as a hidden hammer-on, as loud as the pluck
+    // itself and independent of velocity. Hammer-ons, taps and pull-offs keep that motion: there
+    // it is the sound.
     void setFret(int fret, double press01 = 1.0) {
         const int f = std::clamp(fret, 0, kNumFrets);
+        const RestShape before = restShape();
+        setFretImpl(f, press01);
+        const RestShape after = restShape();
+        if (before.x == after.x && before.h == after.h) return;
+        if (!refretPending_) { refretPending_ = true; refretFrom_ = before; }
+        refretTo_ = after;
+        // The shape has moved already, so the clamps follow at once: a slow press would let the
+        // string spring back up first. A slow lift would hold it on the old one.
+        for (auto& s : fingers_) {
+            s.press = s.pressTarget;
+            if (s.press <= 0.0) s.fret = 0;
+        }
+    }
+
+private:
+    struct RestShape { double x = 0.0, h = 0.0; };
+    // Static shape of the string under the hand as it is now (a finger still falling, or a
+    // glass slide that only rests on top, does not deflect it)
+    RestShape restShape() const {
+        if (p_.fretless) {
+            if (!(bottleneck_.on && bottleneck_.material == SlideMaterial::Flesh)) return {};
+            const double x = p_.fretPositionF(bottleneck_.pos);
+            return {x, p_.actionLine(x)};
+        }
+        const int f = speakingFretTarget();
+        return (f > 0) ? RestShape{fretX_[f], crownY_[f]} : RestShape{};
+    }
+    void setFretImpl(int f, double press01) {
         if (p_.fretless) { fretlessStop(f, press01); return; }
         slide_.active = false;
         for (int i = 1; i < kMaxFingers; ++i) liftFinger(i, 2.5e-3);
@@ -170,9 +211,15 @@ public:
         if (bottleneck_.on) bottleneck_.on = false;
     }
 
+public:
+
     // Hammer-on (or two-hand tap): a 1-DOF fingertip of mass m_f falls on the string behind
     // `fret`, drives it onto the fret crown through a unilateral viscoelastic pad (moving-target
     // implicit spring), and the fret clamp takes over once the string has seated on the crown.
+    // The pad is flesh: ~1-3 kN/m at first touch and stiffening as it flattens (Serina et al.
+    // 1997 measured fingertip pulp in that range below 1 N). It rounds the wave the finger
+    // launches; a rigid pad would hand the string the full finger speed in 0.1 ms, which
+    // sounds like a second pick stroke.
     void hammerOn(int fret, double vel01, bool tapping = false) {
         const int f = std::clamp(fret, 1, kNumFrets);
         if (p_.fretless) { fretlessHammer(f, vel01, tapping); return; }
@@ -192,16 +239,17 @@ public:
         s.releaseIn = -1;
         s.hammering = true;
         s.hammerT = 0.0;
+        s.driveEnv = 0.0;
         s.seatCount = 0;
         if (tapping) {   // Table 2.5, hard hammer / tap column
-            s.mF = 4.0e-3; s.kPad = 1.8e4; s.cPad = 8.0; s.vImp = 1.5 + 1.3 * v;
-            s.fDrive = 8.0 + 10.0 * v; s.wPad = 4.5e-3;
+            s.mF = 4.0e-3; s.kPad = 2.6e3; s.vImp = 0.35 + 0.75 * v;
+            s.fDrive = 3.0 + 5.0 * v; s.wPad = 4.5e-3;
         } else {         // soft -> hard hammer-on
-            s.mF = 3.0e-3 + 1.0e-3 * v; s.kPad = 8.0e3 + 1.0e4 * v; s.cPad = 10.0 - 2.0 * v;
-            s.vImp = 0.5 + 2.3 * v * v; s.fDrive = 4.0 + 14.0 * v; s.wPad = 6.5e-3 - 2.0e-3 * v;
+            s.mF = 3.0e-3 + 1.0e-3 * v; s.kPad = 1.0e3 + 0.8e3 * v;
+            s.vImp = 0.15 + 0.55 * v * v; s.fDrive = 2.0 + 4.0 * v; s.wPad = 6.5e-3 - 2.0e-3 * v;
         }
         setDyn(PointKind::HammerPad, padX_[f], s.wPad);
-        s.yF = restY(padX_[f]) + 2.5e-3; // fingertip starts 2.5 mm above the string
+        s.yF = restY(padX_[f]) + 2.5e-3 * s.vImp; // lands 2.5 ms from now at any velocity
         s.vF = -s.vImp;
         s.floorY = crownY_[f] - p_.fretCrownHeight; // fretboard wood under the pad
         hammerSlot_ = slot;
@@ -233,13 +281,13 @@ public:
             fingers_[a].pressTarget = 1.0;
             fingers_[a].pressTau = 1.2e-3;
         }
-        // Hook: lateral-downward force at the upper fingertip (75 deg from vertical, V < 0)
+        // Hook: lateral-downward force at the upper fingertip (66 deg from vertical, V < 0)
         const double tHook = 1.0e-2 - 6.0e-3 * v;
         const double tRel = 1.5e-3 - 0.7e-3 * v;
         PluckEvent ev;
         ev.posNorm = padX_[fHigh] / L_;
-        ev.forceN = 0.6 + 3.6 * v * v;
-        ev.angleRad = kPi - 1.31;
+        ev.forceN = 1.0 + 4.2 * v * v;
+        ev.angleRad = kPi - 1.15;
         ev.widthM = 5.5e-3;
         ev.attackSec = tHook;
         ev.releaseSec = tRel;
@@ -469,6 +517,14 @@ public:
         fr.nOps = 0;
         fr.nForces = 0;
         fr.extraBarrierFret = 0;
+        fr.refret = refretPending_;
+        if (refretPending_) {
+            fr.refretFromX = refretFrom_.x; fr.refretFromH = refretFrom_.h;
+            fr.refretToX = refretTo_.x;     fr.refretToH = refretTo_.h;
+            refretPending_ = false;
+            obstacleDirty_ = true;
+            landing_.fret = 0; // the solver calls catchString() once it has moved the rest shape
+        }
         const double dt = dt_;
         const double Z0 = z0_;
 
@@ -504,6 +560,7 @@ public:
             // A pulling finger drags the string sideways over the crown: it still holds it down
             // (vertical clamp) but no longer pins it horizontally, so the hook can load the string
             emitFinger(fr, s.fret, s.press, 1.0, 1.0, 1.0, (pull_.active && pull_.slot == i) ? 1 : 3);
+            if (i == 0 && landing_.fret == s.fret) carryDown(fr);
         }
 
         // 5. Bottleneck (dual-anchor crossfade)
@@ -539,6 +596,9 @@ public:
     // Control-rate update (every ~16 physics ticks): effective tension, Grimes (2014) lateral
     // bend displacement d, fretboard choke-out coefficient. Returns true if anything changed.
     bool updateControl() {
+        // The preload follows the hand's actual static pull slowly (after legato moves)
+        const RestShape rs = restShape();
+        preload_ += (16.0 * dt_ / 0.4) * (tensionNow_ * rs.h / (L_ - rs.x) - preload_);
         if (!tensionDirty_) { lateralDVel_ = 0.0; return false; }
         tensionDirty_ = false;
         double vibSemi = 0.0, vibLat = 0.0;
@@ -588,7 +648,47 @@ public:
         return true;
     }
 
+    // A finger that frets a ringing string meets it somewhere in its swing and carries it down to
+    // the crown. Clamping it to its rest place at once would yank it there through the 1e6 N/m
+    // spring: 1 mm off is 0.5 J, hundreds of times the energy of a pluck, heard as a click. The
+    // finger starts with the string's own place and speed and comes to rest on the crown. Called
+    // by the solver in the step of a refret, after shiftRestShape(): even a few micrometres
+    // between the string and the target would be newtons, so the place is measured, not derived.
+    template <class Probe>
+    void catchString(const Probe& probe, ArticulationFrame& fr) {
+        const int f = fingers_[0].fret;
+        landing_ = Landing{};
+        if (f <= 0) return;
+        for (int i = 0; i < std::min(fr.nOps, ArticulationFrame::kMaxReq); ++i) {
+            OpRequest& op = fr.ops[i];
+            const bool crown = op.pt.kind == PointKind::Fret, pad = op.pt.kind == PointKind::Pad;
+            if ((!crown && !pad) || op.pt.idx != f) continue;
+            for (int pol = 0; pol < 2; ++pol) {
+                const double y = std::clamp(probe.disp(op.pt, pol) - op.yT[pol], -5.0e-3, 5.0e-3);
+                const double v = std::clamp(probe.vel(op.pt, pol), -8.0, 8.0);
+                (crown ? landing_.fretOff : landing_.padOff)[pol] = y;
+                (crown ? landing_.fretVel : landing_.padVel)[pol] = v;
+                op.yT[pol] += y;
+                op.vT[pol] += v;
+            }
+            landing_.fret = f;
+        }
+    }
+
     // ------------------------------------------------------------------ queries
+    // Static downward pull of the fretted string's angle on the saddle (N, <= 0). The body is
+    // already at rest under it, so the solver cancels it at the saddle: otherwise each new
+    // fretted note would hit the top with a small force step.
+    double bridgePreload() const { return preload_; }
+    void addPreload(double forceN) { preload_ += forceN; }
+    // The same for the tension the string gained by being stretched down to the fret: the body
+    // is driven by dT minus its resting part. Call once per step with the solver's dT(z^n).
+    double dynamicTension(double dT, bool refretted) {
+        if (refretted) dTRest_ += dT - dTLast_;
+        else dTRest_ += (dt_ / 0.4) * (dT - dTRest_);
+        dTLast_ = dT;
+        return dT - dTRest_;
+    }
     double tension() const { return tensionNow_; }
     double bendTensionIncrement() const { return bendTensionInc_; } // quasi-static, excludes tremolo
     double baseTension() const { return T0_; }
@@ -681,8 +781,8 @@ private:
         double press = 0.0, pressTarget = 0.0, pressTau = 2.5e-3, liftTau = 0.6e-3;
         int releaseIn = -1;
         bool hammering = false;
-        double yF = 0.0, vF = 0.0, mF = 3e-3, kPad = 1e4, cPad = 10.0, vImp = 1.0, fDrive = 8.0;
-        double wPad = 6e-3, floorY = -3e-3, hammerT = 0.0;
+        double yF = 0.0, vF = 0.0, mF = 3e-3, kPad = 1.5e3, vImp = 1.0, fDrive = 8.0;
+        double wPad = 6e-3, floorY = -3e-3, hammerT = 0.0, driveEnv = 0.0;
         int seatCount = 0;
     };
     struct HarmonicTouch {
@@ -787,8 +887,17 @@ private:
         const double v = probe.vel(hp, 0);
         const double delta = y - s.yF;
         const bool contact = delta > 0.0;
-        const double fReact = contact ? std::max(0.0, s.kPad * delta + s.cPad * (v - s.vF)) : 0.0;
-        s.vF += dt * (fReact - s.fDrive) / s.mF;
+        // Stiffening flesh: secant stiffness k (1 + delta / 0.8 mm), damping growing with contact
+        const double squash = contact ? std::min(delta / 0.8e-3, 6.0) : 0.0;
+        const double kFlesh = s.kPad * (1.0 + squash);
+        const double cFlesh = 0.8 * std::min(squash, 4.0);
+        const double fReact = contact ? std::max(0.0, kFlesh * delta + cFlesh * (v - s.vF)) : 0.0;
+        // The muscle force builds only once the pad touches the string (~4 ms rise): in free
+        // flight the fingertip keeps its launch speed, so v_imp is the impact speed. A drive
+        // that acts from the start, or rises within the ~1 ms the string takes to reach the
+        // fret, speeds the finger up and makes every hammer-on as bright as a pick stroke.
+        if (contact || s.driveEnv > 0.0) s.driveEnv += (1.0 - s.driveEnv) * driveRise_;
+        s.vF += dt * (fReact - s.driveEnv * s.fDrive) / s.mF;
         s.yF += dt * s.vF;
         if (s.yF < s.floorY) { s.yF = s.floorY; s.vF = std::max(0.0, s.vF); }
         s.hammerT += dt;
@@ -806,8 +915,8 @@ private:
             if (contact) {
                 OpRequest& op = pushOp(fr, hp, true);
                 const double w = 1.0 - s.press;
-                op.kS = s.kPad * w;
-                op.c = s.cPad * w;
+                op.kS = kFlesh * w;
+                op.c = cFlesh * w;
                 op.yT[0] = s.yF;
                 op.vT[0] = s.vF;
                 op.polMask = 1;
@@ -941,7 +1050,24 @@ private:
         }
         if (wPad > 1e-6) {
             OpRequest& op = pushOp(fr, PointRef{PointKind::Pad, fret, padX_[fret], 0.0}, true);
-            op.kS = 1.0e4 * press * wPad; op.c = 10.0 * press * wPad * padDampMul; op.yT[0] = bf; op.polMask = polMask;
+            op.kS = 1.0e4 * press * wPad; op.c = 10.0 * press * wPad * padDampMul; op.polMask = polMask;
+            op.yT[0] = bf * padX_[fret] / fretX_[fret]; // on the nut-to-fret line: it holds, it does not push
+        }
+    }
+
+    void carryDown(ArticulationFrame& fr) { // moves the targets of the two ops emitFinger just added
+        landing_.t += dt_;
+        if (landing_.t >= kLandingSec || fr.nOps < 2) { landing_.fret = 0; return; }
+        // cubic from (offset, velocity) to (0, 0)
+        const double s = landing_.t / kLandingSec, r = 1.0 - s;
+        const double y0 = r * r * (1.0 + 2.0 * s), y1 = kLandingSec * s * r * r;
+        const double v0 = -6.0 * s * r / kLandingSec, v1 = r * (1.0 - 3.0 * s);
+        OpRequest &a = fr.ops[fr.nOps - 2], &b = fr.ops[fr.nOps - 1];
+        for (int pol = 0; pol < 2; ++pol) {
+            a.yT[pol] += y0 * landing_.fretOff[pol] + y1 * landing_.fretVel[pol];
+            a.vT[pol] += v0 * landing_.fretOff[pol] + v1 * landing_.fretVel[pol];
+            b.yT[pol] += y0 * landing_.padOff[pol] + y1 * landing_.padVel[pol];
+            b.vT[pol] += v0 * landing_.padOff[pol] + v1 * landing_.padVel[pol];
         }
     }
 
@@ -1023,8 +1149,8 @@ private:
         const double v = std::clamp(vel01, 0.0, 1.0);
         PluckEvent ev;
         ev.posNorm = std::clamp(xHigh / L_, 0.02, 0.95);
-        ev.forceN = 0.6 + 3.6 * v * v;
-        ev.angleRad = kPi - 1.31;
+        ev.forceN = 1.0 + 4.2 * v * v;
+        ev.angleRad = kPi - 1.15;
         ev.widthM = 5.5e-3;
         ev.attackSec = 1.0e-2 - 6.0e-3 * v;
         ev.releaseSec = 1.5e-3 - 0.7e-3 * v;
@@ -1155,6 +1281,7 @@ private:
 
     std::array<FingerSlot, kMaxFingers> fingers_{};
     int hammerSlot_ = -1;
+    double driveRise_ = 0.003; // per-step rise of a hammering finger's drive force (4 ms)
     int strikeFret_ = 0;     // slap/pop: extra contact fret under the strike point
     double strikeT_ = 0.0;   // remaining strike-contact time (s)
     bool targetContact_ = false;
@@ -1184,6 +1311,11 @@ private:
     int chokeFret_ = 0;
     int lastBase_ = -1, lastExtra_ = -1, lastStrike_ = 0;
     bool obstacleDirty_ = true;
+    double preload_ = 0.0, dTRest_ = 0.0, dTLast_ = 0.0;
+    static constexpr double kLandingSec = 5.0e-3;
+    struct Landing { int fret = 0; double t = 0.0, fretOff[2]{}, padOff[2]{}, fretVel[2]{}, padVel[2]{}; } landing_;
+    bool refretPending_ = false;
+    RestShape refretFrom_{}, refretTo_{};
 
 public:
     unsigned droppedRequests_ = 0;

@@ -208,6 +208,7 @@ typedef struct clap_plugin_factory {
 
 #define CLAP_EXT_AUDIO_PORTS "clap.audio-ports"
 #define CLAP_PORT_STEREO "stereo"
+#define CLAP_PORT_MONO "mono"
 enum { CLAP_AUDIO_PORT_IS_MAIN = 1 << 0 };
 
 typedef struct clap_audio_port_info {

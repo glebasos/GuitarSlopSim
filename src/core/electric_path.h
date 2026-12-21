@@ -92,9 +92,9 @@ public:
             selector_ = PickupSelector::Neck;
         } else if (type == InstrumentType::ElectricLesPaulPAF || extended) {
             // Dual PAF Humbuckers (500k pots, 4.6 H coils, nickel-silver cover eddy loss -> warm ~2.7 kHz peak)
-            pickups_[0] = {0.930, 8.5e-3, 19.0e-3, 2.5e-3, 2.8e-3, 1.45, 0.0}; // Bridge PAF
-            pickups_[1] = {0.840, 8.5e-3, 19.0e-3, 2.7e-3, 2.8e-3, 1.35, 0.0}; // Mid (virtual)
-            pickups_[2] = {0.755, 8.5e-3, 19.0e-3, 3.0e-3, 2.8e-3, 1.30, 0.0}; // Neck PAF
+            pickups_[0] = {0.930, 8.5e-3, 19.0e-3, 2.5e-3, 2.8e-3, 1.75, 0.0}; // Bridge PAF
+            pickups_[1] = {0.840, 8.5e-3, 19.0e-3, 2.7e-3, 2.8e-3, 1.62, 0.0}; // Mid (virtual)
+            pickups_[2] = {0.755, 8.5e-3, 19.0e-3, 3.0e-3, 2.8e-3, 1.56, 0.0}; // Neck PAF
             ckt_ = {4.6, 8200.0, 155.0e-12, 500.0e3, 500.0e3, 22.0e-9, 450.0e-12, 1.0e6, 0.0, 280.0e3};
             selector_ = PickupSelector::Neck;
         } else {
@@ -308,6 +308,12 @@ public:
     // yV, vV = aperture-averaged vertical displacement & velocity (m, m/s)
     // yH, vH = aperture-averaged horizontal displacement & velocity (m, m/s)
     // steelMassFactor = ferromagnetic cross-section scaling (plain/wound core)
+    // EMF per 1 m/s of string velocity at rest height, for a plain .017 string and sensitivity 1.
+    // Sets the absolute output: a hard Strat strum peaks near 1 V at the jack, a PAF near 2 V,
+    // and single notes sit at 0.1-0.3 V, as real passive guitars do (so a line out can be
+    // calibrated in volts). Hand-set to those typical levels, not measured on one instrument.
+    static constexpr double kEmfPerMps = 0.175;
+
     static double computeStringEmf(const PickupSpec& pu,
                                    double yV, double vV,
                                    double yH, double vH,
@@ -318,10 +324,10 @@ public:
         double r2_0 = pu.poleHeightZ0 * pu.poleHeightZ0 + pu.poleRadiusA * pu.poleRadiusA;
         // Normalized exact derivative of Phi(yV, yH) = Phi0 / r^3:
         // -dPhi/dt = 3 * Phi0 * (zEff * vV + yH * vH) / r^5
-        // Normalize at rest (yV=yH=0) so unit velocity produces physical EMF scale (~0.25 V for 1 m/s)
+        // Normalize at rest (yV=yH=0) so unit velocity produces the physical EMF scale (kEmfPerMps)
         double r5 = r2 * r2 * std::sqrt(r2);
         double r5_0 = r2_0 * r2_0 * std::sqrt(r2_0);
-        double normGain = 0.28 * pu.sensitivity * steelMassFactor * (r5_0 / pu.poleHeightZ0);
+        double normGain = kEmfPerMps * pu.sensitivity * steelMassFactor * (r5_0 / pu.poleHeightZ0);
         return normGain * (zEff * vV + yH * vH) / r5;
     }
 
@@ -364,14 +370,14 @@ public:
         const double r2_0 = pu.poleHeightZ0 * pu.poleHeightZ0 + pu.poleRadiusA * pu.poleRadiusA;
         const double r5 = r2 * r2 * std::sqrt(r2);
         const double r5_0 = r2_0 * r2_0 * std::sqrt(r2_0);
-        const double normGain = 0.28 * pu.sensitivity * steelMassFactor * (r5_0 / pu.poleHeightZ0);
+        const double normGain = kEmfPerMps * pu.sensitivity * steelMassFactor * (r5_0 / pu.poleHeightZ0);
         const double vHt = vH + vBend;
         // -dPhi/dt = Phi0 [3 w (z vV + yH vHt) / r^5 - w' vHt / r^3];  normGain carries 3 Phi0
         return normGain * (w * (zEff * vV + yH * vHt) / r5 - dw * vHt * r2 / (3.0 * r5));
     }
 
     // Process total induced pickup EMF through the ZDF trapezoidal RLC + Volume + Tone + Cable circuit
-    // Returns clean guitar jack output voltage v_out (normalized around ~[-1, +1])
+    // Returns the voltage at the guitar's output jack (V)
     double processCircuitSample(double vEmf) {
         double vAvg = 0.5 * (vEmf + vEmfPrev_);
         vEmfPrev_ = vEmf;
@@ -487,7 +493,7 @@ private:
         // Audio-taper volume & tone pots (with tiny epsilon floors to avoid division by zero)
         double aVol = std::clamp(volume01_, 0.0, 1.0);
         double aTone = std::clamp(tone01_, 0.0, 1.0);
-        // Log-taper feel: 0.5 knob -> ~15% resistance
+        // Audio-taper feel: 0.5 on the volume knob -> 25% of the track (-12 dB)
         double volTaper = std::pow(aVol, 2.0);
         double toneTaper = std::pow(aTone, 2.2);
 

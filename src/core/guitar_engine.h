@@ -158,6 +158,7 @@ public:
                 }
             }
         }
+        for (int s = 0; s < nStr_; ++s) magWeight_[s] = stringParams_[s].magneticWeight();
         instrumentRadius_ = stringParams_[0].fretboardRadius;
         for (int s = 0; s < kMaxStrings; ++s) pendingPluck_[s] = PendingPluck{};
         anyPending_ = false;
@@ -166,6 +167,8 @@ public:
             baseAction12_[s] = stringParams_[s].actionAt12th;
         }
         actionScale_ = actionTarget_ = actionFrom_ = 1.0;
+        fresh_ = true;
+        knobsMoving_ = false;
         actionPhase_ = 1.0;
         for (auto& row : latCache_) for (auto& c : row) c = LatCache{};
 
@@ -183,6 +186,9 @@ public:
             mcfg.enableNonlinearity = true;
             mcfg.enableBarriers = true;
             mcfg.enableDamping = true;
+            // The body radiates up to ~11 kHz, so steel acoustic strings carry modes that far
+            // (a pickup and its cable are already > 20 dB down at 10 kHz)
+            if (!isElectric_ && !stringParams_[s].isNylon) mcfg.maxFreqHz = 12500.0;
             modalStrings_[s].init(stringParams_[s], physFs_, mcfg);
         }
 
@@ -215,7 +221,7 @@ public:
         piezoPhys_ = 0.0;
         irMix_ = (bodyOutput_ == BodyOutputMode::PiezoIr && !isElectric_) ? 1.0 : 0.0;
         irSlot_.resetState();
-        masterGain_ = isElectric_ ? (isBassInstrument(instrument) ? kBassOutputGain : 2.4) : 0.85;
+        masterGain_ = isElectric_ ? (isBassInstrument(instrument) ? kBassOutputGain : kElectricOutputGain) : 0.85;
 
         // 6. Tremolo bridge (hardtail by default) and body-tap state
         trem_ = TremoloBridge{};
@@ -296,8 +302,13 @@ public:
     // Pluck course c. On a 12-string the pick crosses both strings of the pair: the bass-side
     // (octave) string first on a downstroke, the other kCourseStrumDelaySec later (reverse on an
     // upstroke). The delayed pluck is queued per string and fired from the physics loop.
-    void pluckString(int c, const PluckEvent& ev) {
+    void pluckString(int c, const PluckEvent& event) {
         if (!validString(c)) return;
+        PluckEvent ev = (humanize_ > 0.0) ? humanized(event) : event;
+        if (touch_ != 0.5 && std::cos(ev.angleRad) < 0.95) { // slap / pop keep their own force
+            ev.forceN *= std::exp2(1.1 * (touch_ - 0.5));
+            ev.releaseSec *= std::exp2(-2.4 * (touch_ - 0.5));
+        }
         if (layout_.courseSize[c] == 1) { pluckPhysical(layout_.course[c][0], ev); return; }
         const int a = std::min(layout_.course[c][0], layout_.course[c][1]);
         const int b = std::max(layout_.course[c][0], layout_.course[c][1]);
@@ -308,6 +319,17 @@ public:
         pp.ticks = std::max(1, static_cast<int>(std::lround(kCourseStrumDelaySec * physFs_)));
         anyPending_ = true;
     }
+
+    // Small natural spread of each stroke (0 = every pluck identical, 1 = loose playing):
+    // where the pick lands, how hard and at what angle it pulls, how fast the string slips off.
+    void setHumanize(double amount01) { humanize_ = std::clamp(amount01, 0.0, 1.0); }
+    double humanize() const { return humanize_; }
+
+    // Overall picking touch, on top of the velocity of each note: 0 = soft (the string rolls off the
+    // pick: rounder attack), 0.5 = as the pluck presets have it, 1 = firm (snappier attack).
+    // Mostly the release time and only a little the force, so the level barely moves.
+    void setTouch(double amount01) { touch_ = std::clamp(amount01, 0.0, 1.0); }
+    double touch() const { return touch_; }
 
     // ------------------------------------------------------------------ expressive techniques
     // Gesture layer of the active solver for course c's fundamental string (queries; the setters
@@ -500,8 +522,13 @@ public:
     void setPickupSelector(ElectricPath::PickupSelector sel) {
         electricPath_.setSelector(sel);
     }
+    // Volume / tone pots. While playing they turn over ~30 ms (no zipper noise); before the first
+    // sample after init they are set at once.
     void setElectricKnobs(double volume01, double tone01) {
-        electricPath_.setKnobs(volume01, tone01);
+        volTarget_ = std::clamp(volume01, 0.0, 1.0);
+        toneTarget_ = std::clamp(tone01, 0.0, 1.0);
+        if (fresh_) { volNow_ = volTarget_; toneNow_ = toneTarget_; electricPath_.setKnobs(volNow_, toneNow_); }
+        else knobsMoving_ = true;
     }
     void setElectricCableCapPf(double pf) {
         electricPath_.setCableCapPf(pf);
@@ -545,12 +572,16 @@ public:
     double bodyIrMix() const { return irMix_; }
     // Last host-rate piezo signal (total vertical saddle load, N) fed to the IR
     double lastPiezoForce() const { return lastPiezoHost_; }
+    // Last host-rate voltage at the guitar's output jack (V, electric only): the raw line signal
+    double lastJackVolts() const { return lastJackHost_; }
     // Scale from the piezo force (N) to the engine's acoustic output units for a unit-energy IR
     static constexpr double kPiezoToOutput = 60.0; // unit-energy delta IR ~ modal level (test_dsp D6)
 
     // Advance one HOST sample (runs 2 internal 96 kHz physics steps + anti-aliased decimation)
     void stepHostSample(double& outL, double& outR) {
         if (actionScale_ != actionTarget_) advanceActionGlide();
+        fresh_ = false;
+        if (knobsMoving_ && (++knobTick_ & 15) == 0) advanceKnobs();
         double filtL = 0.0, filtR = 0.0, filtP = 0.0;
         for (int os = 0; os < 2; ++os) {
             double pL = 0.0, pR = 0.0;
@@ -560,6 +591,7 @@ public:
             filtP = decimP_.filter(piezoPhys_);
         }
         lastPiezoHost_ = filtP;
+        lastJackHost_ = isElectric_ ? filtL : 0.0;
         outL = filtL * masterGain_;
         outR = filtR * masterGain_;
         if (!isElectric_ && (bodyOutput_ == BodyOutputMode::PiezoIr || irMix_ > 0.0)) mixBodyIr(filtP, outL, outR);
@@ -753,8 +785,8 @@ public:
                             sampleCoil(xPu);
                         }
                     }
-                    // Ferromagnetic string core area scaling (wound strings have slightly stronger magnetic signature)
-                    double magScale = 0.75 + 0.50 * (stringParams_[s].coreRadius / 0.216e-3);
+                    // Steel moving over the pole: the string's magnetic cross-section
+                    const double magScale = magWeight_[s];
                     // Bent string / static pole misalignment: lateral offset across the pole row
                     const auto& a = physArt(s);
                     const double xPu = pu.posNorm * stringParams_[s].length;
@@ -791,6 +823,8 @@ public:
         out.numCourses = nCourses_;
         for (int c = 0; c < nCourses_; ++c)
             for (int j = 0; j < layout_.courseSize[c]; ++j) out.courseOf[layout_.course[c][j]] = c;
+        out.numPickups = isElectric_ ? 3 : 0;
+        for (int i = 0; i < out.numPickups; ++i) out.pickupPos[i] = electricPath_.pickup(i).posNorm;
         ++out.frame;
         for (int s = 0; s < nStr_; ++s) {
             StringVisSnapshot::Str& o = out.str[s];
@@ -854,6 +888,30 @@ private:
         PluckEvent ev{};
         int ticks = 0; // physics ticks until it fires (0 = none queued)
     };
+    void advanceKnobs() {
+        const double k = 1.0 - std::exp(-16.0 / (0.010 * hostFs_));
+        volNow_ += k * (volTarget_ - volNow_);
+        toneNow_ += k * (toneTarget_ - toneNow_);
+        if (std::abs(volNow_ - volTarget_) < 1e-4 && std::abs(toneNow_ - toneTarget_) < 1e-4) {
+            volNow_ = volTarget_; toneNow_ = toneTarget_; knobsMoving_ = false;
+        }
+        electricPath_.setKnobs(volNow_, toneNow_);
+    }
+    double spread() { // ~triangular in [-1, 1]
+        auto u = [this] {
+            humanRng_ = humanRng_ * 6364136223846793005ULL + 1442695040888963407ULL;
+            return static_cast<double>(humanRng_ >> 11) / 9007199254740992.0;
+        };
+        const double a = u();
+        return a - u();
+    }
+    PluckEvent humanized(PluckEvent ev) {
+        ev.posNorm = std::clamp(ev.posNorm + 0.012 * humanize_ * spread(), 0.05, 0.97);
+        ev.forceN *= 1.0 + 0.14 * humanize_ * spread();
+        ev.releaseSec *= 1.0 + 0.30 * humanize_ * spread();
+        if (std::cos(ev.angleRad) < 0.95) ev.angleRad += 0.10 * humanize_ * spread(); // not slap / pop
+        return ev;
+    }
     void pluckPhysical(int s, const PluckEvent& ev) {
         if (solver_ == StringSolverType::ModalSav)
             modalStrings_[s].triggerPluck(ev);
@@ -1031,9 +1089,12 @@ private:
     PendingPluck pendingPluck_[kMaxStrings]{};
     bool anyPending_ = false;
     // Bass output level: hand-set so a bass pluck reads within a few dB (RMS) of the Strat (test F3c)
-    static constexpr double kBassOutputGain = 3.0;
+    static constexpr double kBassOutputGain = 10.0;
+    // Volts at the jack -> the engine's electric output units (monitoring level)
+    static constexpr double kElectricOutputGain = 10.0;
 
     std::array<StringParams, kMaxStrings> stringParams_{};
+    double magWeight_[kMaxStrings]{}; // StringParams::magneticWeight() per physical string
     std::array<FdtdSavString, kMaxStrings> fdtdStrings_{};
     std::array<ModalSavString, kMaxStrings> modalStrings_{};
 
@@ -1042,7 +1103,12 @@ private:
     std::array<std::array<std::vector<double>, kMaxStrings>, 3> modalPickupWeights_{};
 
     Decimator2x decimL_{}, decimR_{}, decimP_{};
-    double piezoPhys_ = 0.0, lastPiezoHost_ = 0.0;
+    bool fresh_ = true, knobsMoving_ = false;
+    unsigned knobTick_ = 0;
+    double volNow_ = 1.0, toneNow_ = 1.0, volTarget_ = 1.0, toneTarget_ = 1.0;
+    double humanize_ = 0.0, touch_ = 0.5;
+    uint64_t humanRng_ = 0x9E3779B97F4A7C15ULL;
+    double piezoPhys_ = 0.0, lastPiezoHost_ = 0.0, lastJackHost_ = 0.0;
     BodyOutputMode bodyOutput_ = BodyOutputMode::Modal;
     double irMix_ = 0.0;
     BodyIrSlot irSlot_{};
@@ -1063,6 +1129,8 @@ private:
                     const double gc = std::clamp(g, 0.6, 1.6);
                     sp.coreRadius *= gc;
                     sp.linearDensity *= gc * gc;
+                    sp.outerDiameter *= gc;
+                    sp.magneticArea *= gc * gc;
                     if (sp.bendingStiffness > 0.0) sp.bendingStiffness *= gc * gc * gc * gc;
                     if (sp.axialStiffness > 0.0) sp.axialStiffness *= gc * gc;
                 }

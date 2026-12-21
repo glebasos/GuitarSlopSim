@@ -23,7 +23,22 @@ Built from the governing equations and peer-reviewed reference papers documented
 - **Path B — Clean Solid-Body Electric:**
   - 10-mode solid-body/neck structural bank coupled **at the bridge** (hand-set, not from the papers). Neck dead spots (Fleischer & Zwicker) arise from neck mobility at the *fret*, which is not modelled, so this bank does not reproduce them.
   - Nonlinear Faraday magnetic pickups (Horton & Moore 2009 / Paiva et al. 2012) with spatial aperture, dual-coil humbucker comb filtering, 5-way selector, asymmetric vertical & symmetric horizontal flux saturation.
+  - Signal level is in real volts at the jack (a hard Strat strum peaks around 0.9 V, a Les Paul around 1.4 V).
   - $4\times 4$ Zero-Delay-Feedback (ZDF) trapezoidal passive guitar electronics (coil $L_p, R_p, C_p$, 250k/500k Volume & Tone pots, 22 nF tone cap, 450 pF cable cap, 1 MΩ amp load).
+
+- **Output stage (`src/core/output_stage.h`):** a dry, calibrated **Line Out** for amp sims, or a built-in tube-style amp + cabinet; a small stereo room for the amp and the acoustic microphones.
+
+---
+
+## Line Out: using an amp sim
+
+Electric guitars and basses have a **Line Out**: the voltage at the guitar's jack, after pickups, pots, cable and input load, with no amp, cabinet, room, saturation or limiter. 0 dBFS = 12.2 dBu (4.46 V peak), the instrument-input full scale many amp sims are calibrated to, so normal playing peaks around −20 dBFS. That is correct; the amp sim adds the gain.
+
+- **In a DAW (`PhysicalGuitar.clap`):** *Electric Output* is **Line Out** by default: put the amp sim right after the plugin. The second output port **Line Out (DI)** always carries the dry mono signal, so you can hear the built-in amp on the main output and feed a sim from the DI at the same time.
+- **In the standalone app:** choose **LINE OUT** in the Output card (Ctrl+L). To reach a sim running in another program, send the app to a virtual audio cable in the Audio tab, or record.
+- **Record to WAV** (Ctrl+R): in Amp mode it saves two files, the amp sound and the dry DI, for re-amping.
+- **Level:** use *Line Out Trim* (−12…+24 dB) if a sim wants a hotter or colder input. The app shows the peak in volts and dBFS. Turn the sim's cabinet on; a DI without one sounds thin and is meant to.
+- Projects saved before this version load as Line Out at their old loudness (+12 dB trim, no room).
 
 ---
 
@@ -31,7 +46,8 @@ Built from the governing equations and peer-reviewed reference papers documented
 
 All techniques act on the strings physically (point operators on the solvers, see [`docs/expressive_techniques_research.md`](docs/expressive_techniques_research.md)); nothing is sample-based.
 
-- **Legato:** hammer-ons (1-DOF finger impact onto the fret), pull-offs (lateral fingertip hook + release at the higher fret), two-hand tapping.
+- **Touch:** normal playing never slaps the frets, fretting a string is silent, fretting a string that still rings adds no slap, and hammer-ons are quieter than a pick stroke. *Touch* (soft…firm) sets the overall picking attack and *Humanize* the small differences between strokes.
+- **Legato:** hammer-ons (1-DOF soft fingertip impact onto the fret), pull-offs (lateral fingertip hook + release at the higher fret), two-hand tapping.
 - **Bends & vibrato:** quasi-static tension from bend semitones, Grimes (2014) lateral displacement, fretboard-radius choke-out, pole-piece offset on magnetic pickups (slight level dip, broken horizontal-flux symmetry), transverse (steel) or axial (nylon) vibrato.
 - **Tremolo bridge:** hardtail / decked / floating 1-DOF bridge; a bend detunes the other strings on a floating trem, whammy dives and flutter.
 - **Harmonics:** natural, artificial, pinch and tapped (rank-2 finger-width touch, impedance-matched).
@@ -65,15 +81,28 @@ Harmonic modes map the played note onto the nearest harmonic (+12, +19, +24, +28
 | CC120 / CC123 | All notes off |
 | CLAP note expressions | Tuning (per-note bend), Vibrato, Pressure |
 
-The standalone app routes the same MIDI messages but always uses the **Lead** wheel mode (no Whammy/MPE selector) and has no Vibrato Rate control (5.5 Hz); those are plugin parameters (a JSON preset loaded in the app sets them too).
+The standalone app routes the same MIDI messages and has the same wheel modes and vibrato rate (Playing card).
 
-Plugin parameters (CLAP, state v4 with the body IR path and the preset build; v2, v3 and 64-byte states still load): Instrument (10: Classical Spruce/Cedar, Dreadnought, Strat, Les Paul, Bass 4/5, 7-string, 8-string, 12-string), Pickup, Volume, Tone, Pick Position, Palm Mute, Pluck Style (Stiff/Medium/Nail/Flesh/Slap/Pop), Play Mode, Palm Distance, Harmonic Number, Harmonic Offset, Slide Time, Finger Squeak, Tremolo Bridge, Fretboard Radius, Pitch Wheel, Vibrato Rate, Action (x0.5–x2.0 of the preset's nut and 12th-fret string height; low = buzzy funk/rock setup, high = clean; changes glide smoothly (about 1 x/s) so a held note does not click; also a slider in the standalone app), Fretless, Body Output (Modal / Piezo + IR), Strum Speed, Strum Alternate, Strum Trigger Key, plus the 3D mic, H-bridge and electronics parameters. The plugin always runs the real-time modal solver; the FDTD solver is an offline reference (10–20× slower than real time) used by `physguitar_render` and `physguitar_tabtool`.
+Plugin parameters (CLAP, state v5 with the body IR path and the preset build; v2–v4 and 64-byte states still load): Instrument (10: Classical Spruce/Cedar, Dreadnought, Strat, Les Paul, Bass 4/5, 7-string, 8-string, 12-string), Pickup, Volume, Tone, Pick Position, Palm Mute, Pluck Style (Stiff/Medium/Nail/Flesh/Slap/Pop), Play Mode, Palm Distance, Harmonic Number, Harmonic Offset, Slide Time, Finger Squeak, Tremolo Bridge, Fretboard Radius, Pitch Wheel, Vibrato Rate, Action (x0.5–x2.0 of the preset's nut and 12th-fret string height; low = buzzy funk/rock setup, high = clean; changes glide smoothly (about 1 x/s) so a held note does not click; also a slider in the standalone app), Fretless, Body Output (Modal / Piezo + IR), Strum Speed, Strum Alternate, Strum Trigger Key, Electric Output (Line Out / Amp), Line Out Trim, Amp Gain / Bass / Mid / Treble, Room, Humanize, Touch, plus the 3D mic, H-bridge and electronics parameters. The plugin always runs the real-time modal solver; the FDTD solver is an offline reference (10–20× slower than real time) used by `physguitar_render` and `physguitar_tabtool`.
 
 ### Strum mode, presets, body IR
 
 - **Strum** (Play Mode 13, keyswitch C1, or C0 on basses / extended layouts): hold a chord anywhere below the trigger octave and it is voiced onto playable fingerings; trigger keys (default C6 up) strum down/up, chuck, arpeggiate, half-strum bass or treble strings; the octave above picks single strings.
 - **JSON presets ("Guitar Builder")**: instrument, tuning per course, fretless, electronics, technique settings and deep build overrides (scale length, per-course gauge, action, pickup positions/heights, coil and pot values). The plugin loads them through CLAP `preset-load`; the standalone saves with Ctrl+S and loads with Ctrl+Shift+O or drag-and-drop. Examples: `presets/`.
 - **Body IR (acoustic instruments)**: Body Output = Piezo + IR replaces the modal radiation with the bridge force through a user-supplied mic/piezo transfer filter (design one with `physguitar_irtool`); no IRs are bundled.
+
+---
+
+## Chords and chord loops (standalone app)
+
+Ten chord pads sit under the fretboard. They start as common open chords, and all of them can be changed: press **Edit chords**.
+
+- **Chord builder:** pick a root and one of 18 types and get the usual shape; the arrows step through its other shapes along the neck. Or click frets (and string names to open / mute a string) to make your own shape; the app names it when it knows the chord.
+- **Fill the pads…** loads the chords that belong to a major or minor key, or the original open set.
+- **Loop:** *+* adds the current chord, up to 16 steps of 1, 2, 4 or 8 beats, with tempo, swing, strength and nine strumming / picking patterns (folk, bass and strum, offbeat, funk with chucks, fingerpicking…). A step follows its pad, so refilling the pads from another key moves the whole loop there. Everything can be edited while it plays.
+- **Ctrl+Space** plays / stops the loop, **←/→** choose the next pad and **Space** strums it. Strumming a pad yourself stops the loop; so does starting a tab.
+- Basses and 7-, 8- and 12-string guitars play the same chords (4-, 5-, 7- and 8-string ones with their own fingering).
+- Pads and loop are remembered between runs and saved in presets (`"chords"` section; the plugin ignores it, use its Strum mode with your DAW's MIDI).
 
 ---
 
@@ -86,7 +115,7 @@ The standalone app plays Guitar Pro tablature through the physical engine (`src/
 - **Techniques mapped to the engine**: ties (no re-attack), hammer-ons / pull-offs, legato and shift slides, slide in/out, bend and whammy curves, vibrato, palm mute, dead notes, let ring, staccato, natural / artificial / pinch / tapped harmonics, tapping, slap / pop, trills, tremolo picking, strums with pick direction, ghost / accented dynamics.
 - **Tunings**: a track within −7…+4 semitones per string of its layout's standard retunes the engine's strings (tension recalibrated); capo is applied as a stopped fret. 4/5-string bass and 7/8-string tracks play on the native instrument (the standalone switches to it, and back to your 6-string guitar for 6-string tracks); other layouts are re-placed by pitch.
 - **App controls**: *Open Tab…* / Ctrl+O / drag-and-drop / a file path on the command line; Enter = play/pause, Home = stop, PgUp/PgDn or `<` `>` = track, click the tab staff to jump to a bar, mouse wheel over it to step bars, *Tab Speed* 25–150 %. The instrument, pluck style, pick position and palm-mute controls apply while a tab plays, and the fretboard follows the tab.
-- **`build/physguitar_tabtool.exe`**: `scan <dir>` (parse check of every file), `info <file>` (tracks, tunings, technique counts), `dump <file> [track] [n]` (engine actions), `render <file> <out.wav> [--track N] [--start S] [--seconds S] [--instrument 0-9]` (offline render through the same player), `gpif <file.gpx> <out.xml>` (extract the GP6 score XML).
+- **`build/physguitar_tabtool.exe`**: `scan <dir>` (parse check of every file), `info <file>` (tracks, tunings, technique counts), `dump <file> [track] [n]` (engine actions), `render <file> <out.wav> [--track N] [--start S] [--seconds S] [--instrument 0-9] [--line-out 0|1] [--amp-gain 0..1]` (offline render through the same player), `gpif <file.gpx> <out.xml>` (extract the GP6 score XML).
 
 ---
 
@@ -99,18 +128,22 @@ cmake --build build
 ```
 
 ### Deliverables in `build/`
-- **`build/PhysicalGuitarApp.exe`** — Real-time standalone Windows desktop simulator (low-latency WASAPI stereo audio + WinMM USB MIDI input + 10 instruments (keys 1–9, 0), a 4–12-course × 15-fret clickable/strummable fretboard drawn with the live vibrating strings, a side-profile string view (P), fretless toggle (F), strum and body-IR controls, chord pads, live oscilloscope, CPU meter, Guitar Pro tab player with a scrolling tab staff).
+- **`build/PhysicalGuitarApp.exe`** — Real-time standalone Windows app (low-latency WASAPI audio, USB MIDI input): 10 instruments, the whole string from nut to saddle drawn to scale with its live vibration, pickups or soundhole, pick and palm position (click a fret to play it, drag across the strings over the body to strum), chord pads, and three cards: Playing, Guitar and Output (Line Out / Amp switch, tone, room, level meter, recorder). Guitar Pro tab player with a scrolling tab staff.
+  - Keys: Z–M and Q–P play notes with the digits 2 3 5 6 7 9 0 as black keys, Shift = harder, Space = strum, ↑/↓ = bend, F1–F12 = technique, Ctrl+1…0 = guitar, Ctrl+L = Line Out / Amp, Ctrl+R = record, Ctrl+F = fretless, Ctrl+P = side view of the string, Ctrl+Space = chord loop, ←/→ = chord pad.
+  - Mouse: right-click a control = its default, wheel over a slider = fine steps, right-click a chord pad = upstroke.
+  - `--snapshot out.png [--view 0|1|2] [--instrument N] [--line-out] [--chords] [--size WxH] [--tab file]` paints one frame to a PNG without a window or sound.
 - **`build/PhysicalGuitar.clap`** — Real-time **CLAP 1.2.2** DAW instrument plugin (copy to `C:\Program Files\Common Files\CLAP\` and scan in REAPER, Bitwig, FL Studio, Studio One, etc.).
 - **`build/physguitar_technique_tests.exe`** — Expressive-technique tests: harmonic selectivity, hammer-on/pull-off pitch against the model's own fretted pitch, bend/vibrato cache and energy behaviour, floating-tremolo droop, choke-out, slide stability and squeak pitch, slap/pop, body tap, the performance layer (legato, harmonic mapping, MPE, keyswitches, all 12 modes) and pickup level under bends.
 - **`build/physguitar_tests.exe`** — Automated physical verification & real-time CPU benchmark suite (energy conservation, FFT pitch/inharmonicity, fret buzz + 4-semitone bend sweep, Christensen–Vistisen SPD & modes, sympathetic resonance, RLC circuit & pickup nonlinearity, multi-chord stability audit).
-- **`build/physguitar_dsp_tests.exe`** — FFT, partitioned convolver, IR slot and IR design tests.
-- **`build/physguitar_feature_tests.exe`** — Chord voicer, strum mode, variable string layouts (bass intonation, 12-string courses, fretless, passivity for every layout), string visualization snapshot, JSON presets.
+- **`build/physguitar_dsp_tests.exe`** — FFT, partitioned convolver, IR slot and IR design tests; output stage (Line Out exactness and level, amp bounds) and playing feel (silent fretting, no fret slap at normal force, no slap when re-fretting a ringing string, hammer-on against a clean pick).
+- **`build/physguitar_feature_tests.exe`** — Chord voicer, strum mode, variable string layouts (bass intonation, 12-string courses, fretless, passivity for every layout), string visualization snapshot, JSON presets, chord library and chord loop.
 - **`build/physguitar_irtool.exe`** — Designs a regularized mic/piezo transfer-filter IR from two recordings.
 - **`build/test_clap_host.exe`** — End-to-end CLAP host loader & audio verification test for `PhysicalGuitar.clap`.
 - **`build/physguitar_tabtool.exe`** — Guitar Pro tab tool: parse scan, track info, action dump and offline WAV render of a tab through the engine.
 - **`build/physguitar_render.exe`** — Offline 24-bit stereo WAV showcase renderer (writes 6 demos into `renders/`; `physguitar_render --expressive` writes the technique demos into `renders/expressive/` instead and leaves the six reference renders untouched).
 
 ### Rendered Audio Demos (`renders/`)
+Electrics play through the built-in amp; `04`–`06` also come as `…_line_out.wav`, the dry signal at its true level, to try in your amp sim.
 1. `renders/01_classical_spruce_arpeggio.wav` — European Spruce classical nylon arpeggio
 2. `renders/02_classical_cedar_warm.wav` — Western Red Cedar classical nylon arpeggio
 3. `renders/03_acoustic_dreadnought_strum.wav` — Sitka Spruce steel-string dreadnought strumming

@@ -153,6 +153,18 @@ public:
         }
         art_.setFretless(on);
     }
+    // Add a static triangular deflection of height h at x (silent fretting; velocity untouched)
+    void shiftRestShape(double x, double h) {
+        const double L = p_.length;
+        if (h == 0.0 || x <= 0.0 || x >= L) return;
+        for (int i = 0; i < N_; ++i) {
+            const double xi = (i + 1) * h_;
+            const double d = h * ((xi < x) ? xi / x : std::max(0.0, (L - xi) / (L - x)));
+            q_[0][i] += d;
+            qPrev_[0][i] += d;
+        }
+        art_.addPreload(effectiveTension_ * h / (L - x));
+    }
     double contactEnergy() const { return contactEnergy_; } // accumulated barrier potential (J*steps)
     StringArticulation& articulation() { return art_; }
     const StringArticulation& articulation() const { return art_; }
@@ -187,6 +199,11 @@ public:
         //      (coefficients are TOTALS, grid-independent; springs implicit & centered)
         Probe probe{this};
         art_.advance(probe, frame_);
+        if (frame_.refret) {
+            shiftRestShape(frame_.refretFromX, -frame_.refretFromH);
+            shiftRestShape(frame_.refretToX, frame_.refretToH);
+            art_.catchString(probe, frame_);
+        }
         if (++ctrlCount_ >= kCtrlInterval) {
             ctrlCount_ = 0;
             if (art_.updateControl()) effectiveTension_ = art_.tension();
@@ -211,6 +228,8 @@ public:
                 fExt_[1][idx] += fr.F[1] * wt;
             });
         }
+
+        if (!cfg_.rigidBridge) fExt_[0][N_ - 1] -= art_.bridgePreload();
 
         // 4. Evaluate nonlinear potential V'(q^n) and SAV vector g^n = grad V' / sqrt(2*(V'+eps))
         //    Also populates Hunt-Crossley dissipative barrier damping into cExtra_[0]
@@ -323,7 +342,7 @@ public:
         const double coeff = betaDotV0 / denom;
 
         BridgePrep prep{};
-        prep.deltaTension = deltaTension_;
+        prep.deltaTension = art_.dynamicTension(deltaTension_, frame_.refret);
 
         for (int pol = 0; pol < 2; ++pol) {
             for (int i = 0; i < N_; ++i) {

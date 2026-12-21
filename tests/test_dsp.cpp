@@ -4,6 +4,8 @@
 
 #include "core/guitar_engine.h"
 #include "core/ir_design.h"
+#include "core/output_stage.h"
+#include "core/performance_layer.h"
 #include "core/partitioned_convolver.h"
 #include "core/wav_reader.h"
 #include "core/wav_writer.h"
@@ -249,6 +251,154 @@ static void testEngineOutputSwitch() {
     check(true, "Level of the delta-IR piezo path vs. modal radiation (informative)", ratios);
 }
 
+// Line out: calibrated, strictly linear, dry; amp / room paths bounded; nothing allocates
+static void testOutputStage() {
+    std::printf("\n[O] Output stage: line out, amp, room\n");
+    auto e = std::make_unique<pg::GuitarEngine>();
+    auto run = [&](pg::InstrumentType t, pg::ElectricOutput mode, double vel, double trimDb, double ampGain, double& volts,
+                   double& err, double& peak, long long& allocs) {
+        e->init(t, 48000.0);
+        pg::PerformanceLayer perf;
+        perf.init(48000.0);
+        pg::OutputStage out;
+        out.setElectricOutput(mode);
+        out.setLineTrimDb(trimDb);
+        out.setAmp(ampGain, 0.5, 0.5, 0.5);
+        out.init(48000.0);
+        perf.strumChord(*e, {0, 2, 2, 1, 0, 0}, true, 25.0, vel, pg::PluckStyle::MediumPick);
+        const double g = std::pow(10.0, trimDb / 20.0) / pg::OutputStage::kLineFullScaleVolts;
+        volts = err = peak = 0.0;
+        const long long a0 = gAllocs.load();
+        for (int i = 0; i < 48000; ++i) {
+            perf.tick(*e);
+            double l, r, oL, oR;
+            e->stepHostSample(l, r);
+            out.process(*e, l, r, oL, oR);
+            const double v = e->lastJackVolts();
+            volts = std::max(volts, std::abs(v));
+            err = std::max({err, std::abs(oL - g * v), std::abs(oR - g * v), std::abs(out.di() - (e->isElectric() ? g * v : out.di()))});
+            peak = std::max({peak, std::abs(oL), std::abs(oR)});
+        }
+        allocs = gAllocs.load() - a0;
+    };
+    double v, err, pk;
+    long long al;
+    run(pg::InstrumentType::ElectricStrat, pg::ElectricOutput::LineOut, 0.95, 0.0, 0.3, v, err, pk, al);
+    check(err < 1e-12, "O1 Line Out = jack volts / 4.46 V, sample exact (no saturation, EQ or room)", fmt("max error %.2e", err));
+    check(v > 0.4 && v < 1.8, "O2 Strat hard strum gives a real single-coil level (0.4-1.8 V peak)", fmt("%.2f V", v));
+    check(al == 0, "O3 process() does not allocate");
+    run(pg::InstrumentType::ElectricLesPaulPAF, pg::ElectricOutput::LineOut, 1.0, 24.0, 0.3, v, err, pk, al);
+    check(v > 0.7 && v < 3.0 && err < 1e-10 && pk > 1.0, "O4 PAF 0.7-3 V; +24 dB trim passes full scale without bending", fmt("%.2f V, peak %.2f FS", v, pk));
+    bool bounded = true;
+    std::string lv;
+    for (double g : {0.0, 0.3, 0.6, 1.0}) {
+        run(pg::InstrumentType::ElectricLesPaulPAF, pg::ElectricOutput::Amp, 0.9, 0.0, g, v, err, pk, al);
+        bounded &= pk > 0.05 && pk < 1.0 && al == 0;
+        lv += fmt("%.2f ", pk);
+    }
+    check(bounded, "O5 Amp: audible and below full scale at every gain", "peaks " + lv);
+    run(pg::InstrumentType::AcousticDreadnought, pg::ElectricOutput::Amp, 0.9, 0.0, 0.3, v, err, pk, al);
+    check(pk > 0.15 && pk < 1.0, "O6 Acoustic strum level", fmt("peak %.2f FS", pk));
+}
+
+// How it feels to play: silent fretting, no slap at normal force, hammer-ons softer than a pick
+static void testPlayingFeel() {
+    std::printf("\n[P] Playing feel\n");
+    auto e = std::make_unique<pg::GuitarEngine>();
+    auto peakOver = [&](int n) { double pk = 0.0, l, r; for (int i = 0; i < n; ++i) { e->stepHostSample(l, r); pk = std::max(pk, std::abs(l)); } return pk; };
+    for (auto t : {pg::InstrumentType::ClassicalSpruce, pg::InstrumentType::AcousticDreadnought, pg::InstrumentType::ElectricStrat}) {
+        const std::string nm = pg::instrumentName(t);
+        const auto style = (t == pg::InstrumentType::ClassicalSpruce) ? pg::PluckStyle::FingerNail : pg::PluckStyle::MediumPick;
+        // P1: putting a finger down and lifting it, against a normal pluck
+        double press = 0.0, lift = 0.0, pluck = 0.0;
+        for (int s : {0, 2, 4}) {
+            e->init(t, 48000.0);
+            e->setFret(s, 5, 1.0);
+            press = std::max(press, peakOver(9600));
+            e->setFret(s, 0, 1.0);
+            lift = std::max(lift, peakOver(9600));
+            e->pluckString(s, pg::makePluckPreset(style, 0.6, 0.82, true));
+            pluck = std::max(pluck, peakOver(9600));
+        }
+        const double dB = 20.0 * std::log10(std::max(press, lift) / pluck);
+        check(dB < -12.0, ("P1 " + nm + ": fretting is far below a pluck (was +10 dB and more)").c_str(), fmt("%.1f dB", dB));
+        // P2: fretted chord level follows velocity, not the action
+        auto strum = [&](double vel, double action) {
+            e->init(t, 48000.0);
+            e->setActionScale(action, true);
+            pg::PerformanceLayer perf;
+            perf.init(48000.0);
+            perf.strumChord(*e, {0, 2, 2, 1, 0, 0}, true, 25.0, vel, style);
+            double pk = 0.0, l, r, contact = 0.0; // contactEnergy() accumulates over re-inits
+            for (int s = 0; s < e->numStrings(); ++s) contact -= e->modalString(s).contactEnergy();
+            for (int i = 0; i < 24000; ++i) { perf.tick(*e); e->stepHostSample(l, r); pk = std::max(pk, std::abs(l)); }
+            for (int s = 0; s < e->numStrings(); ++s) contact += e->modalString(s).contactEnergy();
+            return std::pair<double, double>(pk, contact);
+        };
+        const auto soft = strum(0.35, 1.0), softHi = strum(0.35, 1.8), mid = strum(0.65, 1.0), hard = strum(1.0, 1.0);
+        check(hard.first > 2.0 * soft.first && softHi.first < 1.5 * soft.first,
+              ("P2 " + nm + ": chord level follows velocity, not string height").c_str(),
+              fmt("soft %.2f, soft with high action %.2f, hard %.2f", soft.first, softHi.first, hard.first));
+        check(mid.second < 1e-5 && mid.second < 0.02 * hard.second + 1e-12, ("P3 " + nm + ": normal playing does not slap the frets").c_str(), fmt("contact at 0.65: %.1e, at 1.0: %.1e", mid.second, hard.second));
+        // P4: hammer-on against a clean pick of the same note on a quiet string. (Not against a
+        // re-pick over the ringing note: that once carried a fretting slap of its own, see P5,
+        // and flattered the hammer-on by 15 dB.) The original engine: -2.8/+18.0, -2.6/+9.8 and
+        // +2.4/+5.6 dB (level/brightness; classical, dreadnought, Strat). What is left above the
+        // pick is the string landing on the fret wire.
+        auto second = [&](bool hammer) {
+            double pk = 0.0, hf = 0.0;
+            for (const auto& g : {std::array<int, 3>{2, 5, 7}, {3, 2, 4}}) {
+                e->init(t, 48000.0);
+                e->setFret(g[0], hammer ? g[1] : g[2], 1.0);
+                if (hammer) e->pluckString(g[0], pg::makePluckPreset(style, 0.6, 0.82, true));
+                peakOver(19200);
+                if (hammer) e->hammerOn(g[0], g[2], 0.51);
+                else { e->pluckString(g[0], pg::makePluckPreset(style, 0.6, 0.82, true)); }
+                double l, r, p1 = 0.0, p2 = 0.0;
+                for (int i = 0; i < 2400; ++i) { // second difference: +12 dB/oct towards the attack click
+                    e->stepHostSample(l, r);
+                    pk += l * l;
+                    if (i > 1) { const double d = l - 2.0 * p1 + p2; hf += d * d; }
+                    p2 = p1; p1 = l;
+                }
+            }
+            return std::pair<double, double>(pk, hf);
+        };
+        const auto h = second(true), p = second(false);
+        const double dLvl = 10.0 * std::log10(h.first / p.first), dHf = 10.0 * std::log10(h.second / p.second);
+        check(dLvl < -1.5 && dLvl > -15.0 && dHf < 7.0, ("P4 " + nm + ": a hammer-on is quieter than a clean pick, its fret landing at most 7 dB brighter").c_str(),
+              fmt("level %.1f dB, attack brightness %.1f dB", dLvl, dHf));
+    }
+}
+
+// P5: fretting a string that still rings must not add an attack of its own (tab riffs under "let
+// ring", chord changes): the finger used to yank the string onto the fret, a slap 4-7 times as
+// sharp as the pick stroke. Low E, fret 9, then 11 while the 9 still sounds, same stroke.
+static void testRefretRinging() {
+    std::printf("\n=== P5: fretting a ringing string ===\n");
+    for (InstrumentType t : {InstrumentType::ElectricStrat, InstrumentType::AcousticDreadnought, InstrumentType::ClassicalSpruce}) {
+        auto eng = std::make_unique<GuitarEngine>();
+        auto out = std::make_unique<OutputStage>();
+        eng->init(t, 48000.0);
+        out->init(48000.0);
+        double step[2] = {0.0, 0.0}, last = 0.0;
+        for (int i = 0; i < 48000; ++i) {
+            const int k = i < 36000 ? 0 : 1;
+            if (i == 0 || i == 36000) {
+                eng->setFret(0, k ? 11 : 9, 1.0);
+                eng->pluckString(0, makePluckPreset(PluckStyle::MediumPick, 0.49, 0.82, true));
+            }
+            double l, r, a, b;
+            eng->stepHostSample(l, r);
+            out->process(*eng, l, r, a, b);
+            if (i % 36000 < 2400) step[k] = std::max(step[k], std::abs(a - last));
+            last = a;
+        }
+        check(step[1] < 1.6 * step[0], (std::string("P5 ") + instrumentName(t) + ": re-fretting a ringing string adds no slap (sharpest edge < 1.6x the first stroke's)").c_str(),
+              std::to_string(step[1] / step[0]) + "x");
+    }
+}
+
 int main() {
     std::printf("PhysicalGuitar DSP tests (user IR slot, roadmap 2.1a)\n");
     testConvolverExact();
@@ -257,6 +407,9 @@ int main() {
     testWavAndResample();
     testFilterDesign();
     testEngineOutputSwitch();
+    testOutputStage();
+    testPlayingFeel();
+    testRefretRinging();
     if (gFails) { std::printf("\n%d DSP TEST(S) FAILED\n", gFails); return 1; }
     std::printf("\nALL DSP TESTS PASSED\n");
     return 0;

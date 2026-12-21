@@ -4,6 +4,7 @@
 //   physguitar_tabtool info <file>                    tracks, tunings, bars, tempo
 //   physguitar_tabtool render <file> <out.wav> [--track N] [--seconds S] [--instrument 0-9]
 
+#include "core/output_stage.h"
 #include "core/wav_writer.h"
 #include "tab/gp_reader.h"
 #include "tab/tab_compiler.h"
@@ -121,7 +122,7 @@ int info(const fs::path& file) {
     return 0;
 }
 
-int render(const fs::path& file, const fs::path& outWav, int track, double seconds, int instrument, double start) {
+int render(const fs::path& file, const fs::path& outWav, int track, double seconds, int instrument, double start, bool lineOut, double ampGain) {
     Song s = loadSong(readFile(file));
     const auto playable = playableTracks(s);
     if (playable.empty()) { std::puts("no playable guitar track"); return 1; }
@@ -156,7 +157,11 @@ int render(const fs::path& file, const fs::path& outWav, int track, double secon
     const double total = std::min(seconds > 0 ? seconds : 1e9, tab.duration + 2.5 - start);
     const size_t n = static_cast<size_t>(total * fs);
     std::vector<double> L(n), R(n);
-    const double gain = engine.isElectric() ? 0.28 : 0.0022;
+    engine.setHumanize(0.4);
+    pg::OutputStage out;
+    out.setElectricOutput(lineOut ? pg::ElectricOutput::LineOut : pg::ElectricOutput::Amp);
+    out.setAmp(ampGain, 0.5, 0.5, 0.5);
+    out.init(fs);
     size_t nonFinite = 0;
     double peak = 0.0, sumSq = 0.0;
     const auto r0 = std::chrono::steady_clock::now();
@@ -165,15 +170,15 @@ int render(const fs::path& file, const fs::path& outWav, int track, double secon
         double l = 0, r = 0;
         engine.stepHostSample(l, r);
         if (!std::isfinite(l) || !std::isfinite(r)) { ++nonFinite; l = r = 0; }
-        L[i] = std::tanh(l * gain);
-        R[i] = std::tanh(r * gain);
+        out.process(engine, l, r, L[i], R[i]);
         peak = std::max(peak, std::abs(L[i]));
         sumSq += L[i] * L[i];
     }
     const double renderS = std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
     std::printf("rendered %.1f s in %.1f s (%.2fx realtime) | peak %.3f rms %.4f | non-finite %zu\n",
                 total, renderS, total / renderS, peak, std::sqrt(sumSq / std::max<size_t>(1, n)), nonFinite);
-    pg::writeWav24(outWav.string(), L, R, fs, false, 0.0);
+    const auto outU8 = outWav.u8string();
+    pg::writeWav24(std::string(outU8.begin(), outU8.end()), L, R, fs, false, 0.0);
     return nonFinite ? 1 : 0;
 }
 
@@ -204,7 +209,7 @@ int dump(const fs::path& file, int track, int count) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 3) {
-        std::puts("usage: physguitar_tabtool scan <dir> | info <file> | render <file> <out.wav> [--track N] [--seconds S] [--instrument I]");
+        std::puts("usage: physguitar_tabtool scan <dir> | info <file> | render <file> <out.wav> [--track N] [--seconds S] [--start S] [--instrument I] [--line-out 0|1] [--amp-gain 0..1]");
         return 2;
     }
     const std::wstring cmd = argv[1];
@@ -220,15 +225,18 @@ int wmain(int argc, wchar_t** argv) {
         if (cmd == L"dump") return dump(argv[2], argc > 3 ? _wtoi(argv[3]) : -1, argc > 4 ? _wtoi(argv[4]) : 40);
         if (cmd == L"render" && argc >= 4) {
             int track = -1, instrument = 3;
-            double seconds = 0.0, start = 0.0;
+            double seconds = 0.0, start = 0.0, ampGain = 0.3;
+            bool lineOut = false;
             for (int i = 4; i + 1 < argc; i += 2) {
                 const std::wstring k = argv[i];
                 if (k == L"--track") track = _wtoi(argv[i + 1]);
                 else if (k == L"--seconds") seconds = _wtof(argv[i + 1]);
                 else if (k == L"--instrument") instrument = _wtoi(argv[i + 1]);
                 else if (k == L"--start") start = _wtof(argv[i + 1]);
+                else if (k == L"--line-out") lineOut = _wtoi(argv[i + 1]) != 0;
+                else if (k == L"--amp-gain") ampGain = _wtof(argv[i + 1]);
             }
-            return render(argv[2], argv[3], track, seconds, instrument, start);
+            return render(argv[2], argv[3], track, seconds, instrument, start, lineOut, ampGain);
         }
     } catch (const std::exception& e) {
         std::printf("error: %s\n", e.what());

@@ -215,7 +215,7 @@ public:
             const double posJitter = 0.008 * (s - 0.5 * (nc_ - 1)) * (5.0 / std::max(1, nc_ - 1));
             const double velAccent = velocity01 * (downstroke ? (1.0 - 0.04 * idx) : (0.90 + 0.02 * idx));
             const PluckEvent ev = makePluckPreset(style, std::clamp(velAccent, 0.1, 1.0), pickPosNorm_ + posJitter, downstroke);
-            const int64_t delay = static_cast<int64_t>(std::llround(idx * stepSec * hostFs_));
+            const int64_t delay = static_cast<int64_t>(std::llround(strumStep(engine, idx, count) * stepSec * hostFs_));
             schedulePluck(sampleClock_ + delay, s, ev);
         }
         nextDownstroke_ = !downstroke;
@@ -811,16 +811,7 @@ private:
 
     // Returns the picked string for single-string picks, else -1
     int noteOnStrum(GuitarEngine& engine, int key, double vel) {
-        if (isStrumPick(key)) {
-            const int s = key - strumTrigger_ - 12;
-            if (s < 0 || s >= nc_ || strumFrets_[s] < 0) return -1;
-            const int f = strumFrets_[s];
-            clearGestures(engine, s);
-            beginVoice(engine, s, engine.courseParams(s).midiNoteOpen + f, f);
-            engine.setFret(s, f, 1.0);
-            schedulePluck(sampleClock_ + settleSamples(f), s, makePluckPreset(pluckStyle_, vel, pickPosNorm_, true));
-            return s;
-        }
+        if (isStrumPick(key)) return pickChordString(engine, key - strumTrigger_ - 12, vel);
         if (!isStrumTrigger(key)) {
             if (key < 0 || key > 127) return -1;
             if (!chordHeld_[key]) { chordHeld_[key] = 1; ++nChordHeld_; }
@@ -828,7 +819,40 @@ private:
             return -1;
         }
         const auto act = static_cast<StrumAction>(key - strumTrigger_);
-        if (act >= StrumAction::Count) return -1;
+        if (act < StrumAction::Count) strumAction(engine, act, vel);
+        return -1;
+    }
+
+public:
+    // ---- the chord hand and the strumming hand, one gesture at a time (also used by ChordPlayer)
+    // Moves the fretting hand to a new shape: strings it leaves stop ringing, common tones go on
+    void setChordShape(GuitarEngine& engine, const std::array<int, kMaxStrings>& frets) {
+        syncEngine(engine);
+        for (int s = 0; s < nc_; ++s) {
+            if (voices_[s].note >= 0 && voices_[s].fret != frets[s]) releaseString(engine, s);
+            strumFrets_[s] = frets[s];
+        }
+    }
+    // The fingers leave for the next shape a moment early: strings that will change are damped now,
+    // so that no fret closes on a string in full swing
+    void leaveChordFor(GuitarEngine& engine, const std::array<int, kMaxStrings>& next) {
+        syncEngine(engine);
+        for (int s = 0; s < nc_; ++s)
+            if (voices_[s].note >= 0 && voices_[s].fret != next[s]) releaseString(engine, s);
+    }
+    // Picks one string of the current shape; returns it, or -1 when the shape mutes it
+    int pickChordString(GuitarEngine& engine, int s, double vel) {
+        syncEngine(engine);
+        if (s < 0 || s >= nc_ || strumFrets_[s] < 0) return -1;
+        const int f = strumFrets_[s];
+        clearGestures(engine, s);
+        beginVoice(engine, s, engine.courseParams(s).midiNoteOpen + f, f);
+        engine.setFret(s, f, 1.0);
+        schedulePluck(sampleClock_ + settleSamples(f), s, makePluckPreset(pluckStyle_, vel, pickPosNorm_, true));
+        return s;
+    }
+    void strumAction(GuitarEngine& engine, StrumAction act, double vel) {
+        syncEngine(engine);
         // Harder hits strum faster; arpeggios step slower
         const double dur = strumMs_ * (1.45 - 0.9 * vel);
         int lo = 0, hi = nc_ - 1;
@@ -872,14 +896,17 @@ private:
         case StrumAction::Choke:
             for (int s = 0; s < nc_; ++s) {
                 if (voices_[s].note >= 0) releaseString(engine, s);
-                engine.setLeftHandMute(s, 1.0); // the whole hand clamps down
+                // the whole hand flattens onto the strings, away from the frets it was holding
+                engine.setFret(s, 0, 1.0);
+                engine.setLeftHandMute(s, 1.0, 0.293 * engine.courseParams(s).length);
             }
             break;
         default: break;
         }
         if (act != StrumAction::Choke) lastStrumSample_ = sampleClock_;
-        return -1;
     }
+
+private:
 
     // Strum strings lo..hi of the current shape. dead = fretting hand lifted (chuck).
     void strumRange(GuitarEngine& engine, bool down, int lo, int hi, double durMs, double vel, bool dead, double velScale) {
@@ -924,7 +951,7 @@ private:
             const double accent = vel * velScale * (down ? (1.0 - 0.04 * idx) : (0.90 + 0.02 * idx));
             const PluckEvent ev = makePluckPreset(dead ? PluckStyle::MediumPick : pluckStyle_, std::clamp(accent, 0.1, 1.0),
                                                   pickPosNorm_ + posJitter, down);
-            schedulePluck(sampleClock_ + settle + static_cast<int64_t>(std::llround(idx * stepSec * hostFs_)), s, ev);
+            schedulePluck(sampleClock_ + settle + static_cast<int64_t>(std::llround(strumStep(engine, idx, count) * stepSec * hostFs_)), s, ev);
         }
     }
 
@@ -945,6 +972,14 @@ private:
         return true;
     }
 
+    // Position of stroke idx in a strum, in steps: the hand never crosses the strings evenly
+    double strumStep(const GuitarEngine& engine, int idx, int count) {
+        if (idx == 0 || engine.humanize() <= 0.0) return idx;
+        rng_ = rng_ * 1664525u + 1013904223u;
+        const double u = static_cast<double>(rng_ >> 8) / 8388608.0 - 1.0;
+        return idx + (idx < count - 1 ? 0.45 : 0.25) * engine.humanize() * u;
+    }
+
     void schedulePluck(int64_t atSample, int s, const PluckEvent& ev) {
         PendingAction a;
         a.stringIdx = s;
@@ -963,6 +998,7 @@ private:
     }
 
     double hostFs_ = 48000.0;
+    uint32_t rng_ = 0x1234567u;
     int64_t sampleClock_ = 0;
     double handFretPos_ = 2.0;
     bool nextDownstroke_ = true;
