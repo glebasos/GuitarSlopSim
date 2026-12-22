@@ -1,8 +1,9 @@
 #pragma once
 
-// "Guitar Setup" tab: every parameter of guitar_build.h, editable while playing.
+// Guitar setup: every parameter of guitar_build.h, editable while playing. The app shows all of it
+// on its "Guitar Setup" tab, the plugin window on two pages, Strings and Build.
 // Number fields: drag sideways, mouse wheel (Shift = fine) or click and type; right-click puts
-// the instrument's own value back. The view edits its own copy of the setup; the app collects
+// the instrument's own value back. The view edits its own copy of the setup; the owner collects
 // finished edits with takeCommit() (debounced, because applying one re-initialises the strings).
 
 #include "core/electric_path.h"
@@ -43,10 +44,22 @@ enum class SetupAction { None, SelectInstrument, LoadPreset, SavePreset, Strum }
 
 class SetupView {
 public:
-    // Follow the app's state unless the user is in the middle of an edit
-    void sync(const GuitarSetup& app) {
-        if (!dirty_ && !dragging_ && editId_ < 0 && !inMenu_) m_ = app;
+    // All: with the guitar menu, for a window without one of its own
+    enum class Page { All, Strings, Build };
+
+    SetupView() = default;
+    ~SetupView() { *alive_ = false; }
+    SetupView(const SetupView&) = delete;
+    SetupView& operator=(const SetupView&) = delete;
+
+    // Follow the owner's state unless the user is in the middle of an edit. True = something changed
+    bool sync(const GuitarSetup& now) {
+        if (dirty_ || dragging_ || editId_ >= 0 || inMenu_ || m_ == now) return false;
+        m_ = now;
+        return true;
     }
+    // Fretboard radii (m) to choose from, where only these can be set. Empty = any
+    void setRadiusChoices(std::vector<double> radii) { radii_ = std::move(radii); }
     const GuitarSetup& setup() const { return m_; }
     bool isDragging() const { return dragging_; }
     bool isEditing() const { return editId_ >= 0; }
@@ -72,19 +85,33 @@ public:
         return {};
     }
 
-    void paint(HDC hdc, RECT area, const look::Fonts& fonts) {
+    // area and the mouse positions are in units of 1 / scale pixels
+    void paint(HDC hdc, RECT area, const look::Fonts& fonts, Page page = Page::All, float scale = 1.0f) {
+        k_ = scale;
+        colW_ = page == Page::All ? 235 : 300;
         refresh();
         cells_.clear();
         tips_.clear();
         nextId_ = 0;
-        hdc_ = hdc; fUi_ = fonts.get(look::Type::Head, 1.0f); fSmall_ = fonts.get(look::Type::Label, 1.0f);
+        hdc_ = hdc; fUi_ = fonts.get(look::Type::Head, k_); fSmall_ = fonts.get(look::Type::Label, k_);
         const int w = 1000;
         const int x0 = area.left + std::max(20, static_cast<int>(area.right - area.left - w) / 2);
         int y = area.top + 12;
-        paintHeader(x0, y);
+        paintHeader(x0, y, page);
         y += 42;
-        y = paintStrings(x0, y, w) + 16;
-        paintParams(x0, y);
+        if (page != Page::Build) y = paintStrings(x0, y, w) + 16;
+        const int gap = page == Page::All ? 20 : 50;
+        const auto col = [&](int i) { return x0 + i * (colW_ + gap); };
+        if (page == Page::All) {
+            const int end = paintPitch(col(0), y);
+            paintCustomMaterial(col(0), end + 8);
+            paintBuild(col(1), col(2), col(3), y);
+        } else if (page == Page::Strings) {
+            paintPitch(col(0), y);
+            paintCustomMaterial(col(1), y);
+        } else {
+            paintBuild(col(0), col(1), col(2), y);
+        }
         SelectObject(hdc, fSmall_);
         RECT hint{x0, area.bottom - 24, x0 + w, area.bottom - 6};
         text(hint, L"Drag, scroll (Shift = fine) or click and type to change a value.  Right-click: back to the instrument's own.  "
@@ -127,11 +154,13 @@ public:
         if (dragMoved_) { if (dirty_) dirtyMs_ = GetTickCount64(); }
         else if (!wasEditing_) beginEdit(dragId_);
     }
-    void onMouseWheel(int mx, int my, int delta, bool fine) {
+    // False when there is nothing to change under the mouse
+    bool onMouseWheel(int mx, int my, int delta, bool fine) {
         const int hit = cellAt(mx, my);
-        if (hit < 0) return;
+        if (hit < 0) return false;
         finishEdit(true);
         nudge(cells_[static_cast<size_t>(hit)].id, delta > 0 ? 1 : -1, fine);
+        return true;
     }
     // While a value is being typed the keyboard belongs to the field
     void onKeyDown(WPARAM vk) {
@@ -166,6 +195,10 @@ private:
     };
 
     GuitarSetup m_{};
+    std::vector<double> radii_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true); // a menu may outlive a plugin's window
+    float k_ = 1.0f;     // pixels per unit
+    int colW_ = 235;     // column of the lower half
     bool dirty_ = false;
     ULONGLONG dirtyMs_ = 0;
     std::vector<Cell> cells_;
@@ -273,7 +306,11 @@ private:
     }
 
     // ---------------------------------------------------------------- drawing
-    void box(RECT r, COLORREF f, COLORREF border, int rad = 6) {
+    int px(int v) const { return static_cast<int>(std::lround(k_ * static_cast<float>(v))); }
+    RECT px(const RECT& r) const { return {px(r.left), px(r.top), px(r.right), px(r.bottom)}; }
+    void box(RECT r, COLORREF f, COLORREF border) {
+        r = px(r);
+        const int rad = px(6);
         HBRUSH br = CreateSolidBrush(f);
         HPEN pen = CreatePen(PS_SOLID, 1, border);
         HGDIOBJ ob = SelectObject(hdc_, br), op = SelectObject(hdc_, pen);
@@ -283,6 +320,7 @@ private:
     }
     void box(RECT r, COLORREF f) { box(r, f, f); }
     void text(RECT r, const std::wstring& t, COLORREF c, UINT align) {
+        r = px(r);
         SetTextColor(hdc_, c);
         SetBkMode(hdc_, TRANSPARENT);
         DrawTextW(hdc_, t.c_str(), static_cast<int>(t.size()), &r, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -300,7 +338,7 @@ private:
     void arrow(int x, int y, COLORREF c) {
         HBRUSH br = CreateSolidBrush(c);
         HGDIOBJ ob = SelectObject(hdc_, br), op = SelectObject(hdc_, GetStockObject(NULL_PEN));
-        const POINT t[3] = {{x - 4, y - 2}, {x + 5, y - 2}, {x, y + 3}};
+        const POINT t[3] = {{px(x - 4), px(y - 2)}, {px(x + 5), px(y - 2)}, {px(x), px(y + 3)}};
         Polygon(hdc_, t, 3);
         SelectObject(hdc_, ob); SelectObject(hdc_, op);
         DeleteObject(br);
@@ -325,12 +363,14 @@ private:
             if (items[i].empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             else AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == checked ? MF_CHECKED : 0u), i + 1, items[i].c_str());
         }
-        POINT p{r.left, r.bottom + 2};
+        POINT p{px(r.left), px(r.bottom + 2)};
         ClientToScreen(hwnd, &p);
+        const auto life = alive_;
         inMenu_ = true;
         const int sel = static_cast<int>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, hwnd, nullptr));
-        inMenu_ = false;
         DestroyMenu(menu);
+        if (!*life) return -1;
+        inMenu_ = false;
         return sel - 1;
     }
 
@@ -377,7 +417,7 @@ private:
     static constexpr int kRow = 24;
     void label(int x, int y, int w, const wchar_t* t) { SelectObject(hdc_, fSmall_); text({x, y, x + w, y + kRow}, t, kSoft, DT_LEFT); }
     void title(int x, int y, const wchar_t* t) { SelectObject(hdc_, fUi_); text({x, y, x + 240, y + 22}, t, kInk, DT_LEFT); }
-    static constexpr int kColW = 235, kValW = 96;
+    static constexpr int kValW = 96;
     void about(RECT r, std::wstring name, const wchar_t* what) { tips_.push_back({look::toF(r), std::move(name), what, {}}); }
     // What a row of the lower half sets, by its label
     static const wchar_t* rowTip(const wchar_t* l) {
@@ -423,15 +463,15 @@ private:
         return L"";
     }
     void numRow(int x, int& y, const wchar_t* l, const Num& n) {
-        label(x, y, kColW - kValW - 4, l);
-        about({x, y, x + kColW, y + kRow}, l, rowTip(l));
-        numCell({x + kColW - kValW, y + 1, x + kColW, y + kRow - 1}, n);
+        label(x, y, colW_ - kValW - 4, l);
+        about({x, y, x + colW_, y + kRow}, l, rowTip(l));
+        numCell({x + colW_ - kValW, y + 1, x + colW_, y + kRow - 1}, n);
         y += kRow;
     }
     template <class InfoFn> void enumRow(int x, int& y, const wchar_t* l, int* v, int count, int defIdx, InfoFn info) {
         label(x, y, 84, l);
-        about({x, y, x + kColW, y + kRow}, l, rowTip(l));
-        enumCell({x + 84, y + 1, x + kColW, y + kRow - 1}, v, count, defIdx, info);
+        about({x, y, x + colW_, y + kRow}, l, rowTip(l));
+        enumCell({x + 84, y + 1, x + colW_, y + kRow - 1}, v, count, defIdx, info);
         y += kRow;
     }
     template <class InfoFn> void enumCell(RECT r, int* v, int count, int defIdx, InfoFn info) {
@@ -442,20 +482,48 @@ private:
     }
 
     // ---------------------------------------------------------------- header
-    void paintHeader(int x, int y) {
+    void paintHeader(int x, int y, Page page) {
         auto next = [&](int w) { RECT r{x, y, x + w, y + 30}; x += w + 8; return r; };
-        const RECT rInst = next(190);
-        about(rInst, L"Guitar", L"The instrument that this setup starts from. Choosing another one loads its own values.");
-        menuButton(rInst, wide(instrumentName(inst())), [this, rInst](HWND h) {
-            std::vector<std::wstring> it;
-            for (int i = 0; i < kNumInstruments; ++i) it.push_back(wide(instrumentName(static_cast<InstrumentType>(i))));
-            const int s = popup(h, rInst, it, m_.instrument);
-            if (s < 0 || s == m_.instrument) return SetupAction::None;
-            chosenInstrument_ = s;
-            dirty_ = false;
-            return SetupAction::SelectInstrument;
+        const int right = x + 1000;
+        if (page == Page::All) {
+            const RECT rInst = next(190);
+            about(rInst, L"Guitar", L"The instrument that this setup starts from. Choosing another one loads its own values.");
+            menuButton(rInst, wide(instrumentName(inst())), [this, rInst](HWND h) {
+                std::vector<std::wstring> it;
+                for (int i = 0; i < kNumInstruments; ++i) it.push_back(wide(instrumentName(static_cast<InstrumentType>(i))));
+                const int s = popup(h, rInst, it, m_.instrument);
+                if (s < 0 || s == m_.instrument) return SetupAction::None;
+                chosenInstrument_ = s;
+                dirty_ = false;
+                return SetupAction::SelectInstrument;
+            });
+        }
+        if (page != Page::Build) { // one after the other: the order of arguments is not fixed
+            const RECT rSet = next(120), rTun = next(100), rDet = next(130);
+            paintStringMenus(rSet, rTun, rDet);
+        }
+        const RECT rAll = next(90);
+        about(rAll, L"Reset all", L"Puts everything about the strings, the neck, the body and the pickups back to the instrument's own.");
+        button(rAll, L"Reset all", [this](HWND) {
+            m_.build = BuildOverrides{};
+            m_.fretboardRadiusM = 0.0;
+            m_.tremolo = 0;
+            m_.fretless = false;
+            for (int c = 0; c < courses(); ++c) m_.notes[c] = defStr(c).midiNoteOpen;
+            touch();
+            return SetupAction::None;
         });
-        const RECT rSet = next(120);
+        x = right - (80 + 8 + 80 + 8 + 100);
+        const RECT rOpen = next(80), rSave = next(80), rStrum = next(100);
+        about(rOpen, L"Open", L"Opens a saved guitar with all its settings.");
+        about(rSave, L"Save", L"Saves this guitar with all its settings. The plugin can open the file too.");
+        about(rStrum, L"Strum", L"Strums the guitar as it is set up now.");
+        button(rOpen, L"Open\u2026", [](HWND) { return SetupAction::LoadPreset; });
+        button(rSave, L"Save\u2026", [](HWND) { return SetupAction::SavePreset; });
+        button(rStrum, L"Strum", [](HWND) { return SetupAction::Strum; }, true);
+    }
+
+    void paintStringMenus(RECT rSet, RECT rTun, RECT rDet) {
         about(rSet, L"String set", L"Fills the table with the gauges and materials of a ready-made set.");
         menuButton(rSet, L"String set", [this, rSet](HWND h) {
             std::vector<std::wstring> it{L"Instrument's own strings"};
@@ -468,7 +536,6 @@ private:
             touch();
             return SetupAction::None;
         });
-        const RECT rTun = next(100);
         about(rTun, L"Tuning", L"Tunes all strings at once: standard, lowered, drop and open tunings.");
         menuButton(rTun, L"Tuning", [this, rTun](HWND h) {
             const int nc = courses();
@@ -485,7 +552,6 @@ private:
             touch();
             return SetupAction::None;
         });
-        const RECT rDet = next(130);
         about(rDet, L"Out of tune", L"Puts the strings slightly or badly out of tune, by chance each time, or changes the reference pitch.");
         menuButton(rDet, L"Out of tune", [this, rDet](HWND h) {
             const int s = popup(h, rDet, {L"In tune", L"", L"Slightly off (up to 6 cents)", L"Needs tuning (up to 18 cents)",
@@ -500,25 +566,6 @@ private:
             touch();
             return SetupAction::None;
         });
-        const RECT rAll = next(90);
-        about(rAll, L"Reset all", L"Puts every value on this page back to the instrument's own.");
-        button(rAll, L"Reset all", [this](HWND) {
-            m_.build = BuildOverrides{};
-            m_.fretboardRadiusM = 0.0;
-            m_.tremolo = 0;
-            m_.fretless = false;
-            for (int c = 0; c < courses(); ++c) m_.notes[c] = defStr(c).midiNoteOpen;
-            touch();
-            return SetupAction::None;
-        });
-        x += 54;
-        const RECT rOpen = next(80), rSave = next(80), rStrum = next(100);
-        about(rOpen, L"Open", L"Opens a saved guitar with all its settings.");
-        about(rSave, L"Save", L"Saves this guitar with all its settings. The plugin can open the file too.");
-        about(rStrum, L"Strum", L"Strums the guitar as it is set up now.");
-        button(rOpen, L"Open\u2026", [](HWND) { return SetupAction::LoadPreset; });
-        button(rSave, L"Save\u2026", [](HWND) { return SetupAction::SavePreset; });
-        button(rStrum, L"Strum", [](HWND) { return SetupAction::Strum; }, true);
     }
 
     void setNote(int c, int n) {
@@ -622,52 +669,78 @@ private:
     }
 
     // ---------------------------------------------------------------- everything else
-    void paintParams(int x0, int y0) {
+    int paintPitch(int x, int y) {
         using namespace build_range;
         BuildOverrides& b = m_.build;
-        const int gap = 20;
-        const int cx[4] = {x0, x0 + kColW + gap, x0 + 2 * (kColW + gap), x0 + 3 * (kColW + gap)};
+        const StringParams& lo = defStr(0);
+        static constexpr double kUnit[2] = {0.0, 1.0};
+        title(x, y, L"Pitch and string wear"); y += kRow;
+        numRow(x, y, L"Reference A4", {&b.a4Hz, 1.0, 440.0, kA4, 1.0, 1, L"Hz"});
+        numRow(x, y, L"String age", {&b.stringAge, 100.0, 0.0, kUnit, 5.0, 0, L"%"});
+        if (def_.courseSize[0] > 1) numRow(x, y, L"Pair detune", {&b.pairDetuneCents, 1.0, 1.5, kPairCents, 0.5, 1, L"cents", -1.0});
+        numRow(x, y, L"String behind nut", {&b.nutToPost, 1000.0, lo.nutToPostLength, kNutToPost, 5.0, 0, L"mm"});
+        numRow(x, y, L"String behind saddle", {&b.tailLength, 1000.0, lo.tailLength, kTail, 5.0, 0, L"mm"});
+        return y;
+    }
+
+    // Only while a string is made of it
+    void paintCustomMaterial(int x, int y) {
+        BuildOverrides& b = m_.build;
+        bool used = false;
+        for (int c = 0; c < courses(); ++c) used |= b.material[c] == static_cast<int>(StringMaterial::Custom);
+        if (!used) return;
+        static constexpr double kDens[2] = {500.0, 20000.0}, kE[2] = {0.5, 450.0}, kLoss[2] = {1.0e-4, 0.2}, kMag[2] = {0.0, 2.0};
+        const CustomStringMaterial dm{};
+        title(x, y, L"Custom string material"); y += kRow;
+        numRow(x, y, L"Density", {&b.customMat.density, 1.0, dm.density, kDens, 50.0, 0, L"kg/m\u00B3", dm.density});
+        numRow(x, y, L"Stiffness", {&b.customMat.youngsGPa, 1.0, dm.youngsGPa, kE, 1.0, 1, L"GPa", dm.youngsGPa});
+        numRow(x, y, L"Internal loss", {&b.customMat.loss, 1000.0, dm.loss, kLoss, 0.5, 1, L"\u2030", dm.loss});
+        numRow(x, y, L"Magnetic", {&b.customMat.magnetic, 100.0, dm.magnetic, kMag, 5.0, 0, L"%", dm.magnetic});
+    }
+
+    void radiusRow(int x, int& y, double own) {
+        static constexpr double kRadius[2] = {0.10, 2.0};
+        const wchar_t* name = own > 0.0 ? L"Fretboard radius" : L"Fretboard radius (flat)";
+        if (radii_.empty()) { numRow(x, y, name, {&m_.fretboardRadiusM, 1.0 / 25.4e-3, own, kRadius, 0.5, 1, L"in"}); return; }
+        const auto inches = [](double r) { wchar_t t[32]; std::swprintf(t, 32, L"%.4g in", r / 25.4e-3); return std::wstring(t); };
+        std::vector<std::wstring> items{L"As instrument"};
+        int at = 0;
+        for (size_t i = 0; i < radii_.size(); ++i) {
+            items.push_back(inches(std::round(radii_[i] / 25.4e-3 * 100.0) / 100.0 * 25.4e-3));
+            if (std::abs(radii_[i] - m_.fretboardRadiusM) < 1e-6) at = static_cast<int>(i) + 1;
+        }
+        label(x, y, colW_ - kValW - 4, name);
+        about({x, y, x + colW_, y + kRow}, name, rowTip(name));
+        const std::wstring shown = at ? items[static_cast<size_t>(at)] : own > 0.0 ? inches(own) : std::wstring(L"Flat");
+        menuCell({x + colW_ - kValW, y + 1, x + colW_, y + kRow - 1}, shown, at != 0, std::move(items), at,
+                 [this](int s) { m_.fretboardRadiusM = s > 0 ? radii_[static_cast<size_t>(s) - 1] : 0.0; }, [this] { m_.fretboardRadiusM = 0.0; });
+        y += kRow;
+    }
+
+    // Neck, body and pickups in three columns
+    void paintBuild(int x1, int x2, int x3, int y0) {
+        using namespace build_range;
+        BuildOverrides& b = m_.build;
         const StringParams &lo = defStr(0), &hi = defStr(courses() - 1);
         const double scaleOwn = lo.length - lo.saddleSetback;
-        static constexpr double kUnit[2] = {0.0, 1.0}, kRadius[2] = {0.10, 2.0};
-        static constexpr double kDens[2] = {500.0, 20000.0}, kE[2] = {0.5, 450.0}, kLoss[2] = {1.0e-4, 0.2}, kMag[2] = {0.0, 2.0};
 
         int y = y0;
-        title(cx[0], y, L"Pitch and string wear"); y += kRow;
-        numRow(cx[0], y, L"Reference A4", {&b.a4Hz, 1.0, 440.0, kA4, 1.0, 1, L"Hz"});
-        numRow(cx[0], y, L"String age", {&b.stringAge, 100.0, 0.0, kUnit, 5.0, 0, L"%"});
-        if (def_.courseSize[0] > 1) numRow(cx[0], y, L"Pair detune", {&b.pairDetuneCents, 1.0, 1.5, kPairCents, 0.5, 1, L"cents", -1.0});
-        numRow(cx[0], y, L"String behind nut", {&b.nutToPost, 1000.0, lo.nutToPostLength, kNutToPost, 5.0, 0, L"mm"});
-        numRow(cx[0], y, L"String behind saddle", {&b.tailLength, 1000.0, lo.tailLength, kTail, 5.0, 0, L"mm"});
-        bool usesCustom = false;
-        for (int c = 0; c < courses(); ++c) usesCustom |= b.material[c] == static_cast<int>(StringMaterial::Custom);
-        if (usesCustom) {
-            const CustomStringMaterial dm{};
-            y += 8;
-            title(cx[0], y, L"Custom string material"); y += kRow;
-            numRow(cx[0], y, L"Density", {&b.customMat.density, 1.0, dm.density, kDens, 50.0, 0, L"kg/m\u00B3", dm.density});
-            numRow(cx[0], y, L"Stiffness", {&b.customMat.youngsGPa, 1.0, dm.youngsGPa, kE, 1.0, 1, L"GPa", dm.youngsGPa});
-            numRow(cx[0], y, L"Internal loss", {&b.customMat.loss, 1000.0, dm.loss, kLoss, 0.5, 1, L"\u2030", dm.loss});
-            numRow(cx[0], y, L"Magnetic", {&b.customMat.magnetic, 100.0, dm.magnetic, kMag, 5.0, 0, L"%", dm.magnetic});
-        }
-
-        y = y0;
-        title(cx[1], y, L"Neck and action"); y += kRow;
-        numRow(cx[1], y, L"Scale, bass side", {&b.scaleLength, 1000.0, scaleOwn, kScale, 1.0, 1, L"mm"});
-        numRow(cx[1], y, L"Scale, treble side", {&b.scaleTreble, 1000.0, b.scaleLength > 0.0 ? b.scaleLength : scaleOwn, kScale, 1.0, 1, L"mm"});
+        title(x1, y, L"Neck and action"); y += kRow;
+        numRow(x1, y, L"Scale, bass side", {&b.scaleLength, 1000.0, scaleOwn, kScale, 1.0, 1, L"mm"});
+        numRow(x1, y, L"Scale, treble side", {&b.scaleTreble, 1000.0, b.scaleLength > 0.0 ? b.scaleLength : scaleOwn, kScale, 1.0, 1, L"mm"});
         // the average action of older presets shows up as the per-side defaults
-        numRow(cx[1], y, L"Action, bass side", {&b.actionBass, 1000.0, curStr(0).actionAt12th, kAction12, 0.1, 2, L"mm"});
-        numRow(cx[1], y, L"Action, treble side", {&b.actionTreble, 1000.0, curStr(courses() - 1).actionAt12th, kAction12, 0.1, 2, L"mm"});
-        numRow(cx[1], y, L"Height at the nut", {&b.nutAction, 1000.0, lo.nutAction, kNutAction, 0.05, 2, L"mm"});
-        numRow(cx[1], y, L"Fret height", {&b.fretCrownHeight, 1000.0, lo.fretCrownHeight, kFretHeight, 0.05, 2, L"mm"});
-        numRow(cx[1], y, hi.fretboardRadius > 0.0 ? L"Fretboard radius" : L"Fretboard radius (flat)", {&m_.fretboardRadiusM, 1.0 / 25.4e-3, hi.fretboardRadius, kRadius, 0.5, 1, L"in"});
-        numRow(cx[1], y, L"Angle over saddle", {&b.breakAngleDeg, 1.0, lo.breakAngleRad * 180.0 / kPi, kBreakAngle, 1.0, 0, L"\u00B0"});
-        if (!electric()) numRow(cx[1], y, L"Saddle height", {&b.saddleHeight, 1000.0, lo.saddleHeightM, kSaddleHeight, 0.5, 1, L"mm"});
-        label(cx[1], y, 130, L"Frets");
-        about({cx[1], y, cx[1] + kColW, y + kRow}, L"Frets", tips::kFretless);
+        numRow(x1, y, L"Action, bass side", {&b.actionBass, 1000.0, curStr(0).actionAt12th, kAction12, 0.1, 2, L"mm"});
+        numRow(x1, y, L"Action, treble side", {&b.actionTreble, 1000.0, curStr(courses() - 1).actionAt12th, kAction12, 0.1, 2, L"mm"});
+        numRow(x1, y, L"Height at the nut", {&b.nutAction, 1000.0, lo.nutAction, kNutAction, 0.05, 2, L"mm"});
+        numRow(x1, y, L"Fret height", {&b.fretCrownHeight, 1000.0, lo.fretCrownHeight, kFretHeight, 0.05, 2, L"mm"});
+        radiusRow(x1, y, hi.fretboardRadius);
+        numRow(x1, y, L"Angle over saddle", {&b.breakAngleDeg, 1.0, lo.breakAngleRad * 180.0 / kPi, kBreakAngle, 1.0, 0, L"\u00B0"});
+        if (!electric()) numRow(x1, y, L"Saddle height", {&b.saddleHeight, 1000.0, lo.saddleHeightM, kSaddleHeight, 0.5, 1, L"mm"});
+        label(x1, y, 130, L"Frets");
+        about({x1, y, x1 + colW_, y + kRow}, L"Frets", tips::kFretless);
         {
             Cell c;
-            c.id = nextId_++; c.r = {cx[1] + kColW - kValW, y + 1, cx[1] + kColW, y + kRow - 1};
+            c.id = nextId_++; c.r = {x1 + colW_ - kValW, y + 1, x1 + colW_, y + kRow - 1};
             c.label = m_.fretless ? L"Fretless" : L"Fretted";
             c.action = [this](HWND) { m_.fretless = !m_.fretless; touch(); return SetupAction::None; };
             c.reset = [this] { m_.fretless = false; };
@@ -679,31 +752,31 @@ private:
         if (!electric()) {
             const BodyDefaults d = bodyDefaults(inst());
             y = y0;
-            title(cx[2], y, L"Body"); y += kRow;
-            enumRow(cx[2], y, L"Top wood", &b.topWood, kNumWoods, static_cast<int>(d.top), wood);
-            enumRow(cx[2], y, L"Back wood", &b.backWood, kNumWoods, static_cast<int>(d.back), wood);
-            numRow(cx[2], y, L"Top thickness", {&b.topThickness, 1000.0, d.topThickness, kTopThickness, 0.1, 2, L"mm"});
-            numRow(cx[2], y, L"Damping", {&b.bodyDamping, 100.0, 1.0, kBodyDamping, 5.0, 0, L"%"});
+            title(x2, y, L"Body"); y += kRow;
+            enumRow(x2, y, L"Top wood", &b.topWood, kNumWoods, static_cast<int>(d.top), wood);
+            enumRow(x2, y, L"Back wood", &b.backWood, kNumWoods, static_cast<int>(d.back), wood);
+            numRow(x2, y, L"Top thickness", {&b.topThickness, 1000.0, d.topThickness, kTopThickness, 0.1, 2, L"mm"});
+            numRow(x2, y, L"Damping", {&b.bodyDamping, 100.0, 1.0, kBodyDamping, 5.0, 0, L"%"});
             y = y0;
-            title(cx[3], y, L"Air cavity"); y += kRow;
-            numRow(cx[3], y, L"Body size", {&b.bodySize, 100.0, 1.0, kBodySize, 1.0, 0, L"%"});
-            numRow(cx[3], y, L"Body depth", {&b.bodyDepth, 1000.0, d.depth, kBodyDepth, 1.0, 0, L"mm"});
-            numRow(cx[3], y, L"Soundhole", {&b.soundhole, 1000.0, d.soundhole, kSoundhole, 1.0, 0, L"mm"});
+            title(x3, y, L"Air cavity"); y += kRow;
+            numRow(x3, y, L"Body size", {&b.bodySize, 100.0, 1.0, kBodySize, 1.0, 0, L"%"});
+            numRow(x3, y, L"Body depth", {&b.bodyDepth, 1000.0, d.depth, kBodyDepth, 1.0, 0, L"mm"});
+            numRow(x3, y, L"Soundhole", {&b.soundhole, 1000.0, d.soundhole, kSoundhole, 1.0, 0, L"mm"});
             return;
         }
 
         // Pickups: a small table over the two right columns
         y = y0;
-        title(cx[2], y, L"Pickups");
+        title(x2, y, L"Pickups");
         static const wchar_t* const kPu[3] = {L"Bridge", L"Middle", L"Neck"};
-        const int px = cx[2] + 104, pw = (cx[3] + kColW - px) / 3;
+        const int px = x2 + 104, pw = (x3 + colW_ - px) / 3;
         SelectObject(hdc_, fSmall_);
         for (int i = 0; i < 3; ++i) text({px + i * pw, y, px + (i + 1) * pw - 6, y + 22}, kPu[i], kDim, DT_CENTER);
         y += kRow;
         const bool hum = defPu_[0].humbuckerSpacing > 0.0;
         static const wchar_t* const kRowL[4] = {L"Type", L"Position", L"Distance", L"Output"};
         for (int r = 0; r < 4; ++r, y += kRow) {
-            label(cx[2], y, 100, kRowL[r]);
+            label(x2, y, 100, kRowL[r]);
             for (int i = 0; i < 3; ++i) {
                 const RECT rc{px + i * pw, y + 1, px + (i + 1) * pw - 6, y + kRow - 1};
                 static constexpr const wchar_t* kPuTip[4] = {
@@ -734,27 +807,27 @@ private:
         }
         y += 10;
         const int y1 = y;
-        title(cx[2], y, L"Body and neck"); y += kRow;
-        enumRow(cx[2], y, L"Body wood", &b.bodyWood, kNumWoods, static_cast<int>(solidBodyDefault(inst())), wood);
-        numRow(cx[2], y, L"Body damping", {&b.bodyDamping, 100.0, 1.0, kBodyDamping, 5.0, 0, L"%"});
-        numRow(cx[2], y, L"Neck stiffness", {&b.neckStiffness, 100.0, 1.0, kNeck, 5.0, 0, L"%"});
-        numRow(cx[2], y, L"Neck weight", {&b.neckMass, 100.0, 1.0, kNeck, 5.0, 0, L"%"});
-        label(cx[2], y, 84, L"Bridge");
-        about({cx[2], y, cx[2] + kColW, y + kRow}, L"Bridge", tips::bridge(m_.tremolo));
-        menuCell({cx[2] + 84, y + 1, cx[2] + kColW, y + kRow - 1},
+        title(x2, y, L"Body and neck"); y += kRow;
+        enumRow(x2, y, L"Body wood", &b.bodyWood, kNumWoods, static_cast<int>(solidBodyDefault(inst())), wood);
+        numRow(x2, y, L"Body damping", {&b.bodyDamping, 100.0, 1.0, kBodyDamping, 5.0, 0, L"%"});
+        numRow(x2, y, L"Neck stiffness", {&b.neckStiffness, 100.0, 1.0, kNeck, 5.0, 0, L"%"});
+        numRow(x2, y, L"Neck weight", {&b.neckMass, 100.0, 1.0, kNeck, 5.0, 0, L"%"});
+        label(x2, y, 84, L"Bridge");
+        about({x2, y, x2 + colW_, y + kRow}, L"Bridge", tips::bridge(m_.tremolo));
+        menuCell({x2 + 84, y + 1, x2 + colW_, y + kRow - 1},
                  m_.tremolo == 2 ? L"Floating tremolo" : m_.tremolo == 1 ? L"Decked tremolo" : L"Hardtail", m_.tremolo != 0,
                  {L"Hardtail", L"Decked tremolo", L"Floating tremolo"}, m_.tremolo, [this](int s) { m_.tremolo = s; }, [this] { m_.tremolo = 0; });
         y += kRow;
-        if (m_.tremolo != 0) numRow(cx[2], y, L"Tremolo springs", {&b.tremSpring, 1.0e-3, 4900.0, kTremSpring, 0.1, 1, L"N/mm"});
+        if (m_.tremolo != 0) numRow(x2, y, L"Tremolo springs", {&b.tremSpring, 1.0e-3, 4900.0, kTremSpring, 0.1, 1, L"N/mm"});
         y = y1;
         static constexpr double kL[2] = {0.5, 15.0}, kR[2] = {500.0, 25.0e3}, kC[2] = {10.0e-12, 1.0e-9}, kPot[2] = {10.0e3, 2.0e6}, kCap[2] = {1.0e-9, 220.0e-9};
-        title(cx[3], y, L"Circuit"); y += kRow;
-        numRow(cx[3], y, L"Coil inductance", {&b.coilL, 1.0, defCkt_.Lp, kL, 0.1, 1, L"H"});
-        numRow(cx[3], y, L"Coil resistance", {&b.coilR, 1.0e-3, defCkt_.Rp, kR, 0.1, 1, L"k\u03A9"});
-        numRow(cx[3], y, L"Coil capacitance", {&b.coilC, 1.0e12, defCkt_.Cp, kC, 5.0, 0, L"pF"});
-        numRow(cx[3], y, L"Volume pot", {&b.volPot, 1.0e-3, defCkt_.Rvol, kPot, 10.0, 0, L"k\u03A9"});
-        numRow(cx[3], y, L"Tone pot", {&b.tonePot, 1.0e-3, defCkt_.Rtone, kPot, 10.0, 0, L"k\u03A9"});
-        numRow(cx[3], y, L"Tone capacitor", {&b.toneCap, 1.0e9, defCkt_.Ct, kCap, 1.0, 0, L"nF"});
+        title(x3, y, L"Circuit"); y += kRow;
+        numRow(x3, y, L"Coil inductance", {&b.coilL, 1.0, defCkt_.Lp, kL, 0.1, 1, L"H"});
+        numRow(x3, y, L"Coil resistance", {&b.coilR, 1.0e-3, defCkt_.Rp, kR, 0.1, 1, L"k\u03A9"});
+        numRow(x3, y, L"Coil capacitance", {&b.coilC, 1.0e12, defCkt_.Cp, kC, 5.0, 0, L"pF"});
+        numRow(x3, y, L"Volume pot", {&b.volPot, 1.0e-3, defCkt_.Rvol, kPot, 10.0, 0, L"k\u03A9"});
+        numRow(x3, y, L"Tone pot", {&b.tonePot, 1.0e-3, defCkt_.Rtone, kPot, 10.0, 0, L"k\u03A9"});
+        numRow(x3, y, L"Tone capacitor", {&b.toneCap, 1.0e9, defCkt_.Ct, kCap, 1.0, 0, L"nF"});
     }
 };
 

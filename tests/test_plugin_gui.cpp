@@ -77,6 +77,26 @@ struct Plugin {
     const clap_plugin_params_t* params = nullptr;
     template <class T> const T* ext(const char* id) const { return static_cast<const T*>(p->get_extension(p, id)); }
     double value(clap_id id) const { double v = -1e9; params->get_value(p, id, &v); return v; }
+    std::string state() const { // as saved in a project: the build in it is readable text
+        std::string s;
+        const clap_ostream_t out{&s, [](const clap_ostream_t* o, const void* d, uint64_t n) -> int64_t {
+            static_cast<std::string*>(o->ctx)->append(static_cast<const char*>(d), static_cast<size_t>(n));
+            return static_cast<int64_t>(n);
+        }};
+        ext<clap_plugin_state_t>(CLAP_EXT_STATE)->save(p, &out);
+        return s;
+    }
+    bool load(const std::string& s) const {
+        struct In { const std::string* s; size_t at; } from{&s, 0};
+        const clap_istream_t in{&from, [](const clap_istream_t* i, void* d, uint64_t n) -> int64_t {
+            In& f = *static_cast<In*>(i->ctx);
+            const size_t k = std::min(static_cast<size_t>(n), f.s->size() - f.at);
+            std::copy_n(f.s->data() + f.at, k, static_cast<char*>(d));
+            f.at += k;
+            return static_cast<int64_t>(k);
+        }};
+        return ext<clap_plugin_state_t>(CLAP_EXT_STATE)->load(p, &in);
+    }
     float process(int blocks) { // returns the peak
         float l[256], r[256], *ch[2] = {l, r}, peak = 0.0f;
         for (int b = 0; b < blocks; ++b) {
@@ -108,6 +128,19 @@ void drag(HWND w, int x0, int y0, int x1, int y1) {
     for (int k = 1; k <= 8; ++k) SendMessageW(w, WM_MOUSEMOVE, MK_LBUTTON, at(x0 + (x1 - x0) * k / 8, y0 + (y1 - y0) * k / 8));
     SendMessageW(w, WM_LBUTTONUP, 0, at(x1, y1));
 }
+void wheel(HWND w, int x, int y, int notches) {
+    POINT q{x, y};
+    ClientToScreen(w, &q);
+    for (int k = 0; k < std::abs(notches); ++k) SendMessageW(w, WM_MOUSEWHEEL, MAKEWPARAM(0, notches > 0 ? WHEEL_DELTA : -WHEEL_DELTA), at(q.x, q.y));
+}
+// Click a value, type another one, Enter
+void type(HWND w, int x, int y, const char* text) {
+    click(w, x, y);
+    for (const char* c = text; *c; ++c) SendMessageW(w, WM_CHAR, static_cast<WPARAM>(*c), 0);
+    SendMessageW(w, WM_KEYDOWN, VK_RETURN, 0);
+}
+// The five pages, left to right
+enum Tab { Playing, Guitar, Strings, Build, Output };
 // Paints the window into a bitmap: returns how many different colours it has, optionally saves it
 int shot(HWND w, const std::string& file = {}, std::vector<COLORREF>* pixels = nullptr) {
     RECT r;
@@ -133,6 +166,11 @@ int shot(HWND w, const std::string& file = {}, std::vector<COLORREF>* pixels = n
     DeleteDC(dc);
     ReleaseDC(nullptr, screen);
     return colours;
+}
+
+void openTab(HWND w, int tab) {
+    click(w, 58 + 84 * tab, 71);
+    shot(w); // a hidden window is not painted, and the setup pages find their values by the last picture
 }
 
 } // namespace
@@ -259,11 +297,11 @@ int main(int argc, char** argv) {
     // the strings: a click on the neck sounds, the live picture arrives
     {
         a.process(200);
-        SendMessageW(v, WM_LBUTTONDOWN, MK_LBUTTON, at(400, 218));
+        SendMessageW(v, WM_LBUTTONDOWN, MK_LBUTTON, at(400, 258));
         const float peak = a.process(40);
         SendMessageW(v, WM_TIMER, 1, 0);
         const int ringing = shot(v, shots.empty() ? "" : shots + "\\ringing.png");
-        SendMessageW(v, WM_LBUTTONUP, 0, at(400, 218));
+        SendMessageW(v, WM_LBUTTONUP, 0, at(400, 258));
         a.process(300);
         const float tail = a.process(40);
         ok &= check("A click on the neck plucks a string; letting go stops it", peak > 0.002f && ringing > 100 && tail < 0.2f * peak,
@@ -285,8 +323,63 @@ int main(int argc, char** argv) {
         ok &= check("A setup file loads while the window is open", loaded && a.value(0) == 4.0 && shot(v, shots.empty() ? "" : shots + "\\drop_c.png") > 100);
     }
 
+    // the Strings and Build pages: rows of 25 from y = 170, highest string on top; rows of 24 below them
+    {
+        const auto settle = [&] { Sleep(170); SendMessageW(v, WM_TIMER, 1, 0); a.process(2); };
+        const auto has = [&](const char* text) { return a.state().find(text) != std::string::npos; };
+        openTab(v, Strings);
+        const int dirty = host.dirty;
+        click(v, 240, 307);
+        const bool typing = GetFocus() == v;
+        SendMessageW(v, WM_KEYDOWN, VK_ESCAPE, 0);
+        ok &= check("The window has the keyboard only while a value is typed", typing && GetFocus() != v);
+        const std::string loaded = a.state();
+        wheel(v, 160, 307, 2);              // lowest string: C2 -> D2
+        type(v, 240, 307, "-20");           // and 20 cents flat
+        type(v, 360, 182, "11");            // highest string: .011
+        ok &= check("Strings page: nothing changes before the edit has settled", a.state() == loaded);
+        settle();
+        ok &= check("Strings page: note by wheel, detune and gauge typed; saved with the project, which the host hears of",
+                    has("\"tuning\": [38, 43, 48, 53, 57, 62]") && has("\"detuneCents\": [-20, 0, 0, 0, 0, 0]") &&
+                    has("\"gaugeInch\": [0, 0, 0, 0, 0, 0.011]") && host.dirty > dirty);
+        ok &= check("The setup's name says that it was changed", has("\"name\": \"Drop C test (edited)\""));
+        a.process(400);
+        const float quiet = a.process(20);
+        click(v, 1010, 115); // Strum
+        const float loud = a.process(60);
+        ok &= check("Strum plays the open strings", loud > 0.002f && loud > 5.0f * quiet, "peak " + std::to_string(loud) + " after " + std::to_string(quiet));
+
+        openTab(v, Build);
+        type(v, 312, 178, "700");           // Scale, bass side
+        openTab(v, Strings);                // leaving the page applies it at once
+        ok &= check("Build page: the scale can be typed", has("\"scaleLengthMm\": 700,"));
+        const std::string edited = a.state();
+        openTab(v, Build);
+        SendMessageW(v, WM_RBUTTONDOWN, MK_RBUTTON, at(312, 178));
+        drag(v, 312, 226, 342, 226);        // Action, bass side
+        settle();
+        ok &= check("A right click puts a value back, a sideways drag changes one", has("\"scaleLengthMm\": 0,") && !has("\"actionBassMm\": 0,"));
+        const double frets = a.value(26);
+        click(v, 312, 370);                 // Frets
+        settle();
+        ok &= check("Fretless is the same setting as the plugin's parameter", frets == 0.0 && a.value(26) == 1.0);
+        ok &= check("An older state brings its own guitar back while the page is open", a.load(edited) && (a.process(4), SendMessageW(v, WM_TIMER, 1, 0), true) &&
+                    a.state() == edited && a.value(26) == 0.0);
+
+        click(v, 105, 115);                 // Reset all
+        settle();
+        ok &= check("Reset all: the instrument's own strings and build", has("\"tuning\": [0, 0, 0, 0, 0, 0]") && has("\"scaleLengthMm\": 0,") && !has("Drop C test"));
+        openTab(v, Strings);
+        wheel(v, 160, 307, -2);
+        click(v, 59, 24);                   // next guitar, straight after an edit
+        settle();
+        ok &= check("Another guitar starts from its own strings", a.value(0) != 4.0 && has("\"tuning\": [0, 0, 0, 0"));
+        click(v, 33, 24);
+        openTab(v, Playing);
+    }
+
     if (!shots.empty()) {
-        const char* pages[3] = {"playing", "guitar", "output"};
+        const char* pages[5] = {"playing", "guitar", "strings", "build", "output"};
         auto set = [&](clap_id id, double x) {
             struct L { clap_event_param_value_t ev{}; } l;
             l.ev.header = {sizeof(l.ev), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
@@ -296,21 +389,25 @@ int main(int argc, char** argv) {
                                          [](const clap_input_events_t* q, uint32_t) -> const clap_event_header_t* { return &static_cast<L*>(q->ctx)->ev.header; }};
             a.params->flush(a.p, &in, &kOut);
         };
-        for (int g : {3, 2, 5}) {
+        for (int g : {3, 2, 5, 8, 9}) {
             set(0, g);
             a.process(4);
-            for (int k = 0; k < 3; ++k) {
-                click(v, 58 + 84 * k, 324);
+            for (int k = 0; k < 5; ++k) {
+                openTab(v, k);
                 SendMessageW(v, WM_MOUSELEAVE, 0, 0);
                 shot(v, shots + "\\g" + std::to_string(g) + "_" + pages[k] + ".png");
             }
         }
         set(0, 3); set(31, 1); a.process(4);
         shot(v, shots + "\\amp.png");
-        click(v, 58, 324);
+        openTab(v, Playing);
         for (int m : {5, 7, 12}) { set(8, m); a.process(2); shot(v, shots + "\\mode" + std::to_string(m) + ".png"); }
         a.gui->set_scale(a.p, 0.75);
         shot(v, shots + "\\scale75.png");
+        a.gui->set_scale(a.p, 1.5);
+        click(v, 226 * 3 / 2, 71 * 3 / 2);
+        shot(v, shots + "\\strings150.png");
+        click(v, 58 * 3 / 2, 71 * 3 / 2);
         a.gui->set_scale(a.p, 1.0);
     }
 

@@ -3,6 +3,7 @@
 #include "core/acoustic_body.h"
 #include "plugin_params.h"
 #include "ui/fretboard.h"
+#include "ui/setup_view.h"
 #include "ui/tips.h"
 #include "ui/tooltip.h"
 
@@ -24,9 +25,18 @@ using namespace look;
 
 constexpr float kW = static_cast<float>(PluginGui::kBaseW), kH = static_cast<float>(PluginGui::kBaseH);
 constexpr float kMargin = 28.0f, kHeadH = 48.0f, kStageH = 256.0f, kTabsH = 40.0f;
-constexpr float kPanelY = kHeadH + kStageH + kTabsH; // the page below the tabs
+constexpr float kStageY = kHeadH + kTabsH;      // the strings, on the pages that show them
+constexpr float kPanelY = kStageY + kStageH;    // the controls below them
 constexpr double kMinScale = 0.70, kMaxScale = 3.0;
 constexpr UINT_PTR kTimer = 1;
+
+enum Page { kPlaying, kGuitar, kOutput, kStrings, kBuild, kNumPages };
+constexpr struct { Page page; const wchar_t *name, *about; } kPages[kNumPages] = { // left to right
+    {kPlaying, L"Playing", L"How the guitar is played: picking, techniques, strumming and bending."},
+    {kGuitar, L"Guitar", L"The controls on the guitar: pickups or microphones, neck, bridge and setup files."},
+    {kStrings, L"Strings", L"Every string of this guitar: note, detune, gauge and material, plus the reference pitch and string wear."},
+    {kBuild, L"Build", L"How this guitar is built: scale and action, woods and body size, or pickups and circuit."},
+    {kOutput, L"Output", L"What leaves the plugin: line out or amp, room and level."}};
 
 enum class What { None, Knob, Option, Select, Toggle, Page, GuitarMenu, GuitarPrev, GuitarNext, SetupOpen, SetupSave, IrLoad, IrClear };
 
@@ -129,6 +139,7 @@ struct PluginGui::Impl {
         Gdiplus::GdiplusStartupInput in;
         Gdiplus::GdiplusStartup(&gdip, &in, nullptr);
         // the CLAP and the VST3 may be loaded side by side: each module has its own class
+        setupView.setRadiusChoices({kRadiusM + 1, std::end(kRadiusM)});
         className = L"PhysicalGuitarView" + std::to_wstring(reinterpret_cast<uintptr_t>(thisModule()));
         if (gWindowClassUsers++ == 0) {
             WNDCLASSEXW wc{};
@@ -162,7 +173,9 @@ struct PluginGui::Impl {
     std::vector<Item> items;
     std::vector<Text> texts;
     std::vector<float> dividers;
-    int page = 0;
+    int page = kPlaying;
+    ui::SetupView setupView;    // the Strings and Build pages
+    HWND focusBefore = nullptr; // had the keyboard before a value was typed
     float mx = -1, my = -1;
     Fretboard::Hit over{};
     bool tracking = false;
@@ -218,13 +231,13 @@ struct PluginGui::Impl {
         add(What::GuitarPrev, kMargin - 8, 10, 26, 28, kParamInstrument);
         add(What::GuitarNext, kMargin + 18, 10, 26, 28, kParamInstrument);
         add(What::GuitarMenu, kMargin + 52, 8, 270, 32, kParamInstrument, guitarTitle(static_cast<int>(t)));
-        static constexpr const wchar_t* kPages[3] = {L"Playing", L"Guitar", L"Output"};
-        for (int k = 0; k < 3; ++k) add(What::Page, kMargin - 10 + 84.0f * static_cast<float>(k), kHeadH + kStageH + 6, 80, kTabsH - 6, -1, kPages[k], k);
+        for (int k = 0; k < kNumPages; ++k) add(What::Page, kMargin - 10 + 84.0f * static_cast<float>(k), kHeadH + 6, 80, kTabsH - 6, -1, kPages[k].name, kPages[k].page);
+        if (setupPage()) return; // drawn by setupView
 
         const float y = kPanelY + 12, yc = y + 28, yk = y + 74;
         const float a = kMargin, b = 454.0f, c = 892.0f;
         dividers = {434.0f, 874.0f};
-        if (page == 0) {
+        if (page == kPlaying) {
             head(a, y, 390, L"Picking hand");
             options(kParamPluckStyle, a, yc, 392, {L"Stiff pick", L"Pick", L"Nail", L"Flesh", L"Slap", L"Pop"});
             knobs(a - 2, yk, 79, {{kParamTouch, L"Touch"}, {kParamHumanize, L"Humanize"}, {kParamPickPos, L"Pick position"}, {kParamPalmMute, L"Palm mute"}, {kParamPalmDistMm, L"Palm distance"}});
@@ -247,7 +260,7 @@ struct PluginGui::Impl {
                 knobs(c - 8, yk, 70, {{kParamStrumMs, L"Strum time"}, {kParamStrumKey, L"Strum key"}, {kParamVibRateHz, L"Vibrato"}});
                 add(What::Toggle, c + 90, y - 3, 114, 26, kParamStrumAlt, L"Alternate");
             } else knobs(c - 8, yk, 70, {{kParamVibRateHz, L"Vibrato"}});
-        } else if (page == 1) {
+        } else if (page == kGuitar) {
             if (electric) {
                 head(a, y, 390, L"Pickups and controls");
                 options(kParamPickupSel, a, yc, 392, {L"Bridge", L"Bridge + mid", L"Middle", L"Mid + neck", L"Neck"});
@@ -277,8 +290,8 @@ struct PluginGui::Impl {
             knobs(b + 306, yc + 4, 84, {{kParamAction, L"String height"}});
             head(c, y, 200, L"Setup file");
             const std::string name = link.setupName();
-            texts.push_back({RectF(c, yc, 200, 20), name.empty() ? std::wstring(L"Standard strings and tuning") : wide(name), Type::Label, ink(), false});
-            note(c, yc + 24, 200, 64, L"Tuning, strings, woods and pickups come from setups made in the PhysicalGuitar app.");
+            texts.push_back({RectF(c, yc, 200, 20), !name.empty() ? wide(name) : std::wstring(link.ownBuild() ? L"Your own strings or build" : L"Standard strings and build"), Type::Label, ink(), false});
+            note(c, yc + 24, 200, 64, L"Strings and tuning are on the Strings page, woods, neck and pickups on the Build page.");
             add(What::SetupOpen, c, yk + 50, 96, 30, -1, L"Open\u2026");
             add(What::SetupSave, c + 104, yk + 50, 96, 30, -1, L"Save\u2026");
         } else {
@@ -304,12 +317,63 @@ struct PluginGui::Impl {
         }
     }
 
+    // ------------------------------------------------------------------ the Strings and Build pages
+    bool setupPage() const { return page == kStrings || page == kBuild; }
+    ui::GuitarSetup currentSetup() const {
+        ui::GuitarSetup s;
+        s.instrument = static_cast<int>(inst());
+        for (int c = 0; c < kMaxStrings; ++c) s.notes[static_cast<size_t>(c)] = link.openNote(c);
+        s.build = link.build();
+        s.fretboardRadiusM = kRadiusM[std::clamp(pi(kParamFbRadius), 0, 4)];
+        s.tremolo = pi(kParamTremolo);
+        s.fretless = p(kParamFretless) > 0.5;
+        return s;
+    }
+    void commitSetup() {
+        const ui::GuitarSetup s = setupView.setup();
+        if (s.instrument != static_cast<int>(inst())) return; // edited for a guitar that is gone
+        link.setBuild(s.build, s.notes);
+        int radius = 0;
+        for (int k = 1; k < 5; ++k) if (std::abs(kRadiusM[k] - s.fretboardRadiusM) < 1e-6) radius = k;
+        const std::pair<int, int> own[] = {{kParamFbRadius, radius}, {kParamTremolo, s.tremolo}, {kParamFretless, s.fretless ? 1 : 0}};
+        for (const auto& [id, v] : own) if (pi(id) != v) setOnce(id, v);
+        redraw();
+    }
+    // Finishes what is being typed or dragged and applies it now
+    void settleSetup() {
+        setupView.leave();
+        if (setupView.flush()) commitSetup();
+        syncFocus();
+    }
+    // The keyboard belongs to the window only while a value is typed; then the host gets it back
+    void syncFocus() {
+        if (!hwnd) return;
+        if (setupView.isEditing()) {
+            if (GetFocus() != hwnd) focusBefore = SetFocus(hwnd);
+        } else if (GetFocus() == hwnd) {
+            SetFocus(focusBefore && IsWindow(focusBefore) ? focusBefore : GetParent(hwnd));
+            focusBefore = nullptr;
+        }
+    }
+    static int unit(float v) { return static_cast<int>(std::floor(v)); }
+    void setupDown(float x, float y, bool right) {
+        const auto life = alive;
+        const auto act = setupView.onMouseDown(hwnd, unit(x), unit(y), right);
+        if (!*life) return; // closed while a menu was up
+        using SA = ui::SetupAction;
+        if (act != SA::None && setupView.flush()) commitSetup();
+        if (act == SA::LoadPreset) openSetup();
+        else if (act == SA::SavePreset) saveSetup();
+        else if (act == SA::Strum) link.strumOpen(kStroke + 0.05);
+        if (*life) redraw();
+    }
+
     const Item* itemAt(float x, float y) const {
         for (const Item& it : items) if (in(it.r, x, y)) return &it;
         return nullptr;
     }
 
-    void syncBoard() { board.setView(RectF(kMargin, kHeadH + 6, kW - 2 * kMargin, kStageH - 12), static_cast<int>(inst())); }
+    void syncBoard() { board.setView(RectF(kMargin, kStageY + 6, kW - 2 * kMargin, kStageH - 12), static_cast<int>(inst())); }
 
     // ------------------------------------------------------------------ painting
     void freeBuffer() {
@@ -335,22 +399,37 @@ struct PluginGui::Impl {
         layout();
         syncBoard();
         const float s = scale();
-        const bool stageOnly = clip && clip->bottom <= std::ceil((kHeadH + kStageH) * s);
+        const bool liveOnly = clip && clip->bottom <= std::ceil(liveBottom() * s);
         Gdiplus::Graphics g(hdc);
         if (clip) g.SetClip(Gdiplus::Rect(clip->left, clip->top, clip->right - clip->left, clip->bottom - clip->top));
         g.Clear(ground());
         g.ScaleTransform(s, s);
         Painter pt(g, fonts);
         paintHeader(pt);
-        paintStage(pt);
-        if (!stageOnly) paintPanel(pt);
+        if (setupPage()) {
+            if (!liveOnly) paintSetup(pt, s);
+        } else {
+            paintStage(pt);
+            if (!liveOnly) paintPanel(pt);
+        }
         tooltip.paint(pt, RectF(0, 0, kW, kH));
-        if (stageOnly) return;
+        if (liveOnly) return;
         const bool all = !clip || (clip->left <= 0 && clip->top <= 0 && clip->right >= static_cast<LONG>(pxW) && clip->bottom >= static_cast<LONG>(pxH));
         if (all) for (int k = 0; k < kNumParams; ++k) shown[k] = p(k); // else the timer still has to repaint the rest
     }
 
-    static bool inHeader(const Item& it) { return it.r.Y < kHeadH; }
+    // Down to here everything may change while the strings ring
+    float liveBottom() const { return setupPage() ? kHeadH : kPanelY; }
+    static bool inHeader(const Item& it) { return it.r.Y < kStageY; }
+    void paintSetup(Painter& pt, float s) {
+        setupView.sync(currentSetup());
+        pt.flush();
+        HDC dc = pt.g.GetHDC();
+        if (!dc) return;
+        setupView.paint(dc, RECT{0, static_cast<LONG>(kStageY), static_cast<LONG>(kW), static_cast<LONG>(kH)}, fonts,
+                        page == kStrings ? ui::SetupView::Page::Strings : ui::SetupView::Page::Build, s);
+        pt.g.ReleaseHDC(dc);
+    }
     St stateOf(const Item& it) const {
         St st;
         st.active = drag == Drag::Param && it.what == What::Knob && it.id == dragId;
@@ -363,6 +442,8 @@ struct PluginGui::Impl {
         const float x = kW - kMargin - 190;
         for (int k = 0; k < 2; ++k) pt.meterBar(RectF(x, 18.0f + 7.0f * static_cast<float>(k), 190, 5), pk[k]);
         const double dB = 20.0 * std::log10(std::max({1e-6, pk[0], pk[1]}));
+        pt.hline(0, kW, kStageY - 1);
+        pt.text(RectF(450, kHeadH + 4, kW - kMargin - 450, kTabsH - 6), helpLine(), Type::Label, !message.empty() ? ink() : dim(), Align::Right);
         pt.text(RectF(x - 96, 12, 84, 24), dB < -59.0 ? std::wstring(L"silent") : fmt(L"%.0f dBFS", dB), Type::Label, dB > -0.1 ? red() : dim(), Align::Right);
     }
 
@@ -413,13 +494,10 @@ struct PluginGui::Impl {
     }
 
     void paintPanel(Painter& pt) {
-        const float rowY = kHeadH + kStageH;
-        pt.hline(0, kW, rowY + kTabsH);
         for (float x : dividers) pt.vline(x, kPanelY + 14, kH - 20);
         for (const Text& t : texts) { if (t.wrap) pt.wrapped(t.r, t.s, t.t, t.c); else pt.text(t.r, t.s, t.t, t.c); }
         for (const Item& it : items) if (!inHeader(it)) paintItem(pt, it);
-        pt.text(RectF(300, rowY + 4, kW - kMargin - 300, kTabsH - 6), helpLine(), Type::Label, !message.empty() ? ink() : dim(), Align::Right);
-        if (page != 2) return;
+        if (page != kOutput) return;
         const float x = 892.0f, y = kPanelY + 40;
         const bool electric = isElectricInstrument(inst());
         const double main = 20.0 * std::log10(std::max({1e-6, pk[0], pk[1]})), di = 20.0 * std::log10(std::max(1e-6, pk[2]));
@@ -445,6 +523,7 @@ struct PluginGui::Impl {
     // What the control under the mouse does
     Tip tipNow() const {
         const Item* it = drag == Drag::None ? itemAt(mx, my) : nullptr;
+        if (!it && setupPage()) return setupView.tip();
         if (!it) return {};
         Tip t;
         t.at = it->r;
@@ -453,12 +532,9 @@ struct PluginGui::Impl {
         case What::GuitarMenu: t.text = tips::guitar(pi(kParamInstrument)); t.how = L"Click to choose another guitar"; break;
         case What::GuitarPrev: t.title = L"Previous guitar"; t.text = L"Goes to the guitar before this one in the list."; break;
         case What::GuitarNext: t.title = L"Next guitar"; t.text = L"Goes to the guitar after this one in the list."; break;
-        case What::Page: {
-            static constexpr const wchar_t* k[3] = {L"How the guitar is played: picking, techniques, strumming and bending.",
-                                                    L"The guitar itself: pickups or microphones, neck, bridge and setup files.", L"What leaves the plugin: line out or amp, room and level."};
-            t.text = tips::pick(k, static_cast<int>(it->value));
+        case What::Page:
+            for (const auto& k : kPages) if (k.page == static_cast<int>(it->value)) t.text = k.about;
             break;
-        }
         case What::SetupOpen: t.title = L"Open setup"; t.text = L"Opens a guitar saved by the app or by this plugin: strings, tuning, woods, pickups and settings."; break;
         case What::SetupSave: t.title = L"Save setup"; t.text = L"Saves this guitar with all its settings. The app can open the file too."; break;
         case What::IrLoad: t.title = L"Body impulse response"; t.text = tips::kLoadIr; break;
@@ -514,9 +590,9 @@ struct PluginGui::Impl {
 
     // ------------------------------------------------------------------ actions
     void redraw() { if (hwnd) InvalidateRect(hwnd, nullptr, FALSE); }
-    void redrawStage() {
+    void redrawLive() {
         if (!hwnd) return;
-        const RECT r{0, 0, static_cast<LONG>(pxW), static_cast<LONG>((kHeadH + kStageH) * scale())};
+        const RECT r{0, 0, static_cast<LONG>(pxW), static_cast<LONG>(liveBottom() * scale())};
         InvalidateRect(hwnd, &r, FALSE);
     }
     void say(std::wstring s) { message = std::move(s); messageUntil = GetTickCount64() + 5000; redraw(); }
@@ -590,7 +666,8 @@ struct PluginGui::Impl {
     }
     void saveSetup() {
         std::wstring path;
-        const std::string cur = link.setupName();
+        std::string cur = link.setupName();
+        if (cur.ends_with(GuiLink::kEdited)) cur.resize(cur.size() - std::strlen(GuiLink::kEdited));
         if (!askFile(true, L"Guitar setup (*.json)\0*.json\0", L"json", cur.empty() ? std::wstring(guitarShort(static_cast<int>(inst()))) : wide(cur), path)) return;
         std::string err;
         if (link.saveSetup(narrow(path), err)) say(L"Saved " + fileStem(path));
@@ -624,14 +701,20 @@ struct PluginGui::Impl {
         return soundingFret(link.vis(fresh), c);
     }
 
+    Fretboard::Hit boardHit(float x, float y) const { return setupPage() ? Fretboard::Hit{} : board.hit(x, y, p(kParamPickPos)); }
+
     void down(float x, float y, bool twice) {
         using Part = Fretboard::Part;
         mx = x; my = y;
         tooltip.dismiss();
         endDrag();
         layout();
+        if (setupPage()) {
+            if (y >= kStageY) { setupDown(x, y, false); return; }
+            settleSetup(); // before the page or the guitar changes
+        }
         syncBoard();
-        const auto h = board.hit(x, y, p(kParamPickPos));
+        const auto h = boardHit(x, y);
         switch (h.part) {
         case Part::Pick:
             if (twice) { setOnce(kParamPickPos, kParamDefs[kParamPickPos].defV); return; }
@@ -687,7 +770,8 @@ struct PluginGui::Impl {
             redraw();
             return;
         }
-        const auto h = board.hit(x, y, p(kParamPickPos));
+        if (setupPage()) setupView.onMouseMove(unit(x), unit(y));
+        const auto h = boardHit(x, y);
         if (drag == Drag::Strum) {
             const bool onNeck = h.part == Part::Fret;
             if ((onNeck || h.part == Part::Strings) && h.course != lastCourse) {
@@ -711,15 +795,22 @@ struct PluginGui::Impl {
     void rightDown(float x, float y) { // back to the default
         tooltip.dismiss();
         layout();
+        if (setupPage() && y >= kStageY) { setupDown(x, y, true); return; }
         const Item* it = itemAt(x, y);
         if (it && it->id >= 0 && it->id != kParamInstrument) setOnce(it->id, kParamDefs[it->id].defV);
     }
     bool wheel(float x, float y, int delta, bool fine) {
         using Part = Fretboard::Part;
+        if (setupPage()) {
+            if (setupView.isDragging() || !setupView.onMouseWheel(unit(x), unit(y), delta, fine)) return false;
+            tooltip.dismiss();
+            redraw();
+            return true;
+        }
         layout();
         syncBoard();
         int id = -1;
-        const auto h = board.hit(x, y, p(kParamPickPos));
+        const auto h = boardHit(x, y);
         if (h.part == Part::Pick) id = kParamPickPos;
         else if (const Item* it = itemAt(x, y); it && it->what == What::Knob) id = it->id;
         if (id < 0 || drag != Drag::None) return false;
@@ -741,16 +832,18 @@ struct PluginGui::Impl {
             meters |= v > 1e-3 || pk[k] > 1e-3;
             pk[k] = v > 1e-3 ? v : 0.0;
         }
+        if (setupView.takeCommit()) commitSetup();
+        if (setupPage() && setupView.sync(currentSetup())) redraw(); // the host loaded another state
         if (tooltip.track(tipNow(), now)) redraw();
         if (!IsWindowVisible(hwnd)) return;
         if (!message.empty() && now > messageUntil) { message.clear(); redraw(); }
         for (int k = 0; k < kNumParams; ++k) if (std::abs(shown[k] - p(k)) > 1e-9) { redraw(); return; }
-        if (meters && page == 2) { redraw(); return; }
+        if (meters && page == kOutput) { redraw(); return; }
         bool fresh = false;
         const GuiVis& v = link.vis(fresh);
         bool ring = false;
         for (double e : v.energy) ring |= e > 1e-8;
-        if (meters || (fresh && (ring || moving))) redrawStage();
+        if (meters || (fresh && !setupPage() && (ring || moving))) redrawLive();
         moving = ring;
     }
 
@@ -781,11 +874,21 @@ struct PluginGui::Impl {
         case WM_RBUTTONDOWN: rightDown(x, y); return 0;
         case WM_LBUTTONUP:
             endDrag();
+            if (setupView.isDragging()) { setupView.onMouseUp(); redraw(); }
             if (GetCapture() == wnd) ReleaseCapture();
+            syncFocus();
             return 0;
-        case WM_CAPTURECHANGED: endDrag(); return 0;
+        case WM_CAPTURECHANGED:
+            endDrag();
+            if (setupView.isDragging()) setupView.leave();
+            return 0;
+        // the keyboard, while a value is typed on the Strings or Build page
+        case WM_GETDLGCODE: if (setupView.isEditing()) return DLGC_WANTALLKEYS; break;
+        case WM_KEYDOWN: if (!setupView.isEditing()) break; setupView.onKeyDown(wp); syncFocus(); redraw(); return 0;
+        case WM_CHAR: if (!setupView.isEditing()) break; setupView.onChar(static_cast<wchar_t>(wp)); redraw(); return 0;
+        case WM_KILLFOCUS: if (setupView.isEditing()) { setupView.leave(); redraw(); } break;
         case WM_MOUSEMOVE: move(x, y, (wp & MK_SHIFT) != 0); return 0;
-        case WM_MOUSELEAVE: tracking = false; mx = my = -1; over = {}; redraw(); return 0;
+        case WM_MOUSELEAVE: tracking = false; mx = my = -1; over = {}; if (!setupView.isDragging()) setupView.onMouseMove(-1, -1); redraw(); return 0;
         case WM_MOUSEWHEEL: {
             POINT q{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(wnd, &q);
@@ -802,6 +905,8 @@ struct PluginGui::Impl {
             KillTimer(wnd, kTimer);
             hwnd = nullptr;
             endDrag();
+            setupView.leave();
+            if (setupView.flush()) commitSetup(); // closed right after an edit
             SetWindowLongPtrW(wnd, GWLP_USERDATA, 0);
             break;
         default: break;

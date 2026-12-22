@@ -3,9 +3,11 @@
 // The plugin's own window (CLAP clap.gui; the VST3 gets the same one through clap-wrapper).
 // Main thread only. It knows the plugin through GuiLink, so it never touches the engine directly.
 
+#include "core/guitar_build.h"
 #include "core/guitar_types.h"
 #include "core/string_vis.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -30,11 +32,18 @@ public:
     // Strings clicked in the window
     virtual void pluck(int course, int fret, double velocity) = 0;
     virtual void releaseString(int course) = 0;
+    virtual void strumOpen(double velocity) = 0; // all open strings
     virtual int openNote(int course) const = 0; // MIDI note of the open string, with the loaded setup's tuning
+    // How the guitar is built and strung. notes = absolute open notes per course. Setting it
+    // re-initialises the strings, so call it once per finished edit.
+    virtual const BuildOverrides& build() const = 0;
+    virtual void setBuild(const BuildOverrides& build, const std::array<int, kMaxStrings>& notes) = 0;
+    virtual bool ownBuild() const = 0; // false = the instrument's own strings, tuning, woods and pickups
     // Setup files (the app's presets) and the acoustic body IR. UTF-8 paths; an error text on failure.
     virtual bool loadSetup(const std::string& path, std::string& err) = 0;
     virtual bool saveSetup(const std::string& path, std::string& err) = 0;
-    virtual std::string setupName() const = 0; // empty = the instrument's own strings and tuning
+    virtual std::string setupName() const = 0; // the file it came from, kEdited appended once changed; empty = none
+    static constexpr char kEdited[] = " (edited)";
     virtual bool loadIr(const std::string& path, std::string& err) = 0;
     virtual void clearIr() = 0;
     virtual std::string irName() const = 0;    // empty = none

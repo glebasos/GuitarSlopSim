@@ -60,6 +60,9 @@ enum ParamId : clap_id {
 };
 constexpr int kNumLegacyParams = 8; // v0.1 state blob: 8 raw doubles, no header
 
+// Fretboard Radius: what its steps stand for, in metres (0 = the instrument's own)
+inline constexpr double kRadiusM[5] = {0.0, 0.1842, 0.2413, 0.3048, 0.4064};
+
 struct ParamDef {
     const char* name;
     double minV, maxV, defV;

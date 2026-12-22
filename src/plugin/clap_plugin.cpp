@@ -20,8 +20,6 @@ namespace {
 
 using namespace pg::plugin;
 
-constexpr double kRadiusM[5] = {0.0 /* instrument */, 0.1842, 0.2413, 0.3048, 0.4064};
-
 constexpr uint32_t kStateMagic = 0x31534750; // "PGS1"
 constexpr uint32_t kStateVersion = 5; // v3 = v2 + IR path; v4 = v3 + build/tuning JSON; v5 = output stage params
 constexpr size_t kMaxBuildJson = 16384;
@@ -77,7 +75,8 @@ struct PluginInstance final : GuiLink {
     // re-inits the engine at the next parameter sync.
     struct Build {
         pg::BuildOverrides b{};
-        std::array<int, pg::kMaxStrings> tuning{};
+        std::array<int, pg::kMaxStrings> tuning{}; // 0 = the standard note
+        bool operator==(const Build&) const = default;
     };
     Build buildMain{};                    // main thread copy (saved in the state)
     pg::TripleBuffer<Build> buildTb;
@@ -95,7 +94,7 @@ struct PluginInstance final : GuiLink {
     std::unique_ptr<PluginGui> gui;
     std::string setup;                        // name of the loaded setup file, empty = none
     struct HostEdit { uint16_t type; clap_id id; double value; }; // gesture begin / value / end, for the host
-    struct Pluck { int course, fret; double vel; };               // vel < 0 = release
+    struct Pluck { int course, fret; double vel; };               // vel < 0 = release, course < 0 = strum the open strings
     SpscQueue<HostEdit, 1024> hostEdits;
     SpscQueue<Pluck, 64> plucks;
     std::atomic<bool> guiOpen{false};
@@ -113,6 +112,10 @@ struct PluginInstance final : GuiLink {
     // Everything changed at once (a setup file): the host re-reads all values
     void tellHostAll() {
         if (const auto* hp = hostExt<clap_host_params_t>(CLAP_EXT_PARAMS); hp && hp->rescan) hp->rescan(host, CLAP_PARAM_RESCAN_VALUES);
+        markDirty();
+    }
+    // Something changed that is saved with the project but is not a parameter
+    void markDirty() {
         if (const auto* hs = hostExt<clap_host_state_t>(CLAP_EXT_STATE); hs && hs->mark_dirty) hs->mark_dirty(host);
     }
     pg::InstrumentType instrument() const { return static_cast<pg::InstrumentType>(roundIdx(p(kParamInstrument), 0, pg::kNumInstruments - 1)); }
@@ -132,6 +135,21 @@ struct PluginInstance final : GuiLink {
     std::string paramText(int id, double v) const override;
     void pluck(int course, int fret, double vel) override { plucks.push({course, fret, vel}); }
     void releaseString(int course) override { plucks.push({course, 0, -1.0}); }
+    void strumOpen(double vel) override { plucks.push({-1, 0, vel}); }
+    const pg::BuildOverrides& build() const override { return buildMain.b; }
+    bool ownBuild() const override { return !(buildMain == Build{}); }
+    void setBuild(const pg::BuildOverrides& b, const std::array<int, pg::kMaxStrings>& notes) override {
+        const pg::StringLayout own = pg::makeStringLayout(instrument());
+        Build bd{};
+        bd.b = b;
+        for (int c = 0; c < own.numCourses; ++c)
+            if (notes[c] != own.strings[own.course[c][0]].midiNoteOpen) bd.tuning[c] = notes[c];
+        if (bd == buildMain) return; // no reason to interrupt the strings
+        publishBuild(bd);
+        if (!ownBuild()) setup.clear();
+        else if (!setup.empty() && !setup.ends_with(kEdited)) setup += kEdited;
+        markDirty();
+    }
     int openNote(int course) const override {
         const pg::InstrumentType t = instrument();
         if (openNotesFor != static_cast<int>(t) || openNotesTuning != buildMain.tuning) {
@@ -169,7 +187,11 @@ struct PluginInstance final : GuiLink {
         while (const Pluck* k = plucks.peek()) {
             const Pluck q = *k;
             plucks.pop();
-            if (q.vel >= 0.0) perf.playAt(engine, q.course, q.fret, q.vel);
+            if (q.course < 0) {
+                std::array<int, pg::kMaxStrings> open{};
+                for (int c = engine.numCourses(); c < pg::kMaxStrings; ++c) open[c] = -1;
+                perf.strumCourses(engine, open, true, p(kParamStrumMs), q.vel, static_cast<pg::PluckStyle>(roundIdx(p(kParamPluckStyle), 0, 5)));
+            } else if (q.vel >= 0.0) perf.playAt(engine, q.course, q.fret, q.vel);
             else if (const int key = perf.stringNote(q.course); key >= 0) perf.noteOff(engine, key, std::max(0, perf.stringChannel(q.course)));
         }
     }

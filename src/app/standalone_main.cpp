@@ -35,7 +35,7 @@ using std::min;
 #include "app/audio_settings_view.h"
 #include "app/guitar_view.h"
 #include "app/recorder.h"
-#include "app/setup_view.h"
+#include "ui/setup_view.h"
 
 #include <array>
 #include <atomic>
