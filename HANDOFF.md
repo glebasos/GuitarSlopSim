@@ -11,6 +11,8 @@
 
 - **Sound:** string damping refitted to published string Qs (`guitar_types.h` `modeZeta`), body modes up to ~10.8 kHz, magnetic (core) mass for pickup level, silent fretting, soft-flesh hammer-ons, gentler pluck force curve and release, `setTouch`, `setHumanize`, tab velocities centred on relaxed playing. See §10.2 of `docs/expressive_techniques_research.md`.
 - **Fretting a ringing string:** `catchString` / `carryDown` in `articulation.h` (a moving clamp target); it removed a slap on every fretted note played over a ringing one (let-ring riffs, chord changes). Test P5.
+- **Pull-offs:** the lifting finger no longer pins the string sideways, the anchor finger lands silently and the uncovered frets are contact candidates from the start of the hook (`slipping`, `catchFinger`, `pullWindow` in `articulation.h`). They used to buzz on every instrument, worst on electrics. Test P6.
+- **Hammer-ons:** the seating finger catches the string where it is (`landOn`) instead of snapping it to the centre line; long legato runs no longer gain energy. Test P7.
 - **Output stage** (`output_stage.h`): Line Out (jack volts / 4.46 V, exactly linear), amp + cab, room, master. Used by the app, the plugin, `physguitar_tabtool` and `physguitar_render`. `lastJackVolts()` is the calibrated source; do not put gain or saturation before `di()`.
 - **Plugin:** params 31–39 appended, second output port "Line Out (DI)", state v5 (older states keep their loudness: Line Out, +12 dB trim, no room).
 - **App:** Guitar tab rewritten (`guitar_view.h`: one `Ctl` list drives layout, painting, mouse, presets and the audio thread), recorder (`recorder.h`), `--snapshot`. Digits are now black keys; instruments moved to Ctrl+digit.

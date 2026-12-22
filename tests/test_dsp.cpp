@@ -399,6 +399,93 @@ static void testRefretRinging() {
     }
 }
 
+// P6: a pull-off is a soft left-hand pluck. The lifting finger used to pin the string again at
+// full sideways speed (any pull-off), the anchor finger yanked it down and the frets in between
+// appeared with the string already inside them (pull-offs to a fretted note): a fret-like buzz,
+// +20 to +54 dB of energy in the high modes over a pick stroke. Measured 5-20 ms after the
+// release against a medium pick of the same note.
+static void testPullOffBuzz() {
+    std::printf("\n=== P6: pull-offs do not buzz ===\n");
+    for (InstrumentType t : {InstrumentType::ElectricStrat, InstrumentType::ElectricBass4, InstrumentType::Electric8String,
+                             InstrumentType::AcousticDreadnought, InstrumentType::ClassicalSpruce}) {
+        const StringLayout lay = makeStringLayout(t);
+        auto m = std::make_unique<ModalSavString>();
+        auto highModes = [&](const StringParams& p, int from, int to, double pullVel) {
+            m->init(p, 96000.0);
+            m->setFret(pullVel > 0.0 ? from : to);
+            for (int i = 0; i < 2000; ++i) m->step();
+            if (pullVel > 0.0) m->articulation().pullOff(to, pullVel);
+            else m->triggerPluck(makePluckPreset(PluckStyle::MediumPick, 0.6, 0.832, true));
+            double e = 0.0;
+            for (int i = 0; i < 2900; ++i) {
+                m->step();
+                if (i < 1500) continue;
+                for (int pol = 0; pol < 2; ++pol)
+                    for (int k = 20; k < m->numModes(); ++k) e += m->modalVelocity(pol, k) * m->modalVelocity(pol, k);
+            }
+            return e;
+        };
+        double worst = -1e9, sum = 0.0;
+        int n = 0;
+        for (int s : {1, lay.numStrings - 2})
+            for (const auto& g : {std::pair<int, int>{2, 0}, {5, 0}, {5, 3}, {7, 4}}) {
+                const double pick = highModes(lay.strings[s], g.first, g.second, 0.0);
+                for (double v : {0.3, 0.5, 0.8}) {
+                    const double dB = 10.0 * std::log10(highModes(lay.strings[s], g.first, g.second, v) / pick);
+                    worst = std::max(worst, dB);
+                    sum += dB;
+                    ++n;
+                }
+            }
+        check(worst < 10.0 && sum / n < 0.0, (std::string("P6 ") + instrumentName(t) + ": a pull-off is on average duller than a pick, never > 10 dB brighter").c_str(),
+              fmt("high modes vs pick: mean %.1f dB, worst %.1f dB", sum / n, worst));
+    }
+}
+
+// P7: a hammer-on lands on a string that swings sideways too. The falling pad only pushes down, and
+// the fret clamp used to snap the string back to the centre line: up to 4.5 (Strat) and 6.6 (bass)
+// times the peak kinetic energy of the pick stroke before it, and over 1 J in legato runs.
+static void testHammerLanding() {
+    std::printf("\n=== P7: hammer-ons do not snap the string sideways ===\n");
+    for (InstrumentType t : {InstrumentType::ElectricStrat, InstrumentType::ElectricBass4, InstrumentType::AcousticDreadnought}) {
+        const StringLayout lay = makeStringLayout(t);
+        auto m = std::make_unique<ModalSavString>();
+        auto peakKinetic = [&](int n) {
+            double pk = 0.0;
+            for (int i = 0; i < n; ++i) { m->step(); pk = std::max(pk, m->kineticEnergy()); }
+            return pk;
+        };
+        double worst = 0.0, run = 0.0;
+        for (int s : {0, lay.numStrings - 2}) {
+            for (const auto& g : {std::pair<int, int>{0, 2}, {2, 4}, {5, 8}})
+                for (int k = 0; k < 6; ++k) { // the landing meets the swing at different phases
+                    m->init(lay.strings[s], 96000.0);
+                    m->setFret(g.first);
+                    m->triggerPluck(makePluckPreset(PluckStyle::MediumPick, 0.6, 0.832, true));
+                    const double pick = peakKinetic(8640 + 2218 * k);
+                    m->articulation().hammerOn(g.second, 0.5);
+                    worst = std::max(worst, peakKinetic(4000) / pick);
+                }
+            // a long legato run without a pick stroke must not pump itself up
+            m->init(lay.strings[s], 96000.0);
+            m->setFret(5);
+            m->triggerPluck(makePluckPreset(PluckStyle::MediumPick, 0.6, 0.832, true));
+            peakKinetic(9600);
+            std::mt19937 rng(7);
+            for (int e = 0; e < 150; ++e) {
+                auto& a = m->articulation();
+                const int f = static_cast<int>(rng() % 13), cur = a.speakingFret();
+                const double v = 0.3 + 0.004 * static_cast<double>(rng() % 100);
+                if (f > cur) a.hammerOn(f, v);
+                else if (f < cur) a.pullOff(f, v);
+                run = std::max(run, peakKinetic(4000 + static_cast<int>(rng() % 9000)));
+            }
+        }
+        check(worst < 4.0 && run < 0.05, (std::string("P7 ") + instrumentName(t) + ": a hammer-on peaks below 4x the pick's kinetic energy, legato runs stay below 50 mJ").c_str(),
+              fmt("worst %.2fx, run peak %.1f mJ", worst, 1e3 * run));
+    }
+}
+
 int main() {
     std::printf("PhysicalGuitar DSP tests (user IR slot, roadmap 2.1a)\n");
     testConvolverExact();
@@ -410,6 +497,8 @@ int main() {
     testOutputStage();
     testPlayingFeel();
     testRefretRinging();
+    testPullOffBuzz();
+    testHammerLanding();
     if (gFails) { std::printf("\n%d DSP TEST(S) FAILED\n", gFails); return 1; }
     std::printf("\nALL DSP TESTS PASSED\n");
     return 0;

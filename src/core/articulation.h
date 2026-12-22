@@ -75,8 +75,9 @@ struct ArticulationFrame {
     int barrierBaseFret = 0;   // speaking fret: barrier candidates are base+1, base+2 (and 12)
     int extraBarrierFret = 0;  // hammer-on target fret while the finger descends
     // Slap/pop strike window: the frets around the strike point (see strikeWindow), all above
-    // the speaking fret. Kept apart from extraBarrierFret so a strike never reads as a
-    // hammer-on landing and a hammer in flight never hides the strike.
+    // the speaking fret, or the frets a pull-off uncovers (see pullWindow). Kept apart from
+    // extraBarrierFret so a strike never reads as a hammer-on landing and a hammer in flight
+    // never hides the strike.
     static constexpr int kMaxStrikeFrets = 3;
     int strikeFrets[kMaxStrikeFrets]{};
     int nStrikeFrets = 0;
@@ -118,7 +119,7 @@ public:
         vibMode_ = p.isNylon ? VibratoMode::Axial : VibratoMode::Transverse;
         for (auto& f : fingers_) f = FingerSlot{};
         for (auto& d : dyn_) d = DynPoint{};
-        landing_ = Landing{};
+        landing_ = {};
         refretPending_ = false;
         preload_ = dTRest_ = dTLast_ = 0.0;
         bottleneck_ = Bottleneck{}; // a re-init (new instrument) must not keep a slide / fretless stop
@@ -148,7 +149,7 @@ public:
         harm_ = HarmonicTouch{};
         slide_ = FrettedSlide{};
         pull_ = PullHook{};
-        for (auto& f : fingers_) { f.hammering = false; f.releaseIn = -1; }
+        for (auto& f : fingers_) { f.hammering = false; f.releaseIn = -1; f.slipping = false; }
         hammerSlot_ = -1;
         strikeFret_ = 0;
         strikeT_ = 0.0;
@@ -198,6 +199,7 @@ private:
         if (hammerSlot_ > 0) hammerSlot_ = -1;
         FingerSlot& s = fingers_[0];
         s.hammering = false;
+        s.slipping = false;
         s.releaseIn = -1;
         if (f == 0) {
             s.pressTarget = 0.0;
@@ -237,6 +239,8 @@ public:
         s.pressTarget = 0.0;
         s.pressTau = 1.5e-3;
         s.releaseIn = -1;
+        s.slipping = false;
+        landing_[slot] = Landing{}; // an anchor lifted while still coming down leaves one behind
         s.hammering = true;
         s.hammerT = 0.0;
         s.driveEnv = 0.0;
@@ -256,9 +260,10 @@ public:
         obstacleDirty_ = true;
     }
 
-    // Pull-off to fretLow (0 = open): the anchor finger at fretLow is (re)planted, the upper
-    // finger hooks the string laterally at x_high for tau_hook, then the fret clamp at x_high
-    // lifts in tau_lift while the hook slips off (left-hand pluck at beta = 1 - 2^(-df/12)).
+    // Pull-off to fretLow (0 = open): the anchor finger at fretLow is planted (silently: it takes
+    // the string where it is and carries it down, see catchString), the upper finger hooks the
+    // string laterally at x_high for tau_hook, then the fret clamp at x_high lifts in tau_lift
+    // while the hook slips off (left-hand pluck at beta = 1 - 2^(-df/12)).
     void pullOff(int fretLow, double vel01) {
         if (p_.fretless) { fretlessPullOff(fretLow, vel01); return; }
         const int hi = speakingSlot();
@@ -269,6 +274,8 @@ public:
         const double v = std::clamp(vel01, 0.0, 1.0);
         slide_.active = false;
         if (hammerSlot_ == hi) { seatNow(fingers_[hi]); }
+        const double tHook = 1.0e-2 - 6.0e-3 * v;
+        const double tRel = 1.5e-3 - 0.7e-3 * v;
         if (fLow > 0) {
             int a = -1;
             for (int i = 0; i < kMaxFingers; ++i)
@@ -276,14 +283,13 @@ public:
             if (a < 0) {
                 a = acquireSlotExcept(hi);
                 FingerSlot& an = fingers_[a];
-                an.fret = fLow; an.press = 0.0; an.hammering = false; an.releaseIn = -1;
+                an.fret = fLow; an.press = 1.0; an.hammering = false; an.releaseIn = -1; an.slipping = false;
+                landOn(a, std::min(kLandingSec, tHook));
             }
             fingers_[a].pressTarget = 1.0;
             fingers_[a].pressTau = 1.2e-3;
         }
         // Hook: lateral-downward force at the upper fingertip (66 deg from vertical, V < 0)
-        const double tHook = 1.0e-2 - 6.0e-3 * v;
-        const double tRel = 1.5e-3 - 0.7e-3 * v;
         PluckEvent ev;
         ev.posNorm = padX_[fHigh] / L_;
         ev.forceN = 1.0 + 4.2 * v * v;
@@ -298,8 +304,10 @@ public:
         FingerSlot& s = fingers_[hi];
         s.releaseIn = std::max(1, static_cast<int>(std::lround(tHook / dt_)));
         s.liftTau = 0.6e-3;
+        s.slipping = true;
         pull_.active = true;
-        pull_.slot = hi;
+        pull_.fLow = fLow;
+        pull_.fHigh = fHigh;
         pull_.t = 0.0;
         pull_.tHook = tHook;
         pull_.tRel = tRel;
@@ -321,6 +329,8 @@ public:
         for (int i = 0; i < kMaxFingers; ++i) if (i != hi) liftFinger(i, 2.0e-3);
         FingerSlot& s = fingers_[hi];
         s.pressTarget = 1.0;
+        s.slipping = false;
+        landing_[hi] = Landing{};
         slide_.active = true;
         slide_.slot = hi;
         slide_.from = static_cast<double>(s.fret);
@@ -523,7 +533,7 @@ public:
             fr.refretToX = refretTo_.x;     fr.refretToH = refretTo_.h;
             refretPending_ = false;
             obstacleDirty_ = true;
-            landing_.fret = 0; // the solver calls catchString() once it has moved the rest shape
+            landing_ = {}; // the solver calls catchString() once it has moved the rest shape
         }
         const double dt = dt_;
         const double Z0 = z0_;
@@ -538,7 +548,7 @@ public:
             if (std::abs(s.pressTarget - s.press) > 1e-7) {
                 s.press += (1.0 - std::exp(-dt / s.pressTau)) * (s.pressTarget - s.press);
             }
-            if (s.pressTarget <= 0.0 && s.press < 1e-4 && !s.hammering) { s.press = 0.0; s.fret = 0; }
+            if (s.pressTarget <= 0.0 && s.press < 1e-4 && !s.hammering) { s.press = 0.0; s.fret = 0; s.slipping = false; }
         }
 
         // 2. Fretted slide trajectory
@@ -551,6 +561,7 @@ public:
             strikeT_ -= dt;
             strikeWindow(fr);
         }
+        if (pull_.active) pullWindow(fr);
 
         // 4. Fret clamps + finger pads of every pressed slot (D&A Fig. 12 parameters)
         for (int i = 0; i < kMaxFingers; ++i) {
@@ -558,9 +569,13 @@ public:
             if (s.fret <= 0 || s.press <= 1e-4) continue;
             if (slide_.active && slide_.slot == i) { emitSlideOps(fr, s.press); continue; }
             // A pulling finger drags the string sideways over the crown: it still holds it down
-            // (vertical clamp) but no longer pins it horizontally, so the hook can load the string
-            emitFinger(fr, s.fret, s.press, 1.0, 1.0, 1.0, (pull_.active && pull_.slot == i) ? 1 : 3);
-            if (i == 0 && landing_.fret == s.fret) carryDown(fr);
+            // (vertical clamp) but no longer pins it horizontally, so the hook can load the string.
+            // It never grips again: the clamp still has some 1e5 N/m when the hook has slipped
+            // off, and pinning the string then, at full sideways speed, rings like a fret buzz.
+            emitFinger(fr, s.fret, s.press, 1.0, 1.0, 1.0, s.slipping ? 1 : 3);
+            Landing& ld = landing_[i];
+            if (ld.pending) catchFinger(probe, fr, i);
+            else if (ld.fret == s.fret) carryDown(fr, ld);
         }
 
         // 5. Bottleneck (dual-anchor crossfade)
@@ -656,25 +671,36 @@ public:
     // between the string and the target would be newtons, so the place is measured, not derived.
     template <class Probe>
     void catchString(const Probe& probe, ArticulationFrame& fr) {
-        const int f = fingers_[0].fret;
-        landing_ = Landing{};
+        landing_ = {};
+        catchFinger(probe, fr, 0);
+    }
+
+private:
+    // The same for the finger of one slot, whose two clamps are already in the frame
+    template <class Probe>
+    void catchFinger(const Probe& probe, ArticulationFrame& fr, int slot) {
+        const int f = fingers_[slot].fret;
+        Landing& ld = landing_[slot];
+        ld.pending = false;
         if (f <= 0) return;
         for (int i = 0; i < std::min(fr.nOps, ArticulationFrame::kMaxReq); ++i) {
             OpRequest& op = fr.ops[i];
             const bool crown = op.pt.kind == PointKind::Fret, pad = op.pt.kind == PointKind::Pad;
             if ((!crown && !pad) || op.pt.idx != f) continue;
             for (int pol = 0; pol < 2; ++pol) {
-                const double y = std::clamp(probe.disp(op.pt, pol) - op.yT[pol], -5.0e-3, 5.0e-3);
+                // (a hard pull-off swings a low string 5-7 mm sideways: what the limit cuts off is yanked)
+                const double y = std::clamp(probe.disp(op.pt, pol) - op.yT[pol], -15.0e-3, 15.0e-3);
                 const double v = std::clamp(probe.vel(op.pt, pol), -8.0, 8.0);
-                (crown ? landing_.fretOff : landing_.padOff)[pol] = y;
-                (crown ? landing_.fretVel : landing_.padVel)[pol] = v;
+                (crown ? ld.fretOff : ld.padOff)[pol] = y;
+                (crown ? ld.fretVel : ld.padVel)[pol] = v;
                 op.yT[pol] += y;
                 op.vT[pol] += v;
             }
-            landing_.fret = f;
+            ld.fret = f;
         }
     }
 
+public:
     // ------------------------------------------------------------------ queries
     // Static downward pull of the fretted string's angle on the saddle (N, <= 0). The body is
     // already at rest under it, so the solver cancels it at the saddle: otherwise each new
@@ -733,6 +759,15 @@ public:
         for (int f : cand)
             if (f > sp && f >= 1 && f <= kNumFrets) fr.strikeFrets[fr.nStrikeFrets++] = f;
     }
+    // The frets the string will speak over once the pulling finger has left (the solver's usual
+    // candidates low + 1, + 2 and 12) take part from the start of the hook: it pulls the string
+    // down on them, and a crown that only appeared at the release would find the string some
+    // 0.1 mm inside it and kick it out with tens of newtons.
+    void pullWindow(ArticulationFrame& fr) const {
+        for (int f : {pull_.fLow + 1, pull_.fLow + 2, 12})
+            if (f > pull_.fLow && f < pull_.fHigh && fr.nStrikeFrets < ArticulationFrame::kMaxStrikeFrets)
+                fr.strikeFrets[fr.nStrikeFrets++] = f;
+    }
     int speakingFretTarget() const {
         int f = 0;
         for (const auto& s : fingers_) if (s.fret > f && (s.pressTarget > 0.0 || s.releaseIn > 0)) f = s.fret;
@@ -781,9 +816,16 @@ private:
         double press = 0.0, pressTarget = 0.0, pressTau = 2.5e-3, liftTau = 0.6e-3;
         int releaseIn = -1;
         bool hammering = false;
+        bool slipping = false; // pulling off: holds the string down but not sideways, until it has left
         double yF = 0.0, vF = 0.0, mF = 3e-3, kPad = 1.5e3, vImp = 1.0, fDrive = 8.0;
         double wPad = 6e-3, floorY = -3e-3, hammerT = 0.0, driveEnv = 0.0;
         int seatCount = 0;
+    };
+    static constexpr double kLandingSec = 5.0e-3;
+    struct Landing {
+        int fret = 0;
+        bool pending = false; // the finger has just come down: measure the string at the next step
+        double dur = kLandingSec, t = 0.0, fretOff[2]{}, padOff[2]{}, fretVel[2]{}, padVel[2]{};
     };
     struct HarmonicTouch {
         bool active = false;
@@ -801,7 +843,7 @@ private:
         double pos = 12.0, pressure = 1.0, behindMute = 0.0, env = 0.0;
         double gFrom = 0.0, gTo = 0.0, gDur = 0.1, gT = 0.0, xPrev = -1.0, vx = 0.0;
     };
-    struct PullHook { bool active = false; int slot = -1; double t = 0.0, tHook = 0.01, tRel = 1e-3, cents = 0.0; };
+    struct PullHook { bool active = false; int fLow = 0, fHigh = 0; double t = 0.0, tHook = 0.01, tRel = 1e-3, cents = 0.0; };
     struct Vibrato { double depthTarget = 0.0, depth = 0.0, rate = 5.5, phase = 0.0, drift = 0.0; };
     struct Squeak {
         double ic1[2]{}, ic2[2]{}, hpZ = 0.0, hpPrev = 0.0, lastF = 0.0, ridgeHz = 0.0;
@@ -841,8 +883,18 @@ private:
         s.hammering = false;
         s.pressTarget = 1.0;
         s.press = 1.0;
+        landOn(static_cast<int>(&s - fingers_.data()), kLandingSec);
         hammerSlot_ = -1;
         obstacleDirty_ = true;
+    }
+    // The clamps of a finger that has just come down start where the string is (catchFinger at the
+    // next step) and carry it to the crown in `dur`. For a hammer-on it is the sideways motion
+    // that matters: the falling pad only pushes down, so the string reaches the crown up to a
+    // millimetre off centre, and the clamp would snap it back with many times a pluck's energy.
+    void landOn(int slot, double dur) {
+        landing_[slot] = Landing{};
+        landing_[slot].pending = true;
+        landing_[slot].dur = dur;
     }
 
     int acquireSlot(int preferred) {
@@ -860,7 +912,7 @@ private:
             if (best < 0 || fingers_[i].fret < fingers_[best].fret) best = i;
         }
         FingerSlot& s = fingers_[best];
-        s.fret = 0; s.press = 0.0; s.pressTarget = 0.0; s.hammering = false; s.releaseIn = -1;
+        s.fret = 0; s.press = 0.0; s.pressTarget = 0.0; s.hammering = false; s.releaseIn = -1; s.slipping = false;
         return best;
     }
 
@@ -905,6 +957,7 @@ private:
         if (s.pressTarget <= 0.0 && (s.seatCount * dt >= 0.3e-3 || s.hammerT > 0.04)) {
             s.pressTarget = 1.0;   // string seated on the crown: the fret clamp takes over
             s.pressTau = 1.5e-3;
+            landOn(hammerSlot_, kLandingSec);
         }
         if (s.press > 0.95) {
             s.hammering = false;
@@ -1055,19 +1108,19 @@ private:
         }
     }
 
-    void carryDown(ArticulationFrame& fr) { // moves the targets of the two ops emitFinger just added
-        landing_.t += dt_;
-        if (landing_.t >= kLandingSec || fr.nOps < 2) { landing_.fret = 0; return; }
+    void carryDown(ArticulationFrame& fr, Landing& ld) { // moves the targets of the two ops emitFinger just added
+        ld.t += dt_;
+        if (ld.t >= ld.dur || fr.nOps < 2) { ld.fret = 0; return; }
         // cubic from (offset, velocity) to (0, 0)
-        const double s = landing_.t / kLandingSec, r = 1.0 - s;
-        const double y0 = r * r * (1.0 + 2.0 * s), y1 = kLandingSec * s * r * r;
-        const double v0 = -6.0 * s * r / kLandingSec, v1 = r * (1.0 - 3.0 * s);
+        const double s = ld.t / ld.dur, r = 1.0 - s;
+        const double y0 = r * r * (1.0 + 2.0 * s), y1 = ld.dur * s * r * r;
+        const double v0 = -6.0 * s * r / ld.dur, v1 = r * (1.0 - 3.0 * s);
         OpRequest &a = fr.ops[fr.nOps - 2], &b = fr.ops[fr.nOps - 1];
         for (int pol = 0; pol < 2; ++pol) {
-            a.yT[pol] += y0 * landing_.fretOff[pol] + y1 * landing_.fretVel[pol];
-            a.vT[pol] += v0 * landing_.fretOff[pol] + v1 * landing_.fretVel[pol];
-            b.yT[pol] += y0 * landing_.padOff[pol] + y1 * landing_.padVel[pol];
-            b.vT[pol] += v0 * landing_.padOff[pol] + v1 * landing_.padVel[pol];
+            a.yT[pol] += y0 * ld.fretOff[pol] + y1 * ld.fretVel[pol];
+            a.vT[pol] += v0 * ld.fretOff[pol] + v1 * ld.fretVel[pol];
+            b.yT[pol] += y0 * ld.padOff[pol] + y1 * ld.padVel[pol];
+            b.vT[pol] += v0 * ld.padOff[pol] + v1 * ld.padVel[pol];
         }
     }
 
@@ -1312,8 +1365,7 @@ private:
     int lastBase_ = -1, lastExtra_ = -1, lastStrike_ = 0;
     bool obstacleDirty_ = true;
     double preload_ = 0.0, dTRest_ = 0.0, dTLast_ = 0.0;
-    static constexpr double kLandingSec = 5.0e-3;
-    struct Landing { int fret = 0; double t = 0.0, fretOff[2]{}, padOff[2]{}, fretVel[2]{}, padVel[2]{}; } landing_;
+    std::array<Landing, kMaxFingers> landing_{};
     bool refretPending_ = false;
     RestShape refretFrom_{}, refretTo_{};
 
