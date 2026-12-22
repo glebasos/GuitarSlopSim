@@ -253,13 +253,21 @@ reciprocal and passive by construction. For the Strat, $\omega_r, \zeta_r, \psi_
 - *Nut:* the string's end moves with the neck, $y(0)=n$. With $g_m = \sqrt{2/L}/p_m$ (projection of $1-x/L$) the elastic energy is $\tfrac12\sum_m K_m(q_m - g_m n)^2 + \tfrac{T}{2L}(u-n)^2$. Its cross terms are forces at step $n$, like $K z^n$, so no solve is needed and the discrete energy stays exact.
 - *Checks (Test 20B):* lossless energy constant to $<10^{-10}$; extra decay of a partial equals $2 f_1 Z_0\,\mathrm{Re}\,Y$ at nut and frets; the low E's fast-decaying partials sit where the paper measured them. Against the paper's measured decay rates (Fig. 9b, 110 partials below 1 kHz, frets 0–14) the correlation is 0.59 (the paper's own waveguide model: 0.58; the hand-set neck used before: 0.24), with one line fitted to each partial's level from 0.1 to 1.45 s. The paper does not state its window, and the result depends on it: from 0.05 to 0.65 s it is 0.47, mostly because of one beating partial (fret 9, 418 Hz); the rank correlation stays at 0.65–0.67.
 - *Two-stage decay:* near 175 Hz the neck at fret 1 moves along one line tilted about 29° from vertical (the paper's V, H and coupled curves agree on this), so a vertical pluck decays fast and then leaves a slow tail: 3.1 /s at first, 0.3 /s after 1 s (rigid bridge). The low E's second partial there gives 0.96 /s over the long window and 2.63 /s over the early one; measured: 2.46 /s.
-- *Known misses:* three low E partials die too fast, in the paper's own model as well, although the fitted vertical peaks are within about 2 dB of the published curves. They are left as they are rather than tuned by hand; better data (neck and string measured with the same capo or finger in place) would be needed.
+- *Known misses* (low E, rates in 1/s, 0.1–1.45 s). They are left as they are rather than tuned by hand; better data (neck and string measured with the same capo or finger in place) would be needed.
 
-  | Partial | Measured (1/s) | This model, 0.1–1.45 s | Paper's model |
+  | Partials | Measured | This model | Paper's model |
   |---|---:|---:|---:|
-  | Fret 3, 197 Hz | 0.54 | 2.76 | 1.77 |
-  | Fret 4, 208 Hz | 0.55 | 1.50 | 1.46 |
-  | Fret 9, 418 Hz | 0.95 | 2.07 | 1.99 |
+  | 2nd, fret 3, 197 Hz | 0.54 | 2.76 | 1.77 |
+  | 2nd, fret 4, 208 Hz | 0.55 | 1.50 | 1.46 |
+  | 2nd, fret 5, 221 Hz | 0.12 | 1.44 | 1.36 |
+  | 2nd, fret 6, 234 Hz | 0.28 | 1.59 | 0.93 |
+  | 3rd, fret 9, 418 Hz | 0.95 | 2.07 | 1.99 |
+  | 3rd, fret 12, 498 Hz | 0.91 | 2.18 | 0.74 |
+  | 6th, fret 5, 664 Hz | 1.13 | 2.63 | 1.30 |
+  | 6th, fret 8, 790 Hz | 1.46 | 2.75 | 1.68 |
+  | 10th, fret 2, 931 Hz | 4.10 | 1.63 | 1.85 |
+
+  The first five are too fast in the paper's model as well, so its admittance and string data do not fully agree there. The next three are this model's own (cause not investigated). Above about 800 Hz several measured partials die faster than in both models (last row is the largest); the paper blames the capo.
 
 - *Limits:* nothing is known outside 100–2000 Hz; the paper's coupled bridge curve exceeds what a passive single point allows near 735 Hz and is not reproduced there; every string has its own copy of the neck; the FDTD solver has no neck.
 
