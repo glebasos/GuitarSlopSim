@@ -251,7 +251,16 @@ reciprocal and passive by construction. For the Strat, $\omega_r, \zeta_r, \psi_
 
 - *Speaking fret:* the clamp $F = k_F(y - y_T - y_N) + c_F(\dot y - \dot y_N)$ (centered) stands on the neck. Eliminating the neck modes' centered update gives $\mathbf{F} = \mathbf{D}^{-1}\mathbf{F}_\text{free}$, $\mathbf{D} = \mathbf{I} + \tfrac12(k\,k_F + c_F)\mathbf{Y}_k$ with the $2\times 2$ step mobility $\mathbf{Y}_k$. The diagonal of $\mathbf{D}^{-1}$ softens the clamp of each polarisation; the off-diagonal couples them and enters the closed-form solve as a $2\times 2$ low-rank update between the Woodbury and Sherman–Morrison steps.
 - *Nut:* the string's end moves with the neck, $y(0)=n$. With $g_m = \sqrt{2/L}/p_m$ (projection of $1-x/L$) the elastic energy is $\tfrac12\sum_m K_m(q_m - g_m n)^2 + \tfrac{T}{2L}(u-n)^2$. Its cross terms are forces at step $n$, like $K z^n$, so no solve is needed and the discrete energy stays exact.
-- *Checks (Test 20B):* lossless energy constant to $<10^{-10}$; extra decay of a partial equals $2 f_1 Z_0\,\mathrm{Re}\,Y$ at nut and frets; the low E's fast-decaying partials sit where the paper measured them. Against the paper's measured decay rates (Fig. 9b, 110 partials below 1 kHz, frets 0–14) the correlation is 0.59 (the paper's own waveguide model: 0.58; the hand-set neck used before: 0.24).
+- *Checks (Test 20B):* lossless energy constant to $<10^{-10}$; extra decay of a partial equals $2 f_1 Z_0\,\mathrm{Re}\,Y$ at nut and frets; the low E's fast-decaying partials sit where the paper measured them. Against the paper's measured decay rates (Fig. 9b, 110 partials below 1 kHz, frets 0–14) the correlation is 0.59 (the paper's own waveguide model: 0.58; the hand-set neck used before: 0.24), with one line fitted to each partial's level from 0.1 to 1.45 s. The paper does not state its window, and the result depends on it: from 0.05 to 0.65 s it is 0.47, mostly because of one beating partial (fret 9, 418 Hz); the rank correlation stays at 0.65–0.67.
+- *Two-stage decay:* near 175 Hz the neck at fret 1 moves along one line tilted about 29° from vertical (the paper's V, H and coupled curves agree on this), so a vertical pluck decays fast and then leaves a slow tail: 3.1 /s at first, 0.3 /s after 1 s (rigid bridge). The low E's second partial there gives 0.96 /s over the long window and 2.63 /s over the early one; measured: 2.46 /s.
+- *Known misses:* three low E partials die too fast, in the paper's own model as well, although the fitted vertical peaks are within about 2 dB of the published curves. They are left as they are rather than tuned by hand; better data (neck and string measured with the same capo or finger in place) would be needed.
+
+  | Partial | Measured (1/s) | This model, 0.1–1.45 s | Paper's model |
+  |---|---:|---:|---:|
+  | Fret 3, 197 Hz | 0.54 | 2.76 | 1.77 |
+  | Fret 4, 208 Hz | 0.55 | 1.50 | 1.46 |
+  | Fret 9, 418 Hz | 0.95 | 2.07 | 1.99 |
+
 - *Limits:* nothing is known outside 100–2000 Hz; the paper's coupled bridge curve exceeds what a passive single point allows near 735 Hz and is not reproduced there; every string has its own copy of the neck; the FDTD solver has no neck.
 
 ### 8.2 Nonlinear Magnetic Pickup (Horton & Moore 2009; Paiva et al. 2012)
