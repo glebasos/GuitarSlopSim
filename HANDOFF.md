@@ -7,7 +7,7 @@
 
 ---
 
-## 0. Session 2026-12-22 (uncommitted on `main`)
+## 0. Session 2026-12-22
 
 - **Sound:** string damping refitted to published string Qs (`guitar_types.h` `modeZeta`), body modes up to ~10.8 kHz, magnetic (core) mass for pickup level, silent fretting, soft-flesh hammer-ons, gentler pluck force curve and release, `setTouch`, `setHumanize`, tab velocities centred on relaxed playing. See §10.2 of `docs/expressive_techniques_research.md`.
 - **Fretting a ringing string:** `catchString` / `carryDown` in `articulation.h` (a moving clamp target); it removed a slap on every fretted note played over a ringing one (let-ring riffs, chord changes). Test P5.
@@ -20,6 +20,9 @@
 - CPU tests need an idle machine: on 2026-12-22 the previous commit measured 249–313 / 298–371 ms in the same runs where this tree measured 269–287 / 279–303 ms (limit 300).
 
 - **VST3 and LV2 (`cmake/plugins.cmake`):** `clap_plugin.cpp` is compiled once (object library) and linked into the `.clap`, the `.vst3` (clap-wrapper 0.18.0 + VST3 SDK 3.8.0) and the `.lv2` (`src/plugin/lv2_plugin.cpp`; `.ttl` written by `tools/lv2_ttl.cpp` during the build). `test_vst3_host` and `test_lv2_host` require the same samples as the CLAP; Steinberg's validator passes 47/47. Never change the CLAP plugin id (the VST3 class id is its hash) or the LV2 URI and `param_<id>` symbols.
+- **Shared look (`src/ui/`):** `look.h` (palette, type, `Painter` with knob / option / select / toggle / meter; shapes by GDI+, text by GDI in `flush()`) and `fretboard.h` (the strings over the fretboard: drawing and hit test). The app's views and the plugin window are both drawn with them; amber = chosen, red = playback position, recording or a fault. A drawn picture of the whole guitar was tried and rejected by the owner: keep the plain fretboard.
+- **Plugin window (`src/plugin/plugin_gui.*`):** `clap.gui`, embedded Win32 child, 1120x540 logical, fixed proportions; clap-wrapper carries it into the VST3. It talks to the plugin only through `GuiLink`; edits and plucks reach the audio thread through SPSC queues, strings and peaks come back through a triple buffer and atomics. Tests: `test_plugin_gui`, and the view check in `test_vst3_host`.
+- **Ringing or not (display):** `VibrationMeter` in `string_vis.h` judges by kinetic energy (a fretted string at rest keeps static energy, so total energy never falls to zero), and `StringVisSnapshot::Str::muted` says that the finger has left. Tests F4e, F4f.
 - **Fix:** the plugin's `reset()` dropped Pluck Style and Pick Position back to their defaults until the control was moved; `test_clap_host` now checks every parameter across a reset.
 
 ---
@@ -63,7 +66,7 @@ The `setActionScale` feature (roadmap §2.6: action ×0.5–×2.0 with a smooth 
 ## 4. Prioritized Next-Session Improvements
 
 1. Listen: Line Out into a real amp sim, the plugin in a real DAW (only the test host has loaded it), hammer-ons and picking touch by ear.
-2. **§2.4 plugin window and presets:** the plugins have no GUI, and JSON presets are unreachable from the VST3 / LV2. `clap.preset-discovery` would give the VST3 a program list through clap-wrapper.
+2. **§2.4 presets in the host:** setup files open from the plugin window (CLAP, VST3), but the LV2 has no window and no host sees a program list. `clap.preset-discovery` would give the VST3 a program list through clap-wrapper.
 3. **§2.7 FDTD performance:** profile first (FDTD is 10–20× slower than real time), then AVX2 lane-packing; gates: Test 10 passivity, golden hashes.
 4. Lit-review leftovers: Foster $R\|L$ eddy ladder (currently one parallel R), body-knock test.
 5. **§2.1b:** blocked on a measured mic response of a modelled instrument.
@@ -83,6 +86,7 @@ cmd /c "call E:\Soft\VS26\VC\Auxiliary\Build\vcvars64.bat >nul && cmake --build 
 .\build\physguitar_tab_tests.exe
 .\build\physguitar_technique_tests.exe
 .\build\test_clap_host.exe
+.\build\test_plugin_gui.exe
 .\build\test_vst3_host.exe
 .\build\test_lv2_host.exe
 .\build\test_audio_output.exe

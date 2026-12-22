@@ -1,5 +1,5 @@
-# DAW plugins. src/plugin/clap_plugin.cpp is the only plugin implementation: it is compiled once and
-# the same objects are linked into every format.
+# DAW plugins. src/plugin/clap_plugin.cpp and its window, plugin_gui.cpp, are the only plugin
+# implementation: compiled once, the same objects are linked into every format.
 #   PhysicalGuitar.clap   CLAP, no third-party code
 #   PhysicalGuitar.vst3   VST3 bundle: clap-wrapper + VST3 SDK around the built-in CLAP
 #   PhysicalGuitar.lv2    LV2 bundle: src/plugin/lv2_plugin.cpp around the built-in CLAP
@@ -13,7 +13,7 @@ option(PHYSGUITAR_BUILD_LV2 "Build PhysicalGuitar.lv2 (downloads the LV2 headers
 # (Function scope: the app, tools and tests keep the default runtime.)
 set(PG_PLUGIN_RUNTIME "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-add_library(physguitar_plugin OBJECT src/plugin/clap_plugin.cpp)
+add_library(physguitar_plugin OBJECT src/plugin/clap_plugin.cpp src/plugin/plugin_gui.cpp)
 target_link_libraries(physguitar_plugin PUBLIC physguitar_core)
 set_target_properties(physguitar_plugin PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -32,6 +32,9 @@ set_target_properties(PhysicalGuitar_clap PROPERTIES
 if(WIN32)
     add_executable(test_clap_host tests/test_clap_host.cpp)
     target_link_libraries(test_clap_host PRIVATE physguitar_core)
+    add_executable(test_plugin_gui tests/test_plugin_gui.cpp)
+    target_link_libraries(test_plugin_gui PRIVATE physguitar_core)
+    add_dependencies(test_plugin_gui PhysicalGuitar_clap)
 endif()
 
 include(FetchContent)

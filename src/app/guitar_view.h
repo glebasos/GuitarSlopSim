@@ -1,9 +1,10 @@
 #pragma once
 
-// Guitar tab of the standalone app: the instrument, the string view and three cards (Playing,
-// Guitar, Output), which the chord editor (builder + loop) replaces while it is open. Every control is one entry of `Ctl`: its range, default and text live in
-// ctlSpec(), its value in GuitarModel::v, its rectangle in GuitarView::layout(). Painting, mouse
-// handling, the preset file and the audio thread all work from that one list.
+// Guitar tab of the standalone app: the strings over the fretboard and, below them, the controls (Playing, Guitar, Output),
+// which the chord editor (builder and loop) replaces while it is open. Every control is one entry of
+// `Ctl`: its range, default and text live in ctlSpec(), its value in GuitarModel::v, its rectangle in
+// GuitarView::layout(). Painting, mouse handling, the preset file and the audio thread all work from
+// that one list. Drawn with the look it shares with the plugin window (src/ui).
 // UI thread only, except the plain Ctl / ctlSpec definitions, which the audio thread also uses.
 
 #include "core/acoustic_body.h"
@@ -11,6 +12,8 @@
 #include "core/output_stage.h"
 #include "core/performance_layer.h"
 #include "core/string_vis.h"
+#include "ui/fretboard.h"
+#include "ui/look.h"
 
 #include <algorithm>
 #include <array>
@@ -59,7 +62,7 @@ struct CtlSpec {
 namespace detail {
 inline constexpr CtlOpt kPluck[] = {{"Stiff", 0}, {"Pick", 1}, {"Nail", 2}, {"Flesh", 3}, {"Slap", 4}, {"Pop", 5}};
 inline constexpr CtlOpt kWheel[] = {{"Bend", 0}, {"Whammy", 1}, {"MPE", 2}};
-inline constexpr CtlOpt kPu[] = {{"Bridge", 0}, {"B + M", 1}, {"Middle", 2}, {"M + N", 3}, {"Neck", 4}};
+inline constexpr CtlOpt kPu[] = {{"Bridge", 0}, {"Bridge + mid", 1}, {"Middle", 2}, {"Mid + neck", 3}, {"Neck", 4}};
 inline constexpr CtlOpt kCable[] = {{"Short, 250 pF", 250}, {"3 m, 450 pF", 450}, {"5 m, 750 pF", 750}, {"Long, 1 nF", 1000}};
 inline constexpr CtlOpt kLoad[] = {{"1 M\xCE\xA9", 1.0e6}, {"230 k\xCE\xA9 (fuzz)", 230.0e3}, {"68 k\xCE\xA9 (Lo)", 68.0e3}};
 inline constexpr CtlOpt kBleed[] = {{"Off", 0}, {"470 pF", 470}, {"680 pF", 680}, {"1 nF", 1000}};
@@ -72,7 +75,7 @@ inline constexpr auto kPatterns = [] {
     for (int k = 0; k < kNumStrumPatterns; ++k) o[k] = {kStrumPatterns[k].name, static_cast<double>(k)};
     return o;
 }();
-inline constexpr CtlOpt kOut[] = {{"LINE OUT", 0}, {"AMP", 1}};
+inline constexpr CtlOpt kOut[] = {{"Line out", 0}, {"Amp", 1}};
 } // namespace detail
 
 inline CtlSpec ctlSpec(Ctl c) {
@@ -96,29 +99,29 @@ inline CtlSpec ctlSpec(Ctl c) {
     case Ctl::StrumMs:    return sl("Strum time", 2.0, 120.0, 28.0, true);
     case Ctl::StrumAlt:   return tg("Alternate strum", 1.0);
     case Ctl::SlideMs:    return sl("Slide time", 20.0, 600.0, 120.0, true);
-    case Ctl::Squeak:     return sl("String squeak", 0.0, 1.0, 0.5);
-    case Ctl::VibRate:    return sl("Vibrato rate", 3.0, 9.0, 5.5);
+    case Ctl::Squeak:     return sl("Squeak", 0.0, 1.0, 0.5);
+    case Ctl::VibRate:    return sl("Vibrato", 3.0, 9.0, 5.5);
     case Ctl::WheelMode:  return ch(K::Select, "Pitch wheel", detail::kWheel, 0, 2, 0);
     case Ctl::Pickup:     return ch(K::Segments, "Pickup", detail::kPu, 0, 4, 4);
     case Ctl::Volume:     return sl("Volume", 0.0, 1.0, 1.0);
     case Ctl::Tone:       return sl("Tone", 0.0, 1.0, 0.88);
     case Ctl::Cable:      return ch(K::Select, "Cable", detail::kCable, 50.0, 1500.0, 450);
-    case Ctl::Load:       return ch(K::Select, "Input load", detail::kLoad, 10.0e3, 10.0e6, 1.0e6);
+    case Ctl::Load:       return ch(K::Select, "Load", detail::kLoad, 10.0e3, 10.0e6, 1.0e6);
     case Ctl::Bleed:      return ch(K::Select, "Treble bleed", detail::kBleed, 0.0, 1500.0, 0);
     case Ctl::PoleOffset: return ch(K::Select, "Pole offset", detail::kPole, -2.0, 2.0, 0.0);
-    case Ctl::DeadSpots:  return tg("Neck dead spots", 1.0);
+    case Ctl::DeadSpots:  return tg("Dead spots", 1.0);
     case Ctl::Tremolo:    return ch(K::Select, "Bridge", detail::kTrem, 0, 2, 0);
     case Ctl::Mics:       return ch(K::Select, "Placement", detail::kMics, 0, 4, 0);
     case Ctl::BodyOut:    return ch(K::Select, "Sound from", detail::kBody, 0, 1, 0);
-    case Ctl::HBridge:    return tg("Sideways bridge motion", 0.0);
+    case Ctl::HBridge:    return tg("Rocking bridge", 0.0);
     case Ctl::OutMode:    return ch(K::Segments, "Output", detail::kOut, 0, 1, 1);
-    case Ctl::Trim:       return sl("Line out trim", OutputStage::kMinTrimDb, OutputStage::kMaxTrimDb, 0.0);
+    case Ctl::Trim:       return sl("Line trim", OutputStage::kMinTrimDb, OutputStage::kMaxTrimDb, 0.0);
     case Ctl::AmpGain:    return sl("Gain", 0.0, 1.0, 0.30);
     case Ctl::AmpBass:    return sl("Bass", 0.0, 1.0, 0.5);
     case Ctl::AmpMid:     return sl("Mid", 0.0, 1.0, 0.5);
     case Ctl::AmpTreble:  return sl("Treble", 0.0, 1.0, 0.5);
     case Ctl::Room:       return sl("Room", 0.0, 1.0, 0.25);
-    case Ctl::Master:     return sl("Output volume", -18.0, 18.0, 0.0);
+    case Ctl::Master:     return sl("Output", -18.0, 18.0, 0.0);
     case Ctl::LoopTempo:  return sl("Tempo", 40.0, 240.0, 96.0);
     case Ctl::LoopPattern: return {K::Select, "Pattern", 0.0, kNumStrumPatterns - 1.0, 2.0, false, detail::kPatterns.data(), kNumStrumPatterns};
     case Ctl::LoopSwing:  return sl("Swing", 0.0, 1.0, 0.0);
@@ -137,6 +140,8 @@ struct GuitarModel {
 };
 
 constexpr int kLoopBeats[4] = {1, 2, 4, 8}; // lengths offered for a loop step
+
+enum class Strip : int { SideView, Waveform }; // the picture under the fretboard
 
 // What the view shows but does not own
 struct GuitarLive {
@@ -160,201 +165,97 @@ struct GuitarLive {
     double recordSec = -1.0;                  // < 0 = not recording
     std::string irName;                       // empty = none
     std::wstring tabStatus;
-    bool sideProfile = false;
+    bool tabPlaying = false;
 };
 
 struct GuitarHit {
-    enum class Kind { None, Control, Fret, Strum } kind = Kind::None;
+    enum class Kind { None, Control, Fret, Strum, Pick } kind = Kind::None;
     Ctl ctl = Ctl::Count;
-    int option = -1;   // Segments: which one; Chord: which pad; LoopStep: which step
+    int option = -1;   // Segments: which one; Chord: which pad; LoopStep: which step; Scope: which strip
     int course = 0, fret = 0;
     double posNorm = 0.82;
 };
 
+// The strings (look::Fretboard) over a panel of three columns: Playing, Guitar, Output. While chords
+// are edited the panel shows the chord builder and the loop instead.
 class GuitarView {
 public:
-    static constexpr int kMargin = 16;
+    using RectF = look::RectF;
+    struct Item { Ctl ctl; RectF r; int option = -1; };
 
-    struct Item { Ctl ctl; RECT r; int option = -1; };
-
-    void layout(const RECT& area, const GuitarModel& m, const ChordBook& chords, bool chordEdit) {
+    void layout(const RECT& area, const GuitarModel& m, const GuitarLive& live, bool chordEdit, Strip strip) {
         edit_ = chordEdit;
+        stripMode_ = strip;
+        loopTempo_ = m[Ctl::LoopTempo];
         items_.clear();
         notes_.clear();
+        heads_.clear();
+        dividers_.clear();
         const auto inst = static_cast<InstrumentType>(m.i(Ctl::Instrument));
         electric_ = isElectricInstrument(inst);
         six_ = instrumentNumCoursesHint(inst) == 6;
-        const int W = std::min<int>(area.right - area.left - 2 * kMargin, 1500);
-        const int x0 = (area.left + area.right - W) / 2;
-        int y = area.top + 10;
+        const float left = static_cast<float>(area.left), winW = static_cast<float>(area.right - area.left);
+        const float W = std::min(winW - 2 * kMargin, 1440.0f), x0 = left + 0.5f * (winW - W), x1 = x0 + W;
+        float y = static_cast<float>(area.top);
 
-        // guitars, grouped: acoustic | electric | bass
+        // guitars, grouped: acoustic, electric, bass
         {
-            constexpr int gap = 6, groupGap = 18;
-            const int w = (W - 7 * gap - 2 * groupGap) / 10;
-            int x = x0;
-            for (int k = 0; k < 10; ++k) {
-                items_.push_back({Ctl::Instrument, {x, y, x + w, y + 32}, kInstOrder[k]});
-                x += w + ((k == 3 || k == 7) ? groupGap : gap);
+            constexpr float groupGap = 20.0f;
+            const float w = (W + 16 - 2 * groupGap) / kNumInstruments;
+            float x = x0 - 8;
+            for (int k = 0; k < kNumInstruments; ++k) {
+                put(Ctl::Instrument, RectF(x, y + 2, w, 30), look::kGuitarOrder[k]);
+                x += w;
+                if (k == 3 || k == 7) { groupLine_[k == 7] = x + 0.5f * groupGap; x += groupGap; }
             }
-            y += 32 + 10;
+            y += 38;
         }
-        const int cardsH = 30 + 8 * kRow + 6;
-        const int spare = area.bottom - 34 - y - (34 + 10 + cardsH + 10); // board + scope
-        const int boardH = std::clamp(spare - 130, 170, 250);
-        board_ = {x0, y, x0 + W, y + boardH};
-        y += boardH + 10;
+        const float bottom = static_cast<float>(area.bottom) - kStatusH;
+        // the fretboard, and under it the waveform or the side view of a string
+        const float room = std::max(266.0f, bottom - y - kPadsH - kPanelH);
+        const float boardH = std::clamp(room - 126.0f, 170.0f, 250.0f), stripY = y + 10 + boardH, stripH = std::min(room - 10 - boardH, 190.0f);
+        board_ = RectF(x0, y + 10, W, boardH);
+        strip_ = RectF(x0, stripY, W, stripH);
+        put(Ctl::Scope, RectF(x0 - 8, stripY + stripH - 24, 76, 24), static_cast<int>(Strip::Waveform));
+        put(Ctl::Scope, RectF(x0 + 70, stripY + stripH - 24, 76, 24), static_cast<int>(Strip::SideView));
+        y = stripY + stripH;
+        fretboard_.setView(board_, static_cast<int>(inst));
 
-        {
-            constexpr int n = ChordBook::kPads, loopW = 96, editW = 104;
-            const int w = (W - loopW - editW - 12 - 12 - (n - 1) * 6) / n;
-            for (int k = 0; k < n; ++k)
-                items_.push_back({Ctl::Chord, {x0 + k * (w + 6), y, x0 + k * (w + 6) + w, y + 34}, k});
-            items_.push_back({Ctl::LoopPlay, {x0 + W - editW - 6 - loopW, y, x0 + W - editW - 6, y + 34}});
-            items_.push_back({Ctl::ChordEdit, {x0 + W - editW, y, x0 + W, y + 34}});
-            y += 34 + 10;
+        {   // chord pads
+            constexpr int n = ChordBook::kPads;
+            constexpr float loopW = 104, editW = 104, gap = 6;
+            const float w = (W - loopW - editW - 24 - gap - (n - 1) * gap) / n;
+            for (int k = 0; k < n; ++k) put(Ctl::Chord, RectF(x0 + static_cast<float>(k) * (w + gap), y + 12, w, 34), k);
+            put(Ctl::LoopPlay, RectF(x1 - editW - gap - loopW, y + 12, loopW, 34));
+            put(Ctl::ChordEdit, RectF(x1 - editW, y + 12, editW, 34));
+            y += kPadsH;
         }
+        if (edit_) layoutChordEditor(x0, y, W, live);
+        else layoutPanel(x0, y, W, m, live);
 
-        numCards_ = edit_ ? 2 : 3;
-        const int cw = (W - (numCards_ - 1) * 12) / numCards_;
-        for (int k = 0; k < numCards_; ++k) card_[k] = {x0 + k * (cw + 12), y, x0 + k * (cw + 12) + cw, y + cardsH};
-        auto cell = [&](int k, int r, int col, int cols, int hRows = 1) {
-            const int in = 12, g = 12;
-            const int w = (cw - 2 * in - (cols - 1) * g) / cols;
-            const int cx = card_[k].left + in + col * (w + g);
-            const int cy = card_[k].top + 30 + r * kRow;
-            return RECT{cx, cy, cx + w, cy + hRows * kRow - 6};
-        };
-        auto put = [&](Ctl c, const RECT& r, int opt = -1) { items_.push_back({c, r, opt}); };
-        auto segs = [&](Ctl c, int k, int r, int hRows = 1) {
-            const int n = ctlSpec(c).nOpts;
-            const RECT f = cell(k, r, 0, 1, hRows);
-            for (int o = 0; o < n; ++o)
-                put(c, {f.left + (f.right - f.left) * o / n, f.top, f.left + (f.right - f.left) * (o + 1) / n, f.bottom}, o);
-        };
-        if (edit_) layoutChordEditor(cell, put, chords, six_);
-        else {
-        // Playing
-        put(Ctl::Technique, cell(0, 0, 0, 1));
-        segs(Ctl::PluckStyle, 0, 1);
-        static constexpr Ctl kPlay[6][2] = {{Ctl::Touch, Ctl::Humanize}, {Ctl::PickPos, Ctl::PalmMute}, {Ctl::Action, Ctl::Fretless},
-                                            {Ctl::StrumMs, Ctl::StrumAlt}, {Ctl::SlideMs, Ctl::Squeak}, {Ctl::VibRate, Ctl::WheelMode}};
-        for (int r = 0; r < 6; ++r) for (int c = 0; c < 2; ++c) put(kPlay[r][c], cell(0, 2 + r, c, 2));
-        // Guitar
-        if (electric_) {
-            segs(Ctl::Pickup, 1, 0);
-            static constexpr Ctl kEl[4][2] = {{Ctl::Volume, Ctl::Tone}, {Ctl::Cable, Ctl::Load}, {Ctl::Bleed, Ctl::PoleOffset}, {Ctl::Tremolo, Ctl::DeadSpots}};
-            for (int r = 0; r < 4; ++r) for (int c = 0; c < 2; ++c) put(kEl[r][c], cell(1, 1 + r, c, 2));
-        } else {
-            put(Ctl::BodyOut, cell(1, 0, 0, 1));
-            put(m.i(Ctl::BodyOut) == 0 ? Ctl::Mics : Ctl::LoadIr, cell(1, 1, 0, 1));
-            put(Ctl::HBridge, cell(1, 2, 0, 1));
-        }
-        put(Ctl::PresetOpen, cell(1, 7, 0, 2));
-        put(Ctl::PresetSave, cell(1, 7, 1, 2));
-        // Output
-        if (electric_) {
-            segs(Ctl::OutMode, 2, 0, 2);
-            if (m.i(Ctl::OutMode) == 0) {
-                put(Ctl::Trim, cell(2, 2, 0, 1));
-                notes_.push_back({cell(2, 3, 0, 1, 2), L"Dry signal from the jack: no amp, cab or room. 0 dBFS = 12.2 dBu, the usual level for amp sims; use the trim if yours expects more or less."});
-            } else {
-                static constexpr Ctl kAmp[3][2] = {{Ctl::AmpGain, Ctl::AmpBass}, {Ctl::AmpMid, Ctl::AmpTreble}, {Ctl::Room, Ctl::Master}};
-                for (int r = 0; r < 3; ++r) for (int c = 0; c < 2; ++c) put(kAmp[r][c], cell(2, 2 + r, c, 2));
-            }
-        } else {
-            put(Ctl::Room, cell(2, 0, 0, 2));
-            put(Ctl::Master, cell(2, 0, 1, 2));
-        }
-        meter_ = cell(2, electric_ ? 5 : 1, 0, 1, 2);
-        put(Ctl::Record, cell(2, 7, 0, 1));
-        }
-        y += cardsH + 10;
-
-        const int bottom = area.bottom - 34;
-        scope_ = (bottom - y >= 56) ? RECT{x0, y, x0 + W, bottom} : RECT{0, 0, 0, 0};
-        if (scope_.right > scope_.left) put(Ctl::Scope, scope_);
-        strip_ = {x0, area.bottom - 28, x0 + W, area.bottom - 6};
-        put(Ctl::TabStrip, {strip_.right - 330, strip_.top, strip_.right, strip_.bottom});
-
-        // string geometry: nut at the left, saddle at the right, to scale
-        nutX_ = board_.left + 50;
-        saddleX_ = board_.right - 26;
-        numFrets_ = fretCount(inst);
-        endX_ = fretX(numFrets_) + 8;
+        status_ = RectF(x0, bottom, W, kStatusH - 4);
+        put(Ctl::TabStrip, RectF(x1 - 340, bottom, 340, kStatusH - 4));
     }
 
-    // Two cards: the builder for the active pad, and the loop
-    template <class Cell, class Put>
-    void layoutChordEditor(const Cell& cell, const Put& put, const ChordBook& chords, bool six) {
-        for (int k = 0; k < 12; ++k) {
-            const RECT f = cell(0, 0, 0, 1);
-            put(Ctl::ChordRoot, {f.left + (f.right - f.left) * k / 12, f.top, f.left + (f.right - f.left) * (k + 1) / 12, f.bottom}, k);
-        }
-        for (int k = 0; k < kNumChordTypes; ++k) {
-            const RECT f = cell(0, 1 + k / 6, 0, 1);
-            const int c = k % 6;
-            put(Ctl::ChordKind, {f.left + (f.right - f.left) * c / 6, f.top, f.left + (f.right - f.left) * (c + 1) / 6, f.bottom}, k);
-        }
-        const RECT sh = cell(0, 4, 0, 1);
-        put(Ctl::ShapePrev, {sh.left, sh.top, sh.left + 40, sh.bottom});
-        put(Ctl::ShapeNext, {sh.right - 40, sh.top, sh.right, sh.bottom});
-        shapeText_ = {sh.left + 44, sh.top, sh.right - 44, sh.bottom};
-        put(Ctl::ChordHear, cell(0, 5, 0, 2));
-        put(Ctl::KeyFill, cell(0, 5, 1, 2));
-        notes_.push_back({cell(0, 6, 0, 1, 2), six ? L"Pick a root and a type, or make your own shape: click a fret to put a finger there, click the string name to open or mute the string."
-                                                   : L"Pick a root and a type. Shapes are written for six strings; this guitar plays the same chord with its own fingering, shown above."});
-
-        for (int k = 0; k < ChordBook::kMaxSteps; ++k) {
-            if (k > chords.numSteps) break;
-            const RECT f = cell(1, k / 8, 0, 1);
-            const int c = k % 8;
-            const RECT r{f.left + (f.right - f.left) * c / 8, f.top, f.left + (f.right - f.left) * (c + 1) / 8 - 3, f.bottom};
-            if (k < chords.numSteps) put(Ctl::LoopStep, r, k); else put(Ctl::LoopAdd, r);
-        }
-        for (int k = 0; k < 4; ++k) {
-            const RECT f = cell(1, 2, 0, 1);
-            put(Ctl::LoopBeats, {f.left + (f.right - f.left) * k / 4, f.top, f.left + (f.right - f.left) * (k + 1) / 4 - 3, f.bottom}, k);
-        }
-        static constexpr Ctl kStep[4] = {Ctl::LoopLeft, Ctl::LoopRight, Ctl::LoopRemove, Ctl::LoopClear};
-        for (int k = 0; k < 4; ++k) {
-            const RECT f = cell(1, 3, 0, 1);
-            put(kStep[k], {f.left + (f.right - f.left) * k / 4, f.top, f.left + (f.right - f.left) * (k + 1) / 4 - 3, f.bottom});
-        }
-        put(Ctl::LoopPattern, cell(1, 4, 0, 2));
-        put(Ctl::LoopRepeat, cell(1, 4, 1, 2));
-        put(Ctl::LoopTempo, cell(1, 5, 0, 2));
-        put(Ctl::LoopSwing, cell(1, 5, 1, 2));
-        put(Ctl::LoopLevel, cell(1, 6, 0, 2));
-        put(Ctl::StrumMs, cell(1, 6, 1, 2));
-        notes_.push_back({cell(1, 7, 0, 1), L"Ctrl+Space plays and stops. Change a pad and its steps change too."});
-    }
-
-    GuitarHit hit(int mx, int my, const std::array<int, kMaxStrings>& frets, int numCourses) const {
+    GuitarHit hit(int mx, int my, const std::array<int, kMaxStrings>& frets) const {
+        using Part = look::Fretboard::Part;
         GuitarHit h;
-        const POINT p{mx, my};
+        const float x = static_cast<float>(mx), y = static_cast<float>(my);
         for (const Item& it : items_)
-            if (PtInRect(&it.r, p)) { h.kind = GuitarHit::Kind::Control; h.ctl = it.ctl; h.option = it.option; return h; }
-        if (PtInRect(&board_, p)) {
-            const int nC = std::clamp(numCourses, 1, kMaxStrings);
-            const int row = std::clamp(static_cast<int>(std::lround((my - rowY(nC - 1, nC)) / std::max(1.0, rowGap(nC)))), 0, nC - 1);
-            h.course = nC - 1 - row;
-            if (mx > endX_) {
-                h.kind = GuitarHit::Kind::Strum;
-                h.fret = frets[static_cast<size_t>(h.course)];
-                h.posNorm = std::clamp(static_cast<double>(mx - nutX_) / (saddleX_ - nutX_), 0.70, 0.95);
-            } else {
-                h.kind = GuitarHit::Kind::Fret;
-                for (int f = 1; f <= numFrets_ && mx > nutX_; ++f) { h.fret = f; if (mx <= fretX(f)) break; }
-            }
+            if (look::in(it.r, x, y)) { h.kind = GuitarHit::Kind::Control; h.ctl = it.ctl; h.option = it.option; return h; }
+        const auto a = fretboard_.hit(x, y, pickPos_);
+        h.course = a.course;
+        switch (a.part) {
+        case Part::Fret: h.kind = GuitarHit::Kind::Fret; h.fret = a.fret; break;
+        case Part::Strings: h.kind = GuitarHit::Kind::Strum; h.fret = frets[static_cast<size_t>(a.course)]; h.posNorm = a.pos; break;
+        case Part::Pick: h.kind = GuitarHit::Kind::Pick; break;
+        case Part::None: break;
         }
         return h;
     }
+    // Where on the string the mouse is while the pick is dragged
+    double pickPosAt(int mx) const { return fretboard_.posAt(static_cast<float>(mx)); }
 
-    double sliderValue(Ctl c, int mx) const {
-        const RECT r = rectOf(c);
-        return fromNorm(ctlSpec(c), static_cast<double>(mx - r.left) / std::max<int>(1, r.right - r.left));
-    }
     static double toNorm(const CtlSpec& s, double v) {
         const double t = s.log ? std::log(std::max(v, s.lo) / s.lo) / std::log(s.hi / s.lo) : (v - s.lo) / (s.hi - s.lo);
         return std::clamp(t, 0.0, 1.0);
@@ -371,12 +272,8 @@ public:
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         for (int k = 0; k < 24; ++k)
             AppendMenuW(menu, MF_STRING | (k == 12 ? MF_MENUBARBREAK : 0u), static_cast<UINT_PTR>(k + 2),
-                        (wide(pitchClassName(k % 12)) + (k < 12 ? L" major" : L" minor")).c_str());
-        POINT p{rectOf(Ctl::KeyFill).left, rectOf(Ctl::KeyFill).bottom};
-        ClientToScreen(hwnd, &p);
-        const int r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, hwnd, nullptr);
-        DestroyMenu(menu);
-        return r;
+                        (look::wide(pitchClassName(k % 12)) + (k < 12 ? L" major" : L" minor")).c_str());
+        return runMenu(hwnd, menu, Ctl::KeyFill);
     }
 
     // Drop-down of a Select control; returns the chosen value or `cur`
@@ -385,453 +282,355 @@ public:
         HMENU menu = CreatePopupMenu();
         for (int i = 0; i < s.nOpts; ++i) {
             const double val = s.opts ? s.opts[i].val : i;
-            std::wstring w = wide(s.opts ? s.opts[i].text : playModeName(static_cast<PlayMode>(i)));
+            std::wstring w = look::wide(s.opts ? s.opts[i].text : playModeName(static_cast<PlayMode>(i)));
             if (c == Ctl::Technique && i < 12) w += L"\tF" + std::to_wstring(i + 1);
             AppendMenuW(menu, MF_STRING | (std::abs(val - cur) < 1e-9 ? MF_CHECKED : 0u), static_cast<UINT_PTR>(i + 1), w.c_str());
         }
-        POINT p{rectOf(c).left, rectOf(c).bottom};
-        ClientToScreen(hwnd, &p);
-        const int r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, hwnd, nullptr);
-        DestroyMenu(menu);
+        const int r = runMenu(hwnd, menu, c);
         return r > 0 ? (s.opts ? s.opts[r - 1].val : r - 1.0) : cur;
     }
 
-    void setHover(int mx, int my) { hover_ = {mx, my}; }
+    void setHover(int mx, int my) { hx_ = static_cast<float>(mx); hy_ = static_cast<float>(my); }
+    void setActive(Ctl c) { active_ = c; } // the control being dragged, Ctl::Count = none
 
-    void paint(HDC hdc, const GuitarModel& m, const GuitarLive& live) {
-        ensureFonts();
+    void paint(HDC hdc, const look::Fonts& fonts, const GuitarModel& m, const GuitarLive& live) {
+        pickPos_ = m[Ctl::PickPos];
         Gdiplus::Graphics g(hdc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-        paintBoard(g, m, live);
-        std::wstring kTitle[3] = {L"PLAYING", L"GUITAR", L"OUTPUT"};
-        if (edit_ && live.chords) {
-            kTitle[0] = L"CHORD ON PAD " + std::to_wstring(live.activeChord + 1) + L":  " + wide(chordName(live.chords->pads[live.activeChord]));
-            const int beats = live.chords->totalBeats();
-            const double sec = beats * 60.0 / m[Ctl::LoopTempo];
-            kTitle[1] = beats ? fmt(L"LOOP:  %d beats, %.1f s", beats, sec) : std::wstring(L"LOOP");
-        }
-        for (int k = 0; k < numCards_; ++k) {
-            box(g, card_[k], rgb(27, 30, 37), rgb(44, 49, 60), 8);
-            text(g, {card_[k].left + 12, card_[k].top + 6, card_[k].right - 12, card_[k].top + 26}, kTitle[k], *fSmallB_, rgb(120, 130, 150), 0);
-        }
-        for (const Item& it : items_) paintItem(g, it, m, live);
-        for (const auto& n : notes_) text(g, n.first, n.second.c_str(), *fSmall_, rgb(150, 158, 175), 0, true);
+        look::Painter p(g, fonts);
+        for (float x : groupLine_) p.vline(x, board_.Y - 38, board_.Y - 24);
+        paintBoard(p, m, live);
+        paintStrip(p, live);
+        for (float x : dividers_) p.vline(x, heads_.front().first.Y + 2, status_.Y - 10);
+        for (const auto& h : heads_) p.text(h.first, h.second, look::Type::Head, look::ink());
+        for (const auto& n : notes_) p.wrapped(n.first, n.second, look::Type::Label, look::dim());
+        for (const Item& it : items_) paintItem(p, it, m, live);
         if (edit_) {
-            const std::wstring sh = live.chords ? wide(chordFretText(live.chords->pads[live.activeChord])) : std::wstring();
-            text(g, shapeText_, live.shapeIdx >= 0 ? fmt(L"Shape %d of %d:   ", live.shapeIdx + 1, live.numShapes) + sh : L"Your own shape:   " + sh, *fUi_, rgb(226, 230, 240), 1);
+            const std::wstring sh = live.chords ? look::wide(chordFretText(live.chords->pads[live.activeChord])) : std::wstring();
+            p.text(shapeText_, live.shapeIdx >= 0 ? look::fmt(L"Shape %d of %d:   ", live.shapeIdx + 1, live.numShapes) + sh : L"Your own shape:   " + sh,
+                   look::Type::Body, look::ink(), look::Align::Centre);
         } else {
-            if (!electric_) paintMicInfo(g, m, live);
-            paintMeter(g, m, live);
+            paintMeter(p, m, live);
         }
-        if (scope_.right > scope_.left) paintScope(g, live);
-        text(g, {strip_.left, strip_.top, strip_.right - 340, strip_.bottom},
-             L"Z\u2013M, Q\u2013P, digits play (Shift = harder)   Space strums   \u2190\u2192 chord   \u2191\u2193 bend   F1\u2013F12 technique   Ctrl+Space loop   Ctrl+1\u20260 guitar",
-             *fSmall_, rgb(110, 118, 135), 0);
+        p.text(RectF(status_.X, status_.Y, status_.Width - p.width(live.tabStatus, look::Type::Label) - 30, status_.Height), helpLine(live), look::Type::Label, look::dim());
     }
 
     bool isElectric() const { return electric_; }
-    void destroy() { fSmall_.reset(); fSmallB_.reset(); fUi_.reset(); fBig_.reset(); }
 
 private:
-    static constexpr int kRow = 34;
-    static constexpr int kInstOrder[10] = {0, 1, 2, 9, 3, 4, 7, 8, 5, 6};
-    using Col = Gdiplus::Color;
-    static Col rgb(int r, int g, int b, int a = 255) { return Col(static_cast<BYTE>(a), static_cast<BYTE>(r), static_cast<BYTE>(g), static_cast<BYTE>(b)); }
+    static constexpr float kMargin = 28.0f, kPadsH = 60.0f, kPanelH = 312.0f, kStatusH = 30.0f, kRow = 28.0f;
 
-    static int fretCount(InstrumentType t) {
-        switch (t) {
-        case InstrumentType::ClassicalSpruce: case InstrumentType::ClassicalCedar: return 19;
-        case InstrumentType::AcousticDreadnought: case InstrumentType::Acoustic12String: return 20;
-        case InstrumentType::ElectricBass4: case InstrumentType::ElectricBass5: return 21;
-        case InstrumentType::Electric7String: case InstrumentType::Electric8String: return 24;
-        default: return 22;
+    void put(Ctl c, const RectF& r, int opt = -1) { items_.push_back({c, r, opt}); }
+    void head(float x, float y, float w, std::wstring s) { heads_.push_back({RectF(x, y, w, 22), std::move(s)}); }
+    void row(Ctl c, float x, float y, float w, int n, float h, float gap = 2.0f) {
+        const float each = w / static_cast<float>(n);
+        for (int k = 0; k < n; ++k) put(c, RectF(x + each * static_cast<float>(k), y, each - gap, h), k);
+    }
+    void knobs(float x, float y, float step, std::initializer_list<Ctl> list) {
+        for (Ctl c : list) { put(c, RectF(x, y, step, look::Painter::kKnobH)); x += step; }
+    }
+    // Select and toggle rows, two to a line
+    void pair(Ctl a, Ctl b, float x, float y, float w) {
+        const float half = 0.5f * (w - 16);
+        put(a, RectF(x - 4, y, half + 4, kRow - 2));
+        put(b, RectF(x + half + 12, y, half + 4, kRow - 2));
+    }
+
+    void layoutPanel(float x0, float y, float W, const GuitarModel& m, const GuitarLive& live) {
+        constexpr float gap = 48.0f;
+        const float cw = (W - 2 * gap) / 3.0f, a = x0, b = x0 + cw + gap, c = x0 + 2 * (cw + gap), step = cw / 4.0f;
+        const float last = y + kPanelH - 38; // the buttons at the foot of the columns
+        dividers_ = {b - 0.5f * gap, c - 0.5f * gap};
+
+        head(a, y, cw, L"Playing");
+        put(Ctl::Technique, RectF(a - 4, y + 26, cw + 8, kRow - 2));
+        row(Ctl::PluckStyle, a, y + 58, cw + 2, ctlSpec(Ctl::PluckStyle).nOpts, 28);
+        knobs(a, y + 96, step, {Ctl::Touch, Ctl::Humanize, Ctl::PickPos, Ctl::PalmMute});
+        knobs(a, y + 185, step, {Ctl::StrumMs, Ctl::SlideMs, Ctl::Squeak, Ctl::VibRate});
+        pair(Ctl::WheelMode, Ctl::StrumAlt, a, last + 2, cw);
+
+        head(b, y, cw, L"Guitar");
+        if (electric_) {
+            {
+                static constexpr float share[5] = {0.17f, 0.27f, 0.18f, 0.23f, 0.15f}; // as wide as their names need
+                float x = b;
+                for (int k = 0; k < 5; ++k) { put(Ctl::Pickup, RectF(x, y + 26, share[k] * (cw + 2) - 2, 28), k); x += share[k] * (cw + 2); }
+            }
+            knobs(b, y + 64, step, {Ctl::Volume, Ctl::Tone, Ctl::Action});
+            const float yr = y + 158;
+            pair(Ctl::Cable, Ctl::Load, b, yr, cw);
+            pair(Ctl::Bleed, Ctl::PoleOffset, b, yr + kRow, cw);
+            pair(Ctl::Tremolo, Ctl::DeadSpots, b, yr + 2 * kRow, cw);
+            put(Ctl::Fretless, RectF(b + 0.5f * (cw - 16) + 12, yr + 3 * kRow, 0.5f * (cw - 16) + 4, kRow - 2));
+        } else {
+            put(Ctl::BodyOut, RectF(b - 4, y + 26, cw + 8, kRow - 2));
+            const bool mics = m.i(Ctl::BodyOut) == 0;
+            if (mics) put(Ctl::Mics, RectF(b - 4, y + 54, cw + 8, kRow - 2));
+            else put(Ctl::LoadIr, RectF(b, y + 58, cw, 30));
+            knobs(b, y + 100, step, {Ctl::Action});
+            notes_.push_back({RectF(b + step + 12, y + 108, cw - step - 12, 70), micInfo(m, live)});
+            pair(Ctl::HBridge, Ctl::Fretless, b, y + 158 + 2 * kRow - 10, cw);
         }
-    }
-    static const wchar_t* shortName(int i) {
-        static constexpr const wchar_t* k[10] = {L"Classical", L"Cedar classical", L"Dreadnought", L"Strat", L"Les Paul",
-                                                 L"4-string bass", L"5-string bass", L"7-string", L"8-string", L"12-string"};
-        return k[std::clamp(i, 0, 9)];
+        const float half = 0.5f * (cw - 8);
+        put(Ctl::PresetOpen, RectF(b, last, half, 30));
+        put(Ctl::PresetSave, RectF(b + half + 8, last, half, 30));
+
+        head(c, y, cw, L"Output");
+        float yk = y + 34;
+        const bool line = electric_ && m.i(Ctl::OutMode) == 0;
+        if (electric_) { row(Ctl::OutMode, c, y + 26, cw + 4, 2, 52, 4.0f); yk = y + 92; }
+        if (line) {
+            knobs(c, yk, step, {Ctl::Trim, Ctl::Master});
+            notes_.push_back({RectF(c + 2 * step + 10, yk + 2, cw - 2 * step - 10, 86), L"Dry signal from the jack: no amp, cab or room. 0 dBFS is 12.2 dBu, the usual level for amp sims."});
+        } else if (electric_) knobs(c, yk, cw / 6.0f, {Ctl::AmpGain, Ctl::AmpBass, Ctl::AmpMid, Ctl::AmpTreble, Ctl::Room, Ctl::Master});
+        else knobs(c, yk, step, {Ctl::Room, Ctl::Master});
+        meter_ = RectF(c, yk + 106, cw, 44);
+        put(Ctl::Record, RectF(c, last, cw, 30));
     }
 
-    RECT rectOf(Ctl c) const { for (const Item& it : items_) if (it.ctl == c) return it.r; return {0, 0, 1, 1}; }
-    int fretX(int f) const { return nutX_ + static_cast<int>(std::lround((saddleX_ - nutX_) * (1.0 - std::exp2(-f / 12.0)))); }
-    double rowGap(int nC) const { return nC > 1 ? (board_.bottom - board_.top - 56.0) / (nC - 1) : 0.0; }
-    int rowY(int course, int nC) const { return board_.top + 28 + static_cast<int>(std::lround((nC - 1 - course) * rowGap(nC))); }
+    // Two columns: the builder for the active pad, and the loop
+    void layoutChordEditor(float x0, float y, float W, const GuitarLive& live) {
+        const ChordBook& chords = *live.chords;
+        constexpr float gap = 48.0f;
+        const float cw = 0.5f * (W - gap), b = x0 + cw + gap;
+        dividers_ = {b - 0.5f * gap};
+        head(x0, y, cw, L"Chord on pad " + std::to_wstring(live.activeChord + 1) + L": " + look::wide(chordName(chords.pads[live.activeChord])));
+        row(Ctl::ChordRoot, x0, y + 28, cw + 2, 12, 28);
+        for (int k = 0; k < kNumChordTypes; ++k) {
+            const float each = (cw + 2) / 6.0f;
+            put(Ctl::ChordKind, RectF(x0 + each * static_cast<float>(k % 6), y + 64 + 30.0f * static_cast<float>(k / 6), each - 2, 28), k);
+        }
+        const float ys = y + 64 + 30.0f * static_cast<float>((kNumChordTypes + 5) / 6) + 8;
+        put(Ctl::ShapePrev, RectF(x0, ys, 40, 30));
+        put(Ctl::ShapeNext, RectF(x0 + cw - 40, ys, 40, 30));
+        shapeText_ = RectF(x0 + 44, ys, cw - 88, 30);
+        const float half = 0.5f * (cw - 8);
+        put(Ctl::ChordHear, RectF(x0, ys + 38, half, 30));
+        put(Ctl::KeyFill, RectF(x0 + half + 8, ys + 38, half, 30));
+        notes_.push_back({RectF(x0, ys + 78, cw, 36), six_ ? L"Pick a root and a type, or make your own shape: click a fret to put a finger there, click left of the nut to open or mute a string."
+                                                           : L"Pick a root and a type. Shapes are written for six strings; this guitar plays the same chord with its own fingering, shown above."});
 
-    void ensureFonts() {
-        if (fUi_) return;
-        auto mk = [](float px, int style) { return std::make_unique<Gdiplus::Font>(L"Segoe UI", px, style, Gdiplus::UnitPixel); };
-        fSmall_ = mk(12.0f, Gdiplus::FontStyleRegular);
-        fSmallB_ = mk(11.5f, Gdiplus::FontStyleBold);
-        fUi_ = mk(13.0f, Gdiplus::FontStyleRegular);
-        fBig_ = mk(17.0f, Gdiplus::FontStyleBold);
+        const int beats = chords.totalBeats();
+        head(b, y, cw, beats ? look::fmt(L"Loop: %d beats, %.1f s", beats, beats * 60.0 / loopTempo_) : std::wstring(L"Loop"));
+        for (int k = 0; k < ChordBook::kMaxSteps && k <= chords.numSteps; ++k) {
+            const float each = (cw + 4) / 8.0f;
+            const RectF r(b + each * static_cast<float>(k % 8), y + 28 + 38.0f * static_cast<float>(k / 8), each - 4, 34);
+            if (k < chords.numSteps) put(Ctl::LoopStep, r, k); else put(Ctl::LoopAdd, r);
+        }
+        row(Ctl::LoopBeats, b, y + 110, cw + 2, 4, 28);
+        static constexpr Ctl kStep[4] = {Ctl::LoopLeft, Ctl::LoopRight, Ctl::LoopRemove, Ctl::LoopClear};
+        const float each = (cw + 6) / 4.0f;
+        for (int k = 0; k < 4; ++k) put(kStep[k], RectF(b + each * static_cast<float>(k), y + 144, each - 6, 28));
+        pair(Ctl::LoopPattern, Ctl::LoopRepeat, b, y + 180, cw);
+        knobs(b, y + 214, cw / 4.0f, {Ctl::LoopTempo, Ctl::LoopSwing, Ctl::LoopLevel, Ctl::StrumMs});
     }
-    static std::wstring wide(const std::string& s) {
-        wchar_t w[256];
-        const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w, 256);
-        return n > 0 ? std::wstring(w) : std::wstring();
-    }
-    template <class... A>
-    static std::wstring fmt(const wchar_t* f, A... a) {
-        wchar_t w[256];
-        const int n = std::swprintf(w, 256, f, a...);
-        return n > 0 ? std::wstring(w, static_cast<size_t>(n)) : std::wstring();
-    }
-    // align: 0 left, 1 centre, 2 right
-    void text(Gdiplus::Graphics& g, const RECT& r, const std::wstring& s, const Gdiplus::Font& f, Col c, int align, bool wrap = false) const {
-        Gdiplus::StringFormat sf;
-        sf.SetAlignment(align == 0 ? Gdiplus::StringAlignmentNear : align == 1 ? Gdiplus::StringAlignmentCenter : Gdiplus::StringAlignmentFar);
-        sf.SetLineAlignment(wrap ? Gdiplus::StringAlignmentNear : Gdiplus::StringAlignmentCenter);
-        sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-        if (!wrap) sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        Gdiplus::SolidBrush b(c);
-        g.DrawString(s.c_str(), static_cast<INT>(s.size()), &f,
-                     Gdiplus::RectF(static_cast<float>(r.left), static_cast<float>(r.top), static_cast<float>(r.right - r.left), static_cast<float>(r.bottom - r.top)), &sf, &b);
-    }
-    static void path(Gdiplus::GraphicsPath& p, const RECT& r, int rad) {
-        const int l = r.left, t = r.top, R = r.right - 1, B = r.bottom - 1;
-        const int d = std::max(1, std::min({2 * rad, R - l, B - t}));
-        p.AddArc(l, t, d, d, 180.0f, 90.0f);
-        p.AddArc(R - d, t, d, d, 270.0f, 90.0f);
-        p.AddArc(R - d, B - d, d, d, 0.0f, 90.0f);
-        p.AddArc(l, B - d, d, d, 90.0f, 90.0f);
-        p.CloseFigure();
-    }
-    static void box(Gdiplus::Graphics& g, const RECT& r, Col fill, Col line, int rad) {
-        Gdiplus::GraphicsPath p;
-        path(p, r, rad);
-        Gdiplus::SolidBrush b(fill);
-        Gdiplus::Pen pen(line, 1.0f);
-        g.FillPath(&b, &p);
-        g.DrawPath(&pen, &p);
-    }
-    static void fillRect(Gdiplus::Graphics& g, int x, int y, int w, int h, Col c) {
-        if (w <= 0 || h <= 0) return;
-        Gdiplus::SolidBrush b(c);
-        g.FillRectangle(&b, x, y, w, h);
-    }
-    static void disc(Gdiplus::Graphics& g, int cx, int cy, int rad, Col c) {
-        Gdiplus::SolidBrush b(c);
-        g.FillEllipse(&b, cx - rad, cy - rad, 2 * rad, 2 * rad);
+
+    RectF rectOf(Ctl c) const { for (const Item& it : items_) if (it.ctl == c) return it.r; return RectF(0, 0, 1, 1); }
+    int runMenu(HWND hwnd, HMENU menu, Ctl under) const {
+        const RectF r = rectOf(under);
+        POINT p{static_cast<LONG>(r.X), static_cast<LONG>(r.Y + r.Height)};
+        ClientToScreen(hwnd, &p);
+        const int k = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, hwnd, nullptr);
+        DestroyMenu(menu);
+        return k;
     }
 
     static std::wstring valueText(Ctl c, double v) {
+        using look::fmt;
         const CtlSpec s = ctlSpec(c);
         if (s.kind == CtlKind::Select && s.opts) {
-            for (int i = 0; i < s.nOpts; ++i) if (std::abs(s.opts[i].val - v) < 1e-6 * std::max(1.0, std::abs(v))) return wide(s.opts[i].text);
+            for (int i = 0; i < s.nOpts; ++i) if (std::abs(s.opts[i].val - v) < 1e-6 * std::max(1.0, std::abs(v))) return look::wide(s.opts[i].text);
             if (c == Ctl::Load) return fmt(L"%.0f k\u03A9", v / 1000.0);
             return c == Ctl::PoleOffset ? fmt(L"%.1f mm", v) : fmt(L"%.0f pF", v);
         }
         switch (c) {
-        case Ctl::Technique: return wide(playModeName(static_cast<PlayMode>(static_cast<int>(std::lround(v)))));
-        case Ctl::Touch: return std::abs(v - 0.5) < 0.02 ? L"normal" : fmt(v < 0.5 ? L"softer %.0f" : L"firmer %.0f", std::abs(v - 0.5) * 200.0);
-        case Ctl::PickPos: return v > 0.89 ? fmt(L"%.0f%%, bridge", 100.0 * v) : v < 0.74 ? fmt(L"%.0f%%, neck", 100.0 * v) : fmt(L"%.0f%%", 100.0 * v);
+        case Ctl::Technique: return look::wide(playModeName(static_cast<PlayMode>(static_cast<int>(std::lround(v)))));
+        case Ctl::Touch: return std::abs(v - 0.5) < 0.02 ? std::wstring(L"Normal") : fmt(v < 0.5 ? L"Softer %.0f" : L"Firmer %.0f", std::abs(v - 0.5) * 200.0);
+        case Ctl::PickPos: return fmt(v > 0.89 ? L"Bridge %.0f" : v < 0.74 ? L"Neck %.0f" : L"%.0f%%", 100.0 * v);
         case Ctl::Action: return fmt(L"\u00D7%.2f", v);
         case Ctl::StrumMs: case Ctl::SlideMs: return fmt(L"%.0f ms", v);
         case Ctl::VibRate: return fmt(L"%.1f Hz", v);
         case Ctl::LoopTempo: return fmt(L"%.0f BPM", v);
-        case Ctl::Trim: case Ctl::Master: return fmt(L"%+.1f dB", v);
+        case Ctl::Trim: case Ctl::Master: return std::abs(v) < 0.05 ? std::wstring(L"0 dB") : fmt(v < 0 ? L"\u2212%.1f dB" : L"+%.1f dB", std::abs(v));
         case Ctl::AmpGain: case Ctl::AmpBass: case Ctl::AmpMid: case Ctl::AmpTreble: return fmt(L"%.1f", 10.0 * v);
         default: return fmt(L"%.0f%%", 100.0 * v);
         }
     }
 
-    void paintItem(Gdiplus::Graphics& g, const Item& it, const GuitarModel& m, const GuitarLive& live) const {
-        const RECT& r = it.r;
-        const bool h = PtInRect(&r, hover_) != 0;
-        const Col face = h ? rgb(47, 52, 64) : rgb(37, 41, 50), edge = rgb(58, 64, 78);
-        const Col on = rgb(45, 118, 210), onEdge = rgb(100, 175, 255), white = rgb(255, 255, 255);
-        const Col ink = rgb(226, 230, 240), soft = rgb(200, 206, 218), dim = rgb(150, 158, 175);
+    std::wstring helpLine(const GuitarLive& live) const {
+        using Part = look::Fretboard::Part;
+        const auto a = boardHover();
+        if (a.part == Part::Pick) return L"Drag the marker to where the strings are struck: bright near the bridge, round near the neck";
+        if (a.part == Part::Strings) return L"Drag across the strings to strum. A string sounds as if picked where you touch it";
+        if (a.part == Part::Fret && !edit_)
+            return look::wide(live.openNotes[static_cast<size_t>(a.course)]) + (a.fret ? L" string, fret " + std::to_wstring(a.fret) : std::wstring(L" string, open"));
+        for (const Item& it : items_)
+            if (look::in(it.r, hx_, hy_) && it.ctl < Ctl::NumValues && ctlSpec(it.ctl).kind == CtlKind::Slider)
+                return L"Drag up or down (Shift = fine) or scroll. Right-click or double-click puts the default back";
+        return L"Z\u2013M, Q\u2013P and digits play (Shift = harder)    Space strums    \u2190 \u2192 chord    \u2191 \u2193 bend    F1\u2013F12 technique    Ctrl+Space loop    Ctrl+1\u20260 guitar";
+    }
+
+    look::Fretboard::Hit boardHover() const {
+        if (active_ != Ctl::Count) return {};
+        for (const Item& it : items_) if (look::in(it.r, hx_, hy_)) return {};
+        return fretboard_.hit(hx_, hy_, pickPos_);
+    }
+
+    void paintBoard(look::Painter& p, const GuitarModel& m, const GuitarLive& live) const {
+        look::Fretboard::Live l;
+        l.vis = live.vis;
+        l.energy = live.energy;
+        l.frets = live.frets;
+        for (int c = 0; c < live.numCourses; ++c) l.openNotes[static_cast<size_t>(c)] = look::wide(live.openNotes[static_cast<size_t>(c)]);
+        l.pickPos = pickPos_;
+        l.palmMute = m[Ctl::PalmMute];
+        l.selector = m.i(Ctl::Pickup);
+        l.fretless = m[Ctl::Fretless] > 0.5;
+        l.hint = edit_ && six_ ? L"click frets to build the chord" : L"drag across the strings here to strum";
+        fretboard_.paint(p, l);
+    }
+
+    void paintItem(look::Painter& p, const Item& it, const GuitarModel& m, const GuitarLive& live) const {
+        using namespace look;
+        const RectF& r = it.r;
+        St st;
+        st.active = it.ctl == active_ && it.ctl != Ctl::PickPos;
+        st.hover = st.active || (active_ == Ctl::Count && in(r, hx_, hy_));
         switch (it.ctl) {
-        case Ctl::Scope: return;
-        case Ctl::TabStrip:
-            text(g, r, live.tabStatus, *fSmall_, h ? rgb(170, 210, 255) : rgb(120, 165, 225), 2);
+        case Ctl::Scope: {
+            const bool on = static_cast<int>(stripMode_) == it.option;
+            p.text(r, it.option == static_cast<int>(Strip::SideView) ? L"Side view" : L"Waveform", Type::Label, on || st.hover ? ink() : dim(), Align::Centre);
+            if (on) p.fill(RectF(r.X + 8, r.Y + r.Height - 3, r.Width - 16, 2), amber());
             return;
-        case Ctl::Chord: {
+        }
+        case Ctl::TabStrip:
+            p.text(r, live.tabStatus, Type::Label, st.hover ? ink() : soft(), Align::Right);
+            if (live.tabPlaying) p.arrow(r.X + r.Width - p.width(live.tabStatus, Type::Label) - 12, r.Y + 0.5f * r.Height, 2, amber(), 4.0f);
+            return;
+        case Ctl::Instrument: p.tab(r, guitarShort(it.option), m.i(Ctl::Instrument) == it.option, st, Type::Body); return;
+        case Ctl::Chord: { // lit while it sounds in the loop, underlined when it is the one in hand
             const bool act = live.activeChord == it.option;
             const bool sounding = live.playStep >= 0 && live.chords->steps[live.playStep].pad == it.option;
-            box(g, r, sounding ? rgb(38, 120, 78) : act && edit_ ? on : face, act ? onEdge : sounding ? rgb(110, 220, 160) : edge, 6);
-            text(g, r, wide(chordName(live.chords->pads[it.option])), *fUi_, ink, 1);
+            p.round(r, 4, sounding ? amber() : act || st.hover ? raised2() : raised());
+            if (act && !sounding) p.fill(RectF(r.X + 4, r.Y + r.Height - 2, r.Width - 8, 2), amber());
+            p.text(r, wide(chordName(live.chords->pads[it.option])), Type::Body, sounding ? onAmber() : ink(), Align::Centre);
             return;
         }
         case Ctl::LoopPlay: {
-            const bool p = live.playStep >= 0;
-            box(g, r, p ? rgb(38, 120, 78) : face, p ? rgb(110, 220, 160) : edge, 6);
-            text(g, r, p ? L"\u25A0  Stop loop" : L"\u25B6  Play loop", *fUi_, live.chords->numSteps ? ink : dim, 1);
+            const bool on = live.playStep >= 0;
+            st.enabled = live.chords->numSteps > 0;
+            st.active = on;
+            p.button(r, L"", st);
+            const Col c = !st.enabled ? off() : on ? onAmber() : ink();
+            if (on) p.fill(RectF(r.X + 14, r.Y + 0.5f * r.Height - 4, 8, 8), c); else p.arrow(r.X + 18, r.Y + 0.5f * r.Height, 2, c, 5.0f);
+            p.text(RectF(r.X + 28, r.Y, r.Width - 30, r.Height), on ? L"Stop loop" : L"Play loop", Type::Label, c);
             return;
         }
         case Ctl::ChordEdit:
-            box(g, r, edit_ ? on : face, edit_ ? onEdge : edge, 6);
-            text(g, r, edit_ ? L"Done" : L"Edit chords", *fUi_, ink, 1);
+            if (edit_) p.option(r, L"Done", true, st); else p.button(r, L"Edit chords", st);
             return;
-        case Ctl::ChordRoot: case Ctl::ChordKind: case Ctl::LoopBeats: {
-            const bool step = live.selStep >= 0 && live.selStep < live.chords->numSteps;
-            const bool sel = it.ctl == Ctl::ChordRoot ? live.ident.root == it.option
-                           : it.ctl == Ctl::ChordKind ? live.ident.type == it.option
-                           : step && live.chords->steps[live.selStep].beats == kLoopBeats[it.option];
-            const std::wstring s = it.ctl == Ctl::ChordRoot ? wide(pitchClassName(it.option))
-                                 : it.ctl == Ctl::ChordKind ? wide(kChordTypes[it.option].label)
-                                 : fmt(it.option ? L"%d beats" : L"%d beat", kLoopBeats[it.option]);
-            box(g, {r.left, r.top, r.right - 2, r.bottom}, sel ? on : face, sel ? onEdge : edge, 5);
-            text(g, {r.left, r.top, r.right - 2, r.bottom}, s, *fSmall_, sel ? white : it.ctl == Ctl::LoopBeats && !step ? rgb(100, 108, 125) : soft, 1);
+        case Ctl::ChordRoot: p.option(r, wide(pitchClassName(it.option)), live.ident.root == it.option, st); return;
+        case Ctl::ChordKind: p.option(r, wide(kChordTypes[it.option].label), live.ident.type == it.option, st); return;
+        case Ctl::LoopBeats:
+            st.enabled = live.selStep >= 0 && live.selStep < live.chords->numSteps;
+            p.option(r, fmt(it.option ? L"%d beats" : L"%d beat", kLoopBeats[it.option]), st.enabled && live.chords->steps[live.selStep].beats == kLoopBeats[it.option], st);
             return;
-        }
         case Ctl::LoopStep: {
-            const ChordBook::Step& st = live.chords->steps[it.option];
-            const bool sel = live.selStep == it.option;
-            box(g, r, face, sel ? onEdge : edge, 5);
-            if (live.playStep == it.option)
-                box(g, {r.left, r.top, r.left + 6 + static_cast<int>((r.right - r.left - 6) * live.playPhase), r.bottom}, rgb(38, 120, 78), rgb(110, 220, 160), 5);
-            text(g, {r.left, r.top, r.right, r.bottom - 10}, wide(chordName(live.chords->pads[st.pad])), *fSmall_, ink, 1);
-            for (int b = 0; b < st.beats; ++b) { // one dot per beat
-                const int gap = std::min<int>(6, (r.right - r.left - 8) / std::max(1, st.beats));
-                disc(g, (r.left + r.right) / 2 - gap * (st.beats - 1) / 2 + gap * b, r.bottom - 7, 1, sel ? rgb(170, 210, 255) : dim);
-            }
+            const ChordBook::Step& s = live.chords->steps[it.option];
+            const bool sel = live.selStep == it.option, now = live.playStep == it.option;
+            p.round(r, 4, sel || st.hover ? raised2() : raised());
+            if (now) p.round(RectF(r.X, r.Y, std::max(8.0f, r.Width * static_cast<float>(live.playPhase)), r.Height), 4, rgb(150, 100, 34));
+            p.text(RectF(r.X, r.Y, r.Width, r.Height - 9), wide(chordName(live.chords->pads[s.pad])), Type::Label, ink(), Align::Centre);
+            const float gap = std::min(6.0f, (r.Width - 10) / static_cast<float>(std::max(1, s.beats))); // one dot per beat
+            for (int b = 0; b < s.beats; ++b) p.disc(r.X + 0.5f * r.Width + gap * (static_cast<float>(b) - 0.5f * static_cast<float>(s.beats - 1)), r.Y + r.Height - 8, 1.4f, soft());
+            if (sel) p.fill(RectF(r.X + 4, r.Y + r.Height - 2, r.Width - 8, 2), amber());
             return;
         }
-        case Ctl::LoopAdd: case Ctl::ShapePrev: case Ctl::ShapeNext: case Ctl::ChordHear: case Ctl::KeyFill:
-        case Ctl::LoopLeft: case Ctl::LoopRight: case Ctl::LoopRemove: case Ctl::LoopClear: {
-            const bool needsStep = it.ctl == Ctl::LoopLeft || it.ctl == Ctl::LoopRight || it.ctl == Ctl::LoopRemove;
-            const bool off = (needsStep && live.selStep < 0) || (it.ctl == Ctl::LoopClear && live.chords->numSteps == 0) ||
-                             ((it.ctl == Ctl::ShapePrev || it.ctl == Ctl::ShapeNext) && live.numShapes == 0);
-            const std::wstring s = it.ctl == Ctl::LoopAdd ? L"+ " + wide(chordName(live.chords->pads[live.activeChord]))
-                                 : it.ctl == Ctl::ShapePrev ? L"\u25C0" : it.ctl == Ctl::ShapeNext ? L"\u25B6"
-                                 : it.ctl == Ctl::ChordHear ? L"Hear it" : it.ctl == Ctl::KeyFill ? L"Fill the pads\u2026"
-                                 : it.ctl == Ctl::LoopLeft ? L"Move left" : it.ctl == Ctl::LoopRight ? L"Move right"
-                                 : it.ctl == Ctl::LoopRemove ? L"Remove" : L"Clear all";
-            box(g, r, off ? rgb(31, 34, 42) : face, off ? rgb(44, 49, 60) : it.ctl == Ctl::LoopAdd ? rgb(80, 130, 195) : edge, 5);
-            text(g, r, s, *fSmall_, off ? rgb(100, 108, 125) : ink, 1);
+        case Ctl::LoopAdd: p.option(r, L"+ " + wide(chordName(live.chords->pads[live.activeChord])), false, st); return;
+        case Ctl::ShapePrev: case Ctl::ShapeNext:
+            st.enabled = live.numShapes > 0;
+            p.button(r, L"", st);
+            p.arrow(r.X + 0.5f * r.Width, r.Y + 0.5f * r.Height, it.ctl == Ctl::ShapePrev ? 1 : 2, st.enabled ? ink() : off(), 5.0f);
             return;
-        }
-        case Ctl::Instrument: {
-            const bool sel = m.i(Ctl::Instrument) == it.option;
-            box(g, r, sel ? on : face, sel ? onEdge : edge, 6);
-            text(g, r, shortName(it.option), *fUi_, sel ? white : soft, 1);
+        case Ctl::ChordHear: p.button(r, L"Hear it", st); return;
+        case Ctl::KeyFill: p.button(r, L"Fill the pads\u2026", st); return;
+        case Ctl::LoopLeft: case Ctl::LoopRight: case Ctl::LoopRemove: case Ctl::LoopClear:
+            st.enabled = it.ctl == Ctl::LoopClear ? live.chords->numSteps > 0 : live.selStep >= 0;
+            p.button(r, it.ctl == Ctl::LoopLeft ? L"Move left" : it.ctl == Ctl::LoopRight ? L"Move right" : it.ctl == Ctl::LoopRemove ? L"Remove" : L"Clear all", st);
             return;
-        }
         case Ctl::OutMode: {
-            const bool sel = m.i(Ctl::OutMode) == it.option;
-            RECT q = r;
-            if (it.option == 0) q.right -= 3; else q.left += 3;
-            box(g, q, sel ? on : face, sel ? onEdge : edge, 8);
-            const int mid = (q.top + q.bottom) / 2;
-            text(g, {q.left, q.top + 6, q.right, mid + 7}, it.option == 0 ? L"LINE OUT" : L"AMP", *fBig_, sel ? white : soft, 1);
-            text(g, {q.left, mid + 5, q.right, q.bottom - 5}, it.option == 0 ? L"dry DI for amp sims" : L"built-in amp + cab", *fSmall_, sel ? rgb(214, 232, 255) : dim, 1);
+            const bool on = m.i(Ctl::OutMode) == it.option;
+            p.option(r, L"", on, st);
+            p.text(RectF(r.X, r.Y + 7, r.Width, 20), it.option ? L"Amp" : L"Line out", Type::Head, on || st.hover ? ink() : soft(), Align::Centre);
+            p.text(RectF(r.X, r.Y + 28, r.Width, 16), it.option ? L"built-in amp and speaker" : L"dry, for an amp sim", Type::Small, on ? soft() : dim(), Align::Centre);
             return;
         }
         case Ctl::Record: {
             const bool rec = live.recordSec >= 0.0;
             const int t = static_cast<int>(std::max(0.0, live.recordSec));
-            box(g, r, rec ? rgb(150, 40, 44) : face, rec ? rgb(235, 100, 100) : edge, 6);
-            text(g, r, rec ? fmt(L"\u25A0  Stop and save   %d:%02d", t / 60, t % 60)
-                           : std::wstring(electric_ && m.i(Ctl::OutMode) == 1 ? L"\u25CF  Record to WAV (output + dry DI)" : L"\u25CF  Record to WAV"), *fUi_, ink, 1);
+            const std::wstring s = rec ? fmt(L"Stop and save   %d:%02d", t / 60, t % 60)
+                                       : std::wstring(electric_ && m.i(Ctl::OutMode) == 1 ? L"Record to WAV, with the dry line out" : L"Record to WAV");
+            p.button(r, s, st);
+            const float x = r.X + 0.5f * (r.Width - p.width(s, Type::Label)) - 14, yc = r.Y + 0.5f * r.Height;
+            if (rec) p.fill(RectF(x - 4, yc - 4, 8, 8), red()); else p.disc(x, yc, 4.5f, red());
             return;
         }
-        case Ctl::PresetOpen: case Ctl::PresetSave: case Ctl::LoadIr:
-            box(g, r, face, edge, 6);
-            text(g, r, it.ctl == Ctl::PresetOpen ? std::wstring(L"Open preset\u2026") : it.ctl == Ctl::PresetSave ? std::wstring(L"Save preset\u2026")
-                       : live.irName.empty() ? std::wstring(L"Load a body IR (WAV)\u2026") : L"IR: " + wide(live.irName) + L"  (right-click clears)",
-                 *fUi_, ink, 1);
-            return;
+        case Ctl::PresetOpen: p.button(r, L"Open preset\u2026", st); return;
+        case Ctl::PresetSave: p.button(r, L"Save preset\u2026", st); return;
+        case Ctl::LoadIr: p.button(r, live.irName.empty() ? std::wstring(L"Load a body IR (WAV)\u2026") : L"IR: " + wide(live.irName) + L"  (right-click removes)", st); return;
         default: break;
         }
         const CtlSpec s = ctlSpec(it.ctl);
         const double v = m[it.ctl];
         switch (s.kind) {
-        case CtlKind::Segments: {
-            const bool sel = std::abs(v - s.opts[it.option].val) < 1e-9;
-            const RECT q{r.left, r.top, r.right - 2, r.bottom};
-            box(g, q, sel ? on : face, sel ? onEdge : edge, 5);
-            text(g, q, wide(s.opts[it.option].text), *fSmall_, sel ? white : soft, 1);
-            break;
-        }
-        case CtlKind::Select:
-            box(g, r, face, edge, 5);
-            text(g, {r.left + 6, r.top, r.right - 20, r.bottom}, wide(s.label), *fSmall_, dim, 0);
-            text(g, {r.left + 64, r.top, r.right - 18, r.bottom}, valueText(it.ctl, v), *fSmall_, ink, 2);
-            text(g, {r.right - 20, r.top, r.right - 2, r.bottom}, L"\u25BE", *fSmall_, dim, 1);
-            break;
-        case CtlKind::Toggle: {
-            const bool sel = v > 0.5;
-            const int cy = (r.top + r.bottom) / 2;
-            text(g, {r.left, r.top, r.right - 38, r.bottom}, wide(s.label), *fSmall_, h ? ink : soft, 0);
-            box(g, {r.right - 34, cy - 8, r.right, cy + 9}, sel ? on : rgb(50, 55, 67), sel ? onEdge : rgb(76, 83, 99), 8);
-            disc(g, sel ? r.right - 10 : r.right - 25, cy, 6, sel ? white : rgb(160, 168, 184));
-            break;
-        }
-        default: {
-            const RECT cap{r.left, r.top, r.right, r.bottom - 9};
-            text(g, cap, wide(s.label), *fSmall_, dim, 0);
-            text(g, {r.left + 60, cap.top, cap.right, cap.bottom}, valueText(it.ctl, v), *fSmall_, ink, 2);
-            const int ty = r.bottom - 6, w = r.right - r.left;
-            const int x = r.left + static_cast<int>(w * toNorm(s, v));
-            const double t0 = toNorm(s, s.def);
-            box(g, {r.left, ty - 2, r.right, ty + 3}, rgb(48, 53, 65), rgb(48, 53, 65), 2);
-            if (x > r.left + 3) box(g, {r.left, ty - 2, x, ty + 3}, on, on, 2);
-            if (t0 > 0.02 && t0 < 0.98) fillRect(g, r.left + static_cast<int>(w * t0), ty - 5, 1, 11, rgb(120, 130, 150)); // default mark
-            disc(g, std::clamp<int>(x, r.left + 5, r.right - 5), ty, 5, h ? white : rgb(215, 222, 235));
-        }
+        case CtlKind::Segments: p.option(r, wide(s.opts[it.option].text), std::abs(v - s.opts[it.option].val) < 1e-9, st); break;
+        case CtlKind::Select: p.select(r, wide(s.label), valueText(it.ctl, v), st); break;
+        case CtlKind::Toggle: p.toggle(r, wide(s.label), v > 0.5, st); break;
+        default:
+            p.knob(r, wide(s.label), valueText(it.ctl, v), toNorm(s, v), toNorm(s, s.def),
+                   it.ctl == Ctl::Touch || it.ctl == Ctl::Trim || it.ctl == Ctl::Master || it.ctl == Ctl::AmpBass || it.ctl == Ctl::AmpMid || it.ctl == Ctl::AmpTreble, st);
         }
     }
 
-    void paintMicInfo(Gdiplus::Graphics& g, const GuitarModel& m, const GuitarLive& live) const {
-        const RECT& c = card_[1];
-        std::wstring s;
-        if (m.i(Ctl::BodyOut) == 0) {
-            Vec3 a{}, b{};
-            virtualMicPresetPositions(static_cast<VirtualMicPreset>(m.i(Ctl::Mics)), a, b);
-            s = fmt(L"Left mic at (%.2f, %.2f, %.2f) m, right mic at (%.2f, %.2f, %.2f) m from the bridge.", a.x, a.y, a.z, b.x, b.y, b.z);
-            std::replace(s.begin(), s.end(), L'-', L'\u2212'); // a hyphen would break the line there
-        } else {
-            s = live.irName.empty() ? L"No IR loaded: this is the bare under-saddle pickup." : L"Under-saddle pickup through your microphone IR.";
-        }
-        text(g, {c.left + 12, c.top + 30 + 3 * kRow + 4, c.right - 12, c.top + 30 + 6 * kRow}, s, *fSmall_, rgb(130, 138, 155), 0, true);
+    static std::wstring micInfo(const GuitarModel& m, const GuitarLive& live) {
+        if (m.i(Ctl::BodyOut) != 0) return live.irName.empty() ? L"No IR loaded: this is the bare under-saddle pickup." : L"Under-saddle pickup through your microphone IR.";
+        Vec3 a{}, b{};
+        virtualMicPresetPositions(static_cast<VirtualMicPreset>(m.i(Ctl::Mics)), a, b);
+        std::wstring s = look::fmt(L"Left mic %.2f, %.2f, %.2f m\nRight mic %.2f, %.2f, %.2f m\nfrom the bridge (along, across, in front)", a.x, a.y, a.z, b.x, b.y, b.z);
+        std::replace(s.begin(), s.end(), L'-', L'\u2212'); // a hyphen would break the line there
+        return s;
     }
 
-    void paintMeter(Gdiplus::Graphics& g, const GuitarModel& m, const GuitarLive& live) const {
+    void paintMeter(look::Painter& p, const GuitarModel& m, const GuitarLive& live) const {
+        using namespace look;
         const bool line = electric_ && m.i(Ctl::OutMode) == 0;
-        const RECT r = meter_;
-        const double pk[2] = {live.peakL, live.peakR};
-        const int barL = r.left + 14, barR = r.right;
-        auto toX = [&](double dB) { return barL + 1 + static_cast<int>((barR - barL - 2) * std::clamp((dB + 60.0) / 60.0, 0.0, 1.0)); };
-        for (int c = 0; c < 2; ++c) {
-            const int y = r.top + 4 + c * 13;
-            text(g, {r.left, y - 3, r.left + 14, y + 12}, c ? L"R" : L"L", *fSmallB_, rgb(120, 130, 150), 0);
-            box(g, {barL, y, barR, y + 9}, rgb(18, 20, 25), rgb(44, 49, 60), 2);
-            const int x = toX(20.0 * std::log10(std::max(1e-6, pk[c]))), g0 = toX(-12.0), y0 = toX(-3.0);
-            fillRect(g, barL + 1, y + 1, std::min(x, g0) - barL - 1, 7, rgb(70, 200, 130));
-            fillRect(g, g0, y + 1, std::min(x, y0) - g0, 7, rgb(225, 190, 70));
-            fillRect(g, y0, y + 1, x - y0, 7, rgb(235, 90, 80));
-        }
+        p.meterBar(RectF(meter_.X, meter_.Y, meter_.Width, 6), live.peakL);
+        p.meterBar(RectF(meter_.X, meter_.Y + 8, meter_.Width, 6), live.peakR);
         const double dB = 20.0 * std::log10(std::max(1e-6, line ? live.linePeak : std::max(live.peakL, live.peakR)));
-        std::wstring s = dB < -59.0 ? std::wstring(L"silent") : fmt(L"peak %.1f dBFS", dB);
-        if (line && dB >= -59.0) s = fmt(L"peak %.2f V at the jack = %.1f dBFS", live.lineVolts, dB) + (dB >= 0.0 ? L", clipping: lower the trim" : L"");
-        text(g, {barL, r.top + 32, r.right, r.bottom}, s, *fSmall_, dB >= 0.0 ? rgb(255, 120, 110) : rgb(170, 178, 195), 0);
+        std::wstring s = dB < -59.0 ? std::wstring(L"Silent") : fmt(L"Peak %.1f dBFS", dB);
+        if (line && dB >= -59.0) s += fmt(L", %.2f V at the jack", live.lineVolts);
+        if (dB >= 0.0) s += line ? L". Clipping: lower the trim" : L". Clipping: lower the output";
+        p.text(RectF(meter_.X, meter_.Y + 20, meter_.Width, 20), s, Type::Label, dB >= 0.0 ? red() : dim());
     }
 
-    void paintBoard(Gdiplus::Graphics& g, const GuitarModel& m, const GuitarLive& live) const {
-        const auto inst = static_cast<InstrumentType>(m.i(Ctl::Instrument));
-        const bool bass = isBassInstrument(inst);
-        const int left = board_.left, top = board_.top, bot = board_.bottom, H = bot - top;
-        const int cy = (top + bot) / 2;
-        auto toX = [&](double pos) { return nutX_ + static_cast<int>(std::lround((saddleX_ - nutX_) * pos)); };
-        // body: spruce / cedar top or a dark electric finish
-        Col body = rgb(196, 160, 104), bodyEdge = rgb(150, 118, 74);
-        if (inst == InstrumentType::ClassicalCedar) { body = rgb(158, 104, 62); bodyEdge = rgb(118, 76, 44); }
-        if (electric_) { body = rgb(44, 58, 74); bodyEdge = rgb(70, 88, 108); }
-        if (inst == InstrumentType::ElectricLesPaulPAF) { body = rgb(110, 44, 26); bodyEdge = rgb(150, 80, 48); }
-        if (bass) { body = rgb(58, 48, 44); bodyEdge = rgb(92, 78, 70); }
-        box(g, board_, body, bodyEdge, 10);
-        Gdiplus::GraphicsPath clip;
-        path(clip, board_, 10);
-        g.SetClip(&clip);
-        if (!electric_) { // soundhole with its rosette
-            const int cx = toX(0.795), rad = std::min((saddleX_ - nutX_) * 75 / 1000, H / 2 - 14);
-            Gdiplus::Pen ring(rgb(92, 60, 36), 7.0f);
-            g.DrawEllipse(&ring, cx - rad - 7, cy - rad - 7, 2 * rad + 14, 2 * rad + 14);
-            disc(g, cx, cy, rad, rgb(26, 20, 16));
+    void paintStrip(look::Painter& p, const GuitarLive& live) const {
+        const float x0 = status_.X, w = status_.Width;
+        if (stripMode_ == Strip::SideView) {
+            p.text(RectF(x0, strip_.Y + strip_.Height - 26, w, 18), L"The loudest string from the side, over its frets (height exaggerated)", look::Type::Small, look::dim(), look::Align::Right);
+            paintSide(p.g, live, x0, w);
+            return;
         }
-        // fretboard and headstock end
-        const bool maple = inst == InstrumentType::ElectricStrat || bass;
-        fillRect(g, left, top, endX_ - left, H, maple ? rgb(178, 138, 88) : rgb(56, 37, 27));
-        fillRect(g, left, top, nutX_ - left - 3, H, maple ? rgb(150, 114, 70) : rgb(40, 27, 20));
-        const bool fretless = m[Ctl::Fretless] > 0.5;
-        const Col dot = maple ? rgb(40, 32, 26) : rgb(214, 208, 192);
-        for (int f = 1; f <= numFrets_; ++f) {
-            const int x = fretX(f), xp = fretX(f - 1);
-            fillRect(g, x - 1, top, fretless ? 1 : 2, H, fretless ? rgb(150, 130, 105, 110) : rgb(196, 199, 206));
-            const int k = f % 12;
-            if (k == 3 || k == 5 || k == 7 || k == 9 || k == 0) {
-                const int cx = (xp + x) / 2, rad = std::clamp((x - xp - 5) / 2, 2, 4);
-                if (k == 0) { disc(g, cx, cy - H / 5, rad, dot); disc(g, cx, cy + H / 5, rad, dot); }
-                else disc(g, cx, cy, rad, dot);
-                text(g, {cx - 14, bot - 16, cx + 14, bot - 1}, std::to_wstring(f), *fSmallB_, maple ? rgb(60, 44, 30) : rgb(170, 150, 128), 1);
-            }
-        }
-        fillRect(g, nutX_ - 5, top, 5, H, rgb(236, 230, 212));
-        const StringVisSnapshot* vis = (live.vis && live.vis->frame > 0 && live.vis->numCourses == live.numCourses) ? live.vis : nullptr;
-        if (electric_ && vis) { // pickups, the selected ones lit
-            const int sel = m.i(Ctl::Pickup);
-            const bool act[3] = {sel <= 1, sel >= 1 && sel <= 3, sel >= 3};
-            const bool hum = inst != InstrumentType::ElectricStrat && !bass;
-            for (int i = 0; i < vis->numPickups; ++i) {
-                if (hum && i == 1 && !act[1]) continue; // these guitars have no middle pickup; the selector still offers one
-                const int x = toX(vis->pickupPos[i]), hw = hum ? 17 : 9;
-                box(g, {x - hw, top + 14, x + hw, bot - 20}, act[i] ? rgb(232, 230, 222) : rgb(28, 30, 35), act[i] ? rgb(255, 214, 130) : rgb(84, 90, 102), 7);
-            }
-        }
-        fillRect(g, saddleX_ - 3, top + 12, 14, H - 24, electric_ ? rgb(176, 182, 192) : rgb(48, 32, 24));
-        if (m[Ctl::PalmMute] > 0.02) fillRect(g, saddleX_ - 34, top, 34, H, rgb(222, 170, 140, static_cast<int>(40 + 130 * m[Ctl::PalmMute])));
-        // where the pick strikes
-        const int px = toX(m[Ctl::PickPos]);
-        Gdiplus::Pen pk(electric_ ? rgb(110, 190, 255, 200) : rgb(20, 80, 150, 210), 1.5f);
-        pk.SetDashStyle(Gdiplus::DashStyleDash);
-        g.DrawLine(&pk, px, top + 14, px, bot - 3);
-        const Gdiplus::Point tri[3] = {Gdiplus::Point(px - 7, top + 3), Gdiplus::Point(px + 7, top + 3), Gdiplus::Point(px, top + 15)};
-        Gdiplus::SolidBrush pb(rgb(70, 150, 240));
-        g.FillPolygon(&pb, tri, 3);
-
-        // strings with their live shape (in-plane motion, as seen from the front)
-        const int nC = std::clamp(live.numCourses, 1, kMaxStrings);
-        const double gap = nC > 1 ? rowGap(nC) : 40.0;
-        for (int s = 0; s < nC; ++s) {
-            const int y = rowY(s, nC);
-            double e = live.energy ? live.energy[s] : 0.0;
-            if (!std::isfinite(e) || e < 0.0) e = 0.0;
-            const int glow = static_cast<int>(std::clamp(std::sqrt(e * 150.0) * 180.0, 0.0, 180.0));
-            const float thick = 1.2f + 2.4f * static_cast<float>(nC - 1 - s) / static_cast<float>(std::max(1, nC - 1)) + (bass ? 1.3f : 0.0f);
-            Gdiplus::Pen shadow(rgb(0, 0, 0, 70), thick);
-            g.DrawLine(&shadow, left + 34, y + 3, saddleX_, y + 3);
-            Gdiplus::Pen sp(rgb(std::min(255, 200 + glow), std::min(255, 200 + glow / 3), std::max(110, 196 - glow / 2)), thick);
-            int phys = -1;
-            if (vis) for (int k = 0; k < vis->numStrings; ++k) if (vis->courseOf[k] == s) { phys = k; break; }
-            constexpr int kSeg = 110;
-            Gdiplus::PointF pts[kSeg + 1];
-            double disp[kSeg + 1]{}, peak = 0.0;
-            for (int i = 0; i <= kSeg; ++i) {
-                if (phys >= 0) disp[i] = vis->str[phys].displacement(1, vis->str[phys].L * i / kSeg);
-                peak = std::max(peak, std::abs(disp[i]));
-            }
-            const double k = std::min(7000.0, peak > 1e-12 ? 0.45 * gap / peak : 7000.0); // at most 1 mm = 7 px
-            for (int i = 0; i <= kSeg; ++i)
-                pts[i] = Gdiplus::PointF(static_cast<float>(nutX_ + (saddleX_ - nutX_) * static_cast<double>(i) / kSeg), static_cast<float>(y - disp[i] * k));
-            g.DrawLine(&sp, left + 34, y, nutX_, y);
-            g.DrawLines(&sp, pts, kSeg + 1);
-            const int f = live.frets[static_cast<size_t>(s)];
-            text(g, {left + 4, y - 9, left + 36, y + 9}, f < 0 ? std::wstring(L"\u00D7") : wide(live.openNotes[static_cast<size_t>(s)]), *fSmallB_,
-                 maple ? rgb(40, 28, 18) : rgb(226, 220, 208), 1);
-            if (f > 0 && f <= numFrets_) {
-                const int cx = (fretX(f - 1) + fretX(f)) / 2, rad = std::min(9, (fretX(f) - fretX(f - 1)) / 2);
-                disc(g, cx, y, rad + 1, rgb(225, 240, 255));
-                disc(g, cx, y, rad, rgb(60, 150, 245));
-            }
-        }
-        g.ResetClip();
-        const int hx = (endX_ + saddleX_) / 2;
-        box(g, {hx - 108, bot - 20, hx + 108, bot - 3}, rgb(16, 18, 23, 170), rgb(16, 18, 23, 0), 8);
-        text(g, {hx - 108, bot - 20, hx + 108, bot - 3}, edit_ && six_ ? L"click frets to build the chord" : L"drag across the strings here to strum", *fSmall_, rgb(214, 220, 230, 220), 1);
-    }
-
-    void paintScope(Gdiplus::Graphics& g, const GuitarLive& live) const {
-        box(g, scope_, rgb(14, 16, 20), rgb(44, 49, 60), 8);
-        const RECT cap{scope_.left + 12, scope_.top + 5, scope_.right - 12, scope_.top + 22};
-        text(g, cap, live.sideProfile ? L"Side view of the loudest string (height exaggerated)" : L"Output waveform", *fSmall_, rgb(150, 158, 175), 0);
-        text(g, cap, live.sideProfile ? L"click for the waveform" : L"click for a side view of the string", *fSmall_, rgb(100, 108, 125), 2);
-        if (live.sideProfile) { paintSide(g, live); return; }
         if (!live.scope || live.scopeN < 2) return;
-        std::vector<Gdiplus::PointF> p(static_cast<size_t>(live.scopeN));
-        const float x0 = static_cast<float>(scope_.left + 10), w = static_cast<float>(scope_.right - scope_.left - 20);
-        const float mid = 0.5f * static_cast<float>(scope_.top + scope_.bottom) + 6.0f, amp = 0.5f * static_cast<float>(scope_.bottom - scope_.top) - 16.0f;
+        std::vector<Gdiplus::PointF> q(static_cast<size_t>(live.scopeN));
+        const float amp = 0.5f * (strip_.Height - 34.0f), mid = strip_.Y + 6.0f + amp;
         for (int i = 0; i < live.scopeN; ++i)
-            p[static_cast<size_t>(i)] = Gdiplus::PointF(x0 + w * static_cast<float>(i) / static_cast<float>(live.scopeN - 1),
+            q[static_cast<size_t>(i)] = Gdiplus::PointF(x0 + w * static_cast<float>(i) / static_cast<float>(live.scopeN - 1),
                                                         mid - amp * std::clamp(live.scope[(live.scopeStart + i) % live.scopeRing], -1.0f, 1.0f));
-        Gdiplus::Pen pen(rgb(80, 215, 155), 1.6f);
-        g.DrawLines(&pen, p.data(), live.scopeN);
+        Gdiplus::Pen pen(look::soft(), 1.4f);
+        p.g.DrawLines(&pen, q.data(), live.scopeN);
     }
 
     // Vertical motion of the loudest string over the frets
-    void paintSide(Gdiplus::Graphics& g, const GuitarLive& live) const {
+    void paintSide(Gdiplus::Graphics& g, const GuitarLive& live, float x0, float w) const {
         if (!live.vis || live.vis->frame == 0 || live.vis->numStrings < 1) return;
         const StringVisSnapshot& vis = *live.vis;
         int best = 0;
@@ -847,27 +646,30 @@ private:
             lo = std::min({lo, yS[i], yB[i]});
             hi = std::max(hi, yS[i]);
         }
-        const float x0 = static_cast<float>(scope_.left + 12), w = static_cast<float>(scope_.right - scope_.left - 24);
-        const float yT = static_cast<float>(scope_.top + 24), yH = static_cast<float>(scope_.bottom - 8) - yT;
+        const float yT = strip_.Y + 10, yH = strip_.Height - 42;
         std::vector<Gdiplus::PointF> a(kN + 1), b(kN + 1);
         for (int i = 0; i <= kN; ++i) {
             const float x = x0 + w * static_cast<float>(i) / kN;
             a[static_cast<size_t>(i)] = Gdiplus::PointF(x, yT + yH * static_cast<float>((hi - yB[i]) / (hi - lo)));
             b[static_cast<size_t>(i)] = Gdiplus::PointF(x, yT + yH * static_cast<float>((hi - yS[i]) / (hi - lo)));
         }
-        Gdiplus::Pen board(geo.fretless ? rgb(150, 120, 90) : rgb(170, 175, 186), 1.6f), str(rgb(255, 210, 110), 1.8f);
+        Gdiplus::Pen board(look::rgb(122, 114, 102), 1.5f), str(look::amber(), 1.7f);
         g.DrawLines(&board, a.data(), kN + 1);
         g.DrawLines(&str, b.data(), kN + 1);
     }
 
+    look::Fretboard fretboard_;
     std::vector<Item> items_;
-    std::vector<std::pair<RECT, std::wstring>> notes_;
-    RECT board_{}, card_[3]{}, meter_{}, scope_{}, strip_{}, shapeText_{};
-    int nutX_ = 0, saddleX_ = 1, endX_ = 1, numFrets_ = 22;
-    int numCards_ = 3;
+    std::vector<std::pair<RectF, std::wstring>> notes_, heads_;
+    std::vector<float> dividers_;
+    float groupLine_[2]{};
+    RectF board_{}, strip_{}, meter_{}, status_{}, shapeText_{};
+    Strip stripMode_ = Strip::Waveform;
     bool electric_ = false, edit_ = false, six_ = true;
-    POINT hover_{-1, -1};
-    std::unique_ptr<Gdiplus::Font> fSmall_, fSmallB_, fUi_, fBig_;
+    float hx_ = -1.0f, hy_ = -1.0f;
+    double pickPos_ = 0.82;
+    double loopTempo_ = 96.0;
+    Ctl active_ = Ctl::Count;
 };
 
 } // namespace pg::ui

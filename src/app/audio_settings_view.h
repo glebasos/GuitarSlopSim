@@ -1,8 +1,7 @@
 #pragma once
 
 #include "app/audio_output.h"
-
-#include <windows.h>
+#include "ui/look.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -66,141 +65,73 @@ public:
 
     void paint(HDC hdc,
                RECT area,
-               HFONT fontTitle,
-               HFONT fontUi,
-               HFONT fontSmall,
+               const look::Fonts& fonts,
                const pg::audio::AudioRuntimeStatus& status,
                double masterPeak) {
         lastArea_ = area;
         computeLayout(area);
 
-        // Background
-        HBRUSH bg = CreateSolidBrush(RGB(20, 22, 27));
-        FillRect(hdc, &area, bg);
-        DeleteObject(bg);
+        using namespace look;
+        Gdiplus::Graphics g(hdc);
+        Painter p(g, fonts);
+        auto label = [&](const RECT& r, const wchar_t* t) { p.text(toF(r), t, Type::Label, soft()); };
+        auto drop = [&](const RECT& r, const std::wstring& t, OpenMenu m) {
+            St st;
+            st.hover = PtInRect(&r, hoverPt_) != 0 || openMenu_ == m;
+            p.round(toF(r), 4, st.hover ? raised2() : raised());
+            p.text(RectF(static_cast<float>(r.left + 12), static_cast<float>(r.top), static_cast<float>(r.right - r.left - 36), static_cast<float>(r.bottom - r.top)), t, Type::Label, ink());
+            p.arrow(static_cast<float>(r.right - 14), 0.5f * static_cast<float>(r.top + r.bottom), 0, st.hover ? amber() : dim(), 4.0f);
+        };
+        auto button = [&](const RECT& r, const wchar_t* t) { St st; st.hover = PtInRect(&r, hoverPt_) != 0; p.button(toF(r), t, st); };
 
-        // Main centered panel card
-        drawRoundedRect(hdc, rCard_, RGB(28, 31, 38), RGB(52, 58, 70), 8);
-
-        // ---- AUDIO Section Header ----
-        SelectObject(hdc, fontTitle);
-        drawTextW(hdc, rAudioHdr_, L"AUDIO", RGB(120, 185, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        // Labels
-        SelectObject(hdc, fontUi);
-        drawTextW(hdc, rLblDriver_, L"Device:", RGB(195, 202, 214), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        drawTextW(hdc, rLblOutput_, L"Audio output:", RGB(195, 202, 214), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        drawTextW(hdc, rLblBuffer_, L"Buffer size:", RGB(195, 202, 214), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        drawTextW(hdc, rLblLevel_,  L"Output level:", RGB(195, 202, 214), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-        // Driver dropdown
-        drawDropdownBox(hdc, rDropDriver_, pg::audio::fromUtf8(pg::audio::driverModeName(settings_.driverMode)),
-                        openMenu_ == OpenMenu::DriverMode, fontUi);
-
-        // Output device dropdown
+        p.text(toF(rAudioHdr_), L"Audio output", Type::Title, ink());
+        label(rLblDriver_, L"Driver");
+        label(rLblOutput_, L"Device");
+        label(rLblChannel_, L"Channels");
+        label(rLblBuffer_, L"Buffer");
+        label(rLblLevel_, L"Level");
+        drop(rDropDriver_, pg::audio::fromUtf8(pg::audio::driverModeName(settings_.driverMode)), OpenMenu::DriverMode);
         const int devIdx = findSelectedDeviceIdx();
-        const std::wstring devLabel = (devIdx >= 0 && devIdx < static_cast<int>(outputDevices_.size()))
-                                          ? outputDevices_[static_cast<size_t>(devIdx)].name
-                                          : L"Default Output";
-        drawDropdownBox(hdc, rDropOutput_, devLabel, openMenu_ == OpenMenu::OutputDevice, fontUi);
-
-        // Channel route dropdown
+        drop(rDropOutput_, devIdx >= 0 && devIdx < static_cast<int>(outputDevices_.size()) ? outputDevices_[static_cast<size_t>(devIdx)].name
+                                                                                            : std::wstring(L"Default output"), OpenMenu::OutputDevice);
         const int chIdx = pg::audio::findChannelOptionIndex(channelOptions_, settings_.channelMode, settings_.channelStart);
-        const std::wstring chLabel = (!channelOptions_.empty())
-                                         ? pg::audio::fromUtf8(channelOptions_[static_cast<size_t>(chIdx)].label)
-                                         : L"1/2 (stereo)";
-        drawDropdownBox(hdc, rDropChannel_, chLabel, openMenu_ == OpenMenu::ChannelRoute, fontUi);
+        drop(rDropChannel_, channelOptions_.empty() ? std::wstring(L"1/2 (stereo)") : pg::audio::fromUtf8(channelOptions_[static_cast<size_t>(chIdx)].label), OpenMenu::ChannelRoute);
+        drop(rDropBuffer_, std::to_wstring(settings_.bufferSizeSamples) + L" samples", OpenMenu::BufferSize);
+        const int sr = std::max(8000, status.sampleRate);
+        p.text(toF(rBufferNote_), fmt(L"%.1f ms at %.4g kHz. Smaller responds faster, larger is safer against dropouts.", 1000.0 * settings_.bufferSizeSamples / sr, sr / 1000.0),
+               Type::Label, dim());
+        button(rBtnCheck_, L"Play a test tone");
 
-        // Check button
-        drawButton(hdc, rBtnCheck_, L"Check", RGB(45, 118, 210), RGB(100, 175, 255), RGB(255, 255, 255), fontUi);
+        p.meterBar(RectF(static_cast<float>(rMeter_.left), static_cast<float>(rMeter_.top), static_cast<float>(rMeter_.right - rMeter_.left), 6), masterPeak);
+        const double dB = 20.0 * std::log10(std::max(1e-6, masterPeak));
+        p.text(toF(rMeterText_), dB < -59.0 ? std::wstring(L"Silent") : fmt(L"%.0f dBFS", dB), Type::Label, dB > -0.1 ? red() : dim(), Align::Right);
 
-        // Buffer size dropdown + samples/latency note
-        drawDropdownBox(hdc, rDropBuffer_, std::to_wstring(settings_.bufferSizeSamples),
-                        openMenu_ == OpenMenu::BufferSize, fontUi);
-        {
-            const int sr = std::max(8000, status.sampleRate);
-            const double ms = 1000.0 * static_cast<double>(settings_.bufferSizeSamples) / static_cast<double>(sr);
-            wchar_t bufNote[128];
-            std::swprintf(bufNote, 128, L"samples   (~%.1f ms @ %d Hz)", ms, sr);
-            SelectObject(hdc, fontSmall);
-            drawTextW(hdc, rBufferNote_, bufNote, RGB(155, 165, 182), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
-
-        // Live output level meter
-        drawRoundedRect(hdc, rMeter_, RGB(16, 18, 23), RGB(54, 60, 74), 4);
-        const double clampedPeak = std::clamp(masterPeak, 0.0, 1.0);
-        const int fillW = static_cast<int>((rMeter_.right - rMeter_.left - 4) * clampedPeak);
-        if (fillW > 2) {
-            RECT rf = {rMeter_.left + 2, rMeter_.top + 2, rMeter_.left + 2 + fillW, rMeter_.bottom - 2};
-            const COLORREF col = (clampedPeak > 0.90) ? RGB(235, 85, 85)
-                                 : (clampedPeak > 0.65) ? RGB(235, 185, 65)
-                                                        : RGB(72, 212, 142);
-            drawRoundedRect(hdc, rf, col, col, 3);
-        }
-
-        // Live status strip
-        const COLORREF stBg = status.active
-                                  ? (status.usedFallback ? RGB(48, 40, 24) : RGB(22, 42, 34))
-                                  : RGB(54, 26, 28);
-        const COLORREF stBorder = status.active
-                                      ? (status.usedFallback ? RGB(175, 135, 55) : RGB(58, 140, 98))
-                                      : RGB(185, 72, 72);
-        const COLORREF stText = status.active
-                                    ? (status.usedFallback ? RGB(248, 212, 128) : RGB(155, 235, 190))
-                                    : RGB(255, 165, 165);
-        drawRoundedRect(hdc, rStatusBox_, stBg, stBorder, 6);
-        SelectObject(hdc, fontSmall);
-        std::wstring stLine;
+        // What is really running: a disc and words, not a coloured box
+        std::wstring now;
         if (status.active) {
-            stLine = L"Active: " + status.activeDeviceName +
-                     L"   |   " + std::to_wstring(status.sampleRate) + L" Hz, " +
-                     std::to_wstring(status.channels) + L" ch, buffer " +
-                     std::to_wstring(status.bufferFrames) + L" frames";
-            if (status.usedFallback && !status.message.empty()) {
-                stLine += L"   (" + status.message + L")";
-            }
+            now = L"Playing through " + status.activeDeviceName + fmt(L", %d Hz, %d channels, %d frames", status.sampleRate, status.channels, static_cast<int>(status.bufferFrames));
+            if (status.usedFallback && !status.message.empty()) now += L". " + status.message;
         } else {
-            stLine = L"Audio inactive: " + (status.message.empty() ? L"No output device" : status.message);
+            now = L"No sound: " + (status.message.empty() ? std::wstring(L"no output device") : status.message);
         }
-        RECT rStPad = {rStatusBox_.left + 12, rStatusBox_.top, rStatusBox_.right - 12, rStatusBox_.bottom};
-        drawTextW(hdc, rStPad, stLine, stText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        const Col state = !status.active ? red() : status.usedFallback ? amber() : green();
+        p.disc(static_cast<float>(rStatusBox_.left + 5), static_cast<float>(rStatusBox_.top + 9), 4.0f, state);
+        p.wrapped(RectF(static_cast<float>(rStatusBox_.left + 18), static_cast<float>(rStatusBox_.top), static_cast<float>(rStatusBox_.right - rStatusBox_.left - 18), 36), now,
+                  Type::Label, status.active && !status.usedFallback ? soft() : ink());
+        p.wrapped(toF(rTipBox_), L"To play into an amp sim or a DAW, choose a virtual cable (for example \u201CCABLE Input\u201D) as the device here and its other end (\u201CCABLE Output\u201D) as the input there.",
+                  Type::Label, dim());
 
-        // Routing Tip (NAM / Virtual Cable / DAW)
-        drawRoundedRect(hdc, rTipBox_, RGB(24, 28, 36), RGB(48, 56, 72), 6);
-        SelectObject(hdc, fontSmall);
-        RECT rTipPad = {rTipBox_.left + 12, rTipBox_.top + 6, rTipBox_.right - 12, rTipBox_.bottom - 6};
-        drawTextW(hdc, rTipPad,
-                  L"Routing to NAM / Amp Sim / DAW: Select a virtual cable (e.g. \"CABLE Input (VB-Audio Virtual Cable)\") "
-                  L"or audio interface loopback as Audio output above, then choose the matching input (e.g. \"CABLE Output\") in NAM. "
-                  L"Use \"Check\" to verify signal flow.",
-                  RGB(150, 168, 196), DT_LEFT | DT_WORDBREAK);
+        p.hline(static_cast<float>(rMidiHdr_.left), static_cast<float>(rMidiHdr_.right), static_cast<float>(rMidiHdr_.top - 18));
+        p.text(toF(rMidiHdr_), L"MIDI input", Type::Title, ink());
+        label(rLblMidi_, L"Device");
+        drop(rDropMidi_, selectedMidiIdx_ > 0 && selectedMidiIdx_ < static_cast<int>(midiDevices_.size()) ? midiDevices_[static_cast<size_t>(selectedMidiIdx_)].name
+                                                                                                         : std::wstring(L"None"), OpenMenu::MidiInput);
+        button(rBtnRefresh_, L"Look for devices again");
+        button(rBtnDefault_, L"Reset audio settings");
 
-        // Divider
-        HPEN divPen = CreatePen(PS_SOLID, 1, RGB(48, 54, 66));
-        HGDIOBJ oldP = SelectObject(hdc, divPen);
-        MoveToEx(hdc, rCard_.left + 24, rMidiHdr_.top - 14, nullptr);
-        LineTo(hdc, rCard_.right - 24, rMidiHdr_.top - 14);
-        SelectObject(hdc, oldP);
-        DeleteObject(divPen);
-
-        // ---- MIDI INPUT Section ----
-        SelectObject(hdc, fontTitle);
-        drawTextW(hdc, rMidiHdr_, L"MIDI INPUT", RGB(120, 185, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        SelectObject(hdc, fontUi);
-        drawTextW(hdc, rLblMidi_, L"Device:", RGB(195, 202, 214), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        const std::wstring midiLabel = (selectedMidiIdx_ >= 0 && selectedMidiIdx_ < static_cast<int>(midiDevices_.size()))
-                                           ? midiDevices_[static_cast<size_t>(selectedMidiIdx_)].name
-                                           : L"- None -";
-        drawDropdownBox(hdc, rDropMidi_, midiLabel, openMenu_ == OpenMenu::MidiInput, fontUi);
-
-        // Bottom buttons: Default & Refresh
-        drawButton(hdc, rBtnDefault_, L"Default", RGB(44, 49, 60), RGB(76, 84, 100), RGB(230, 234, 242), fontUi);
-        drawButton(hdc, rBtnRefresh_, L"Refresh", RGB(44, 49, 60), RGB(76, 84, 100), RGB(230, 234, 242), fontUi);
-
-        // Active popup dropdown overlay (drawn last so it sits on top)
         if (openMenu_ != OpenMenu::None) {
-            paintOpenDropdown(hdc, fontUi);
+            p.flush(); // the open menu covers the text under it
+            paintOpenDropdown(p);
         }
     }
 
@@ -295,12 +226,11 @@ private:
     POINT hoverPt_{0, 0};
 
     RECT lastArea_{};
-    RECT rCard_{};
     RECT rAudioHdr_{};
     RECT rLblDriver_{}, rDropDriver_{};
-    RECT rLblOutput_{}, rDropOutput_{}, rDropChannel_{}, rBtnCheck_{};
+    RECT rLblOutput_{}, rDropOutput_{}, rLblChannel_{}, rDropChannel_{}, rBtnCheck_{};
     RECT rLblBuffer_{}, rDropBuffer_{}, rBufferNote_{};
-    RECT rLblLevel_{}, rMeter_{};
+    RECT rLblLevel_{}, rMeter_{}, rMeterText_{};
     RECT rStatusBox_{}, rTipBox_{};
     RECT rMidiHdr_{}, rLblMidi_{}, rDropMidi_{};
     RECT rBtnDefault_{}, rBtnRefresh_{};
@@ -337,68 +267,40 @@ private:
     }
 
     void computeLayout(RECT area) {
-        const int availW = area.right - area.left;
-        const int cardW = std::min(880, std::max(720, availW - 80));
-        const int cardX = area.left + (availW - cardW) / 2;
-        const int cardY = area.top + 26;
-        const int cardH = 540;
-        rCard_ = {cardX, cardY, cardX + cardW, cardY + cardH};
-
-        const int padL = cardX + 28;
-        const int lblW = 128;
-        const int ctrlX = padL + lblW + 14;
-        const int rightEdge = rCard_.right - 28;
-        const int rowH = 34;
-
-        int y = cardY + 22;
-        rAudioHdr_ = {padL, y, rightEdge, y + 26};
-        y += 38;
-
-        // Device (Driver mode)
-        rLblDriver_  = {padL, y, padL + lblW, y + rowH};
-        rDropDriver_ = {ctrlX, y, ctrlX + 390, y + rowH};
-        y += 46;
-
-        // Audio output + Channel + Check
-        const int checkW = 86;
-        const int chW = 160;
-        const int gap = 10;
-        const int outW = std::max(260, (rightEdge - ctrlX) - chW - checkW - 2 * gap);
-        rLblOutput_   = {padL, y, padL + lblW, y + rowH};
-        rDropOutput_  = {ctrlX, y, ctrlX + outW, y + rowH};
-        rDropChannel_ = {rDropOutput_.right + gap, y, rDropOutput_.right + gap + chW, y + rowH};
-        rBtnCheck_    = {rDropChannel_.right + gap, y, rightEdge, y + rowH};
-        y += 46;
-
-        // Buffer size
-        rLblBuffer_  = {padL, y, padL + lblW, y + rowH};
-        rDropBuffer_ = {ctrlX, y, ctrlX + 124, y + rowH};
-        rBufferNote_ = {rDropBuffer_.right + 12, y, rightEdge, y + rowH};
-        y += 46;
-
-        // Output level meter
-        rLblLevel_ = {padL, y, padL + lblW, y + 22};
-        rMeter_    = {ctrlX, y + 4, rightEdge, y + 18};
-        y += 34;
-
-        // Live status box
-        rStatusBox_ = {padL, y, rightEdge, y + 36};
-        y += 46;
-
-        // Tip box
-        rTipBox_ = {padL, y, rightEdge, y + 54};
-        y += 82;
-
-        // MIDI INPUT section
-        rMidiHdr_ = {padL, y, rightEdge, y + 26};
-        y += 38;
-        rLblMidi_  = {padL, y, padL + lblW, y + rowH};
-        rDropMidi_ = {ctrlX, y, rightEdge, y + rowH};
-        y += 54;
-
-        // Bottom buttons
-        rBtnDefault_ = {padL, y, padL + 104, y + 34};
-        rBtnRefresh_ = {rBtnDefault_.right + 12, y, rBtnDefault_.right + 116, y + 34};
+        const int w = std::min<int>(760, area.right - area.left - 56), x = area.left + (area.right - area.left - w) / 2, right = x + w;
+        const int ctrlX = x + 110, rowH = 32, step = 42;
+        int y = area.top + 36;
+        rAudioHdr_ = {x, y, right, y + 28};
+        y += 44;
+        rLblDriver_  = {x, y, ctrlX, y + rowH};
+        rDropDriver_ = {ctrlX, y, right, y + rowH};
+        y += step;
+        rLblOutput_  = {x, y, ctrlX, y + rowH};
+        rDropOutput_ = {ctrlX, y, right, y + rowH};
+        y += step;
+        rLblChannel_  = {x, y, ctrlX, y + rowH};
+        rDropChannel_ = {ctrlX, y, ctrlX + 200, y + rowH};
+        rBtnCheck_    = {right - 150, y, right, y + rowH};
+        y += step;
+        rLblBuffer_  = {x, y, ctrlX, y + rowH};
+        rDropBuffer_ = {ctrlX, y, ctrlX + 140, y + rowH};
+        rBufferNote_ = {rDropBuffer_.right + 14, y, right, y + rowH};
+        y += step;
+        rLblLevel_  = {x, y, ctrlX, y + 20};
+        rMeter_     = {ctrlX, y + 7, right - 84, y + 13};
+        rMeterText_ = {right - 76, y, right, y + 20};
+        y += 36;
+        rStatusBox_ = {ctrlX, y, right, y + 36};
+        y += 44;
+        rTipBox_ = {ctrlX, y, right, y + 40};
+        y += 88;
+        rMidiHdr_ = {x, y, right, y + 28};
+        y += 44;
+        rLblMidi_  = {x, y, ctrlX, y + rowH};
+        rDropMidi_ = {ctrlX, y, right, y + rowH};
+        y += 56;
+        rBtnRefresh_ = {ctrlX, y, ctrlX + 180, y + rowH};
+        rBtnDefault_ = {ctrlX + 188, y, ctrlX + 358, y + rowH};
     }
 
     std::vector<std::wstring> currentMenuItems() const {
@@ -519,67 +421,25 @@ private:
         return act;
     }
 
-    void paintOpenDropdown(HDC hdc, HFONT fontUi) {
+    void paintOpenDropdown(look::Painter& p) const {
+        using namespace look;
         const auto items = currentMenuItems();
         if (items.empty()) return;
         const RECT pop = currentMenuRect(static_cast<int>(items.size()));
         const int selIdx = currentMenuSelectedIdx();
-        const int vis = std::min(static_cast<int>(items.size()), kMaxMenuVisible);
-
-        drawRoundedRect(hdc, pop, RGB(24, 27, 34), RGB(95, 145, 220), 6);
-        SelectObject(hdc, fontUi);
-
-        for (int i = 0; i < vis; ++i) {
+        const RectF box = toF(pop);
+        p.round(RectF(box.X + 3, box.Y + 4, box.Width, box.Height), 5, rgb(0, 0, 0, 120));
+        p.round(box, 5, raised());
+        for (int i = 0; i < std::min(static_cast<int>(items.size()), kMaxMenuVisible); ++i) {
             const int idx = menuScroll_ + i;
             if (idx >= static_cast<int>(items.size())) break;
-            RECT ir = {pop.left + 4, pop.top + 4 + i * kMenuItemH, pop.right - 4, pop.top + 4 + (i + 1) * kMenuItemH};
-            const bool hovered = PtInRect(&ir, hoverPt_) != 0;
-            const bool selected = (idx == selIdx);
-            if (hovered || selected) {
-                const COLORREF fill = hovered ? RGB(48, 114, 198) : RGB(38, 52, 74);
-                drawRoundedRect(hdc, ir, fill, fill, 4);
-            }
-            RECT tr = {ir.left + 10, ir.top, ir.right - 10, ir.bottom};
-            drawTextW(hdc, tr, items[static_cast<size_t>(idx)],
-                      (hovered || selected) ? RGB(255, 255, 255) : RGB(210, 216, 228),
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            const RECT ir = {pop.left + 4, pop.top + 4 + i * kMenuItemH, pop.right - 4, pop.top + 4 + (i + 1) * kMenuItemH};
+            const bool hovered = PtInRect(&ir, hoverPt_) != 0, selected = idx == selIdx;
+            const RectF q = toF(ir);
+            if (hovered) p.round(q, 3, raised2());
+            if (selected) p.disc(q.X + 11, q.Y + 0.5f * q.Height, 3.5f, amber());
+            p.text(RectF(q.X + 24, q.Y, q.Width - 32, q.Height), items[static_cast<size_t>(idx)], Type::Label, hovered || selected ? ink() : soft());
         }
-    }
-
-    static void drawRoundedRect(HDC hdc, RECT r, COLORREF fill, COLORREF border, int rad = 6) {
-        HBRUSH br = CreateSolidBrush(fill);
-        HPEN pen = CreatePen(PS_SOLID, 1, border);
-        HGDIOBJ oldB = SelectObject(hdc, br);
-        HGDIOBJ oldP = SelectObject(hdc, pen);
-        RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
-        SelectObject(hdc, oldB);
-        SelectObject(hdc, oldP);
-        DeleteObject(br);
-        DeleteObject(pen);
-    }
-
-    static void drawTextW(HDC hdc, RECT r, const std::wstring& txt, COLORREF col, UINT fmt) {
-        SetTextColor(hdc, col);
-        SetBkMode(hdc, TRANSPARENT);
-        DrawTextW(hdc, txt.c_str(), static_cast<int>(txt.size()), &r, fmt);
-    }
-
-    static void drawDropdownBox(HDC hdc, RECT r, const std::wstring& label, bool active, HFONT font) {
-        drawRoundedRect(hdc, r,
-                        active ? RGB(42, 49, 62) : RGB(36, 41, 51),
-                        active ? RGB(100, 175, 255) : RGB(68, 76, 92), 5);
-        SelectObject(hdc, font);
-        RECT tr = {r.left + 12, r.top, r.right - 28, r.bottom};
-        drawTextW(hdc, tr, label, RGB(236, 240, 248), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        RECT ar = {r.right - 24, r.top, r.right - 6, r.bottom};
-        drawTextW(hdc, ar, active ? L"\u25B4" : L"\u25BE", RGB(165, 176, 196), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    static void drawButton(HDC hdc, RECT r, const std::wstring& label,
-                           COLORREF fill, COLORREF border, COLORREF textCol, HFONT font) {
-        drawRoundedRect(hdc, r, fill, border, 5);
-        SelectObject(hdc, font);
-        drawTextW(hdc, r, label, textCol, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 };
 

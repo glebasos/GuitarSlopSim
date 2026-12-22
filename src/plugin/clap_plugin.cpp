@@ -3,6 +3,8 @@
 #include "core/guitar_preset.h"
 #include "core/performance_layer.h"
 #include "core/triple_buffer.h"
+#include "plugin_gui.h"
+#include "plugin_params.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,104 +18,8 @@
 
 namespace {
 
-// Parameter ids are stable: never renumber (saved projects and automation refer to them).
-enum ParamId : clap_id {
-    kParamInstrument = 0,
-    kParamPluckStyle = 1,
-    kParamPickPos    = 2,
-    kParamPickupSel  = 3,
-    kParamElecVol    = 4,
-    kParamElecTone   = 5,
-    kParamPalmMute   = 6,
-    kParamGainDb     = 7,
-    // --- expressive techniques (v0.2) ---
-    kParamPlayMode   = 8,
-    kParamPalmDistMm = 9,
-    kParamHarmonicQ  = 10,
-    kParamHarmOffMm  = 11,
-    kParamSlideMs    = 12,
-    kParamSqueak     = 13,
-    kParamTremolo    = 14,
-    kParamFbRadius   = 15,
-    kParamWheelMode  = 16,
-    kParamVibRateHz  = 17,
-    // --- 3D mics, electronics & structural physics (v0.3) ---
-    kParamMicPreset     = 18,
-    kParamHBridge       = 19,
-    kParamTrebleBleed   = 20,
-    kParamAmpLoad       = 21,
-    kParamCableCapPf    = 22,
-    kParamPoleOffsetMm  = 23,
-    kParamNeckDeadSpots = 24,
-    // --- setup ---
-    kParamAction        = 25,
-    // v0.5: string layouts, strum mode and the acoustic body output (appended: ids are stable)
-    kParamFretless      = 26,
-    kParamBodyOutput    = 27,
-    kParamStrumMs       = 28,
-    kParamStrumAlt      = 29,
-    kParamStrumKey      = 30,
-    // v0.6: line out / amp / room (OutputStage) and stroke spread
-    kParamElecOutput    = 31,
-    kParamLineTrim      = 32,
-    kParamAmpGain       = 33,
-    kParamAmpBass       = 34,
-    kParamAmpMid        = 35,
-    kParamAmpTreble     = 36,
-    kParamRoom          = 37,
-    kParamHumanize      = 38,
-    kParamTouch         = 39,
-    kNumParams          = 40
-};
-constexpr int kNumLegacyParams = 8; // v0.1 state blob: 8 raw doubles, no header
+using namespace pg::plugin;
 
-struct ParamDef {
-    const char* name;
-    double minV, maxV, defV;
-    bool stepped;
-};
-constexpr ParamDef kParamDefs[kNumParams] = {
-    {"Instrument",            0.0,  static_cast<double>(pg::kNumInstruments - 1), 0.0, true},
-    {"Pluck Style",           0.0,   5.0,  1.0,  true},
-    {"Pick Position",         0.15,  0.95, 0.82, false},
-    {"Pickup Selector",       0.0,   4.0,  4.0,  true},
-    {"Electric Volume",       0.0,   1.0,  1.0,  false},
-    {"Electric Tone",         0.0,   1.0,  0.88, false},
-    {"Palm Mute",             0.0,   1.0,  0.0,  false},
-    {"Output Gain (dB)",    -18.0,  18.0,  0.0,  false},
-    {"Play Mode",             0.0,  static_cast<double>(pg::kNumPlayModes - 1), 0.0, true},
-    {"Palm Distance (mm)",   10.0,  45.0, 18.0,  false},
-    {"Harmonic Number",       2.0,   7.0,  3.0,  true},
-    {"Harmonic Offset (mm)", -3.0,   3.0,  0.0,  false},
-    {"Slide Time (ms)",      20.0, 600.0, 120.0, false},
-    {"Finger Squeak",         0.0,   1.0,  0.5,  false},
-    {"Tremolo Bridge",        0.0,   2.0,  0.0,  true},
-    {"Fretboard Radius",      0.0,   4.0,  0.0,  true},
-    {"Pitch Wheel",           0.0,   2.0,  0.0,  true},
-    {"Vibrato Rate (Hz)",     3.0,   9.0,  5.5,  false},
-    {"3D Mic Preset",         0.0,   static_cast<double>(pg::kNumVirtualMicPresets - 1), 0.0, true},
-    {"H-Bridge Coupling",     0.0,   1.0,  0.0,  true},
-    {"Treble Bleed (pF)",     0.0, 1500.0, 0.0,  false},
-    {"Amp Input Load",        0.0,   1.0,  0.0,  true},
-    {"Cable Cap (pF)",       50.0, 1500.0, 450.0, false},
-    {"Pole Offset (mm)",     -2.0,   2.0,  0.0,  false},
-    {"Neck Dead Spots",       0.0,   1.0,  1.0,  true},
-    {"Action",                pg::GuitarEngine::kMinActionScale, pg::GuitarEngine::kMaxActionScale, 1.0, false},
-    {"Fretless",              0.0,   1.0,  0.0,  true},
-    {"Body Output",           0.0,   1.0,  0.0,  true},
-    {"Strum Speed (ms)",      2.0, 120.0, 22.0,  false},
-    {"Strum Alternate",       0.0,   1.0,  1.0,  true},
-    {"Strum Trigger Key",    36.0, 108.0, 84.0,  true},
-    {"Electric Output",       0.0,   1.0,  0.0,  true},   // in a DAW the amp sim comes after us
-    {"Line Out Trim (dB)",  pg::OutputStage::kMinTrimDb, pg::OutputStage::kMaxTrimDb, 0.0, false},
-    {"Amp Gain",              0.0,   1.0,  0.30, false},
-    {"Amp Bass",              0.0,   1.0,  0.5,  false},
-    {"Amp Mid",               0.0,   1.0,  0.5,  false},
-    {"Amp Treble",            0.0,   1.0,  0.5,  false},
-    {"Room",                  0.0,   1.0,  0.25, false},
-    {"Humanize",              0.0,   1.0,  0.4,  false},
-    {"Touch",                 0.0,   1.0,  0.5,  false},   // soft .. firm picking attack
-};
 constexpr double kRadiusM[5] = {0.0 /* instrument */, 0.1842, 0.2413, 0.3048, 0.4064};
 
 constexpr uint32_t kStateMagic = 0x31534750; // "PGS1"
@@ -123,7 +29,29 @@ constexpr size_t kMaxIrPath = 4096;
 
 int roundIdx(double v, int lo, int hi) { return std::clamp(static_cast<int>(std::llround(v)), lo, hi); }
 
-struct PluginInstance {
+// Wait-free queue between one producer and one consumer thread; push() fails when it is full
+template <class T, uint32_t N>
+class SpscQueue {
+public:
+    bool push(const T& v) {
+        const uint32_t h = head_.load(std::memory_order_relaxed);
+        if (h - tail_.load(std::memory_order_acquire) >= N) return false;
+        q_[h % N] = v;
+        head_.store(h + 1, std::memory_order_release);
+        return true;
+    }
+    const T* peek() const {
+        const uint32_t t = tail_.load(std::memory_order_relaxed);
+        return t == head_.load(std::memory_order_acquire) ? nullptr : &q_[t % N];
+    }
+    void pop() { tail_.store(tail_.load(std::memory_order_relaxed) + 1, std::memory_order_release); }
+
+private:
+    T q_[N]{};
+    std::atomic<uint32_t> head_{0}, tail_{0};
+};
+
+struct PluginInstance final : GuiLink {
     clap_plugin_t plugin{};
     const clap_host_t* host = nullptr;
 
@@ -162,6 +90,133 @@ struct PluginInstance {
     pg::GuitarEngine engine;
     pg::PerformanceLayer perf;
     pg::OutputStage output;
+
+    // ---- the window (main thread) and what it exchanges with the audio thread
+    std::unique_ptr<PluginGui> gui;
+    std::string setup;                        // name of the loaded setup file, empty = none
+    struct HostEdit { uint16_t type; clap_id id; double value; }; // gesture begin / value / end, for the host
+    struct Pluck { int course, fret; double vel; };               // vel < 0 = release
+    SpscQueue<HostEdit, 1024> hostEdits;
+    SpscQueue<Pluck, 64> plucks;
+    std::atomic<bool> guiOpen{false};
+    pg::TripleBuffer<GuiVis> visTb;
+    uint32_t visCountdown = 0;                // audio thread
+    std::atomic<float> pkL{0.0f}, pkR{0.0f}, pkDi{0.0f};
+
+    template <class T> const T* hostExt(const char* id) const {
+        return host && host->get_extension ? static_cast<const T*>(host->get_extension(host, id)) : nullptr;
+    }
+    void hostEdit(uint16_t type, int id, double v) {
+        hostEdits.push({type, static_cast<clap_id>(id), v});
+        if (const auto* hp = hostExt<clap_host_params_t>(CLAP_EXT_PARAMS); hp && hp->request_flush) hp->request_flush(host);
+    }
+    // Everything changed at once (a setup file): the host re-reads all values
+    void tellHostAll() {
+        if (const auto* hp = hostExt<clap_host_params_t>(CLAP_EXT_PARAMS); hp && hp->rescan) hp->rescan(host, CLAP_PARAM_RESCAN_VALUES);
+        if (const auto* hs = hostExt<clap_host_state_t>(CLAP_EXT_STATE); hs && hs->mark_dirty) hs->mark_dirty(host);
+    }
+    pg::InstrumentType instrument() const { return static_cast<pg::InstrumentType>(roundIdx(p(kParamInstrument), 0, pg::kNumInstruments - 1)); }
+
+    double param(int id) const override { return p(id); }
+    void beginEdit(int id) override { hostEdit(CLAP_EVENT_PARAM_GESTURE_BEGIN, id, 0.0); }
+    void endEdit(int id) override { hostEdit(CLAP_EVENT_PARAM_GESTURE_END, id, 0.0); }
+    void setParam(int id, double v) override {
+        // a setup file describes one guitar: choosing another starts from that one's own strings
+        if (id == kParamInstrument && roundIdx(v, 0, pg::kNumInstruments - 1) != static_cast<int>(instrument())) {
+            setup.clear();
+            publishBuild({});
+        }
+        params[id].store(v);
+        hostEdit(CLAP_EVENT_PARAM_VALUE, id, v);
+    }
+    std::string paramText(int id, double v) const override;
+    void pluck(int course, int fret, double vel) override { plucks.push({course, fret, vel}); }
+    void releaseString(int course) override { plucks.push({course, 0, -1.0}); }
+    int openNote(int course) const override {
+        const pg::InstrumentType t = instrument();
+        if (openNotesFor != static_cast<int>(t) || openNotesTuning != buildMain.tuning) {
+            const pg::StringLayout lay = pg::buildStringLayout(t, buildMain.b, &buildMain.tuning);
+            for (int c = 0; c < pg::kMaxStrings; ++c) openNotes[c] = c < lay.numCourses ? lay.strings[lay.course[c][0]].midiNoteOpen : 0;
+            openNotesFor = static_cast<int>(t);
+            openNotesTuning = buildMain.tuning;
+        }
+        return openNotes[std::clamp(course, 0, pg::kMaxStrings - 1)];
+    }
+    mutable int openNotesFor = -1;
+    mutable std::array<int, pg::kMaxStrings> openNotesTuning{}, openNotes{};
+    bool loadSetup(const std::string& path, std::string& err) override;
+    bool saveSetup(const std::string& path, std::string& err) override;
+    std::string setupName() const override { return setup; }
+    bool loadIr(const std::string& path, std::string& err) override;
+    void clearIr() override {
+        irPath.clear();
+        engine.bodyIrSlot().clear();
+        tellHostAll();
+    }
+    std::string irName() const override {
+        auto& slot = const_cast<PluginInstance*>(this)->engine.bodyIrSlot();
+        return slot.hasIr() ? slot.name() : std::string();
+    }
+    const GuiVis& vis(bool& fresh) override { fresh = visTb.acquire(); return visTb.front(); }
+    void takePeaks(double& l, double& r, double& di) override {
+        l = pkL.exchange(0.0f, std::memory_order_relaxed);
+        r = pkR.exchange(0.0f, std::memory_order_relaxed);
+        di = pkDi.exchange(0.0f, std::memory_order_relaxed);
+    }
+
+    // Audio thread, start of a block: strings clicked in the window
+    void playPlucks() {
+        while (const Pluck* k = plucks.peek()) {
+            const Pluck q = *k;
+            plucks.pop();
+            if (q.vel >= 0.0) perf.playAt(engine, q.course, q.fret, q.vel);
+            else if (const int key = perf.stringNote(q.course); key >= 0) perf.noteOff(engine, key, std::max(0, perf.stringChannel(q.course)));
+        }
+    }
+    // Audio thread, end of a block, only while the window is open. No allocation.
+    void publishVis(uint32_t frames) {
+        if (visCountdown > frames) { visCountdown -= frames; return; }
+        visCountdown = static_cast<uint32_t>(sampleRate / 60.0);
+        GuiVis& v = visTb.back();
+        const uint64_t frame = ++visFrame;
+        engine.captureVis(v.strings);
+        vibration.update(engine, 1.0 / 60.0);
+        v.strings.frame = frame; // the three slots count separately
+        for (int c = 0; c < pg::kMaxStrings; ++c) {
+            v.energy[c] = vibration.course(engine, c);
+        }
+        visTb.publish();
+    }
+    uint64_t visFrame = 0;
+    pg::VibrationMeter vibration;
+
+    // Edits made in the window, as the host expects to hear of them
+    void pushEdits(const clap_output_events_t* out) {
+        if (!out) return;
+        while (const HostEdit* e = hostEdits.peek()) {
+            bool ok;
+            if (e->type == CLAP_EVENT_PARAM_VALUE) {
+                const clap_event_param_value_t ev = valueEvent(e->id, e->value);
+                ok = out->try_push(out, &ev.header);
+            } else {
+                clap_event_param_gesture_t ev{};
+                ev.header = {sizeof(ev), 0, CLAP_CORE_EVENT_SPACE_ID, e->type, 0};
+                ev.param_id = e->id;
+                ok = out->try_push(out, &ev.header);
+            }
+            if (!ok) return; // the host's queue is full: the rest goes next time
+            hostEdits.pop();
+        }
+    }
+    static clap_event_param_value_t valueEvent(clap_id id, double v) {
+        clap_event_param_value_t ev{};
+        ev.header = {sizeof(ev), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
+        ev.param_id = id;
+        ev.note_id = -1;
+        ev.port_index = ev.channel = ev.key = -1;
+        ev.value = v;
+        return ev;
+    }
 
     PluginInstance() {
         for (int i = 0; i < kNumParams; ++i) { params[i].store(kParamDefs[i].defV); applied[i] = -1e9; }
@@ -345,17 +400,7 @@ struct PluginInstance {
     void pushModeNotify(const clap_output_events_t* out) {
         if (!notifyPlayMode || !out) return;
         notifyPlayMode = false;
-        clap_event_param_value_t ev{};
-        ev.header.size = sizeof(ev);
-        ev.header.time = 0;
-        ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-        ev.header.type = CLAP_EVENT_PARAM_VALUE;
-        ev.param_id = kParamPlayMode;
-        ev.note_id = -1;
-        ev.port_index = -1;
-        ev.channel = -1;
-        ev.key = -1;
-        ev.value = p(kParamPlayMode);
+        const clap_event_param_value_t ev = valueEvent(kParamPlayMode, p(kParamPlayMode));
         out->try_push(out, &ev.header);
     }
 };
@@ -526,6 +571,7 @@ static void CLAP_ABI paramsFlush(const clap_plugin_t* p, const clap_input_events
         for (uint32_t i = 0; i < n; ++i) inst->handleEvent(in->get(in, i));
     }
     inst->pushModeNotify(out);
+    inst->pushEdits(out);
 }
 
 static const clap_plugin_params_t kParamsExt = {
@@ -548,6 +594,7 @@ static bool CLAP_ABI stateSave(const clap_plugin_t* p, const clap_ostream_t* str
     bp.instrument = static_cast<pg::InstrumentType>(roundIdx(inst->params[kParamInstrument].load(), 0, pg::kNumInstruments - 1));
     bp.build = inst->buildMain.b;
     bp.tuning = inst->buildMain.tuning;
+    if (!inst->setup.empty()) bp.name = inst->setup;
     const std::string bj = pg::presetToJson(bp);
     const uint32_t nJson = static_cast<uint32_t>(std::min(bj.size(), kMaxBuildJson));
     std::vector<uint8_t> buf(12 + 8 * kNumParams + 4 + nPath + 4 + nJson);
@@ -629,9 +676,14 @@ static bool CLAP_ABI stateLoad(const clap_plugin_t* p, const clap_istream_t* str
     // state load runs on the main thread: (re)load the user's IR here. A missing file just leaves
     // the slot empty (Body Output = Piezo + IR then falls back to modal radiation).
     PluginInstance::Build bd{};
+    inst->setup.clear();
     if (hasBuildField) {
         pg::GuitarPreset bp;
-        if (pg::presetFromJson(buildJson, bp)) { bd.b = bp.build; bd.tuning = bp.tuning; }
+        if (pg::presetFromJson(buildJson, bp)) {
+            bd.b = bp.build;
+            bd.tuning = bp.tuning;
+            if (bp.name != pg::GuitarPreset{}.name) inst->setup = bp.name;
+        }
     }
     inst->publishBuild(bd);
     if (hasIrField) {
@@ -709,11 +761,64 @@ static bool applyPresetToPlugin(PluginInstance* inst, const pg::GuitarPreset& pr
     bd.b = pr.build;
     bd.tuning = pr.tuning;
     inst->publishBuild(bd);
+    inst->setup = pr.name;
     inst->irPath = pr.irPath;
     pg::BodyIrSlot& slot = inst->engine.bodyIrSlot();
     if (pr.irPath.empty()) slot.clear();
     else if (!slot.loadWav(pr.irPath, inst->sampleRate)) slot.clear();
     return true;
+}
+
+// The other way round: everything the plugin knows, as a preset file the app can open
+static pg::GuitarPreset presetFromPlugin(const PluginInstance* inst) {
+    auto v = [&](int id) { return inst->p(id); };
+    auto n = [&](int id) { return static_cast<int>(std::llround(inst->p(id))); };
+    pg::GuitarPreset pr;
+    pr.instrument = inst->instrument();
+    pr.tuning = inst->buildMain.tuning;
+    pr.build = inst->buildMain.b;
+    pr.irPath = inst->irPath;
+    pr.pluckStyle = n(kParamPluckStyle);
+    pr.pickPosition = v(kParamPickPos);
+    pr.pickupSelector = n(kParamPickupSel);
+    pr.elecVolume = v(kParamElecVol);
+    pr.elecTone = v(kParamElecTone);
+    pr.palmMute = v(kParamPalmMute);
+    pr.outputGainDb = v(kParamGainDb);
+    pr.playMode = n(kParamPlayMode);
+    pr.palmDistanceMm = v(kParamPalmDistMm);
+    pr.harmonicNumber = n(kParamHarmonicQ);
+    pr.harmonicOffsetMm = v(kParamHarmOffMm);
+    pr.slideMs = v(kParamSlideMs);
+    pr.squeak = v(kParamSqueak);
+    pr.tremolo = n(kParamTremolo);
+    pr.fretboardRadiusM = kRadiusM[roundIdx(v(kParamFbRadius), 0, 4)];
+    pr.pitchWheel = n(kParamWheelMode);
+    pr.vibratoRateHz = v(kParamVibRateHz);
+    pr.micPreset = n(kParamMicPreset);
+    pr.hBridge = n(kParamHBridge) != 0;
+    pr.trebleBleedPf = v(kParamTrebleBleed);
+    pr.ampInputOhms = n(kParamAmpLoad) ? 68.0e3 : 1.0e6;
+    pr.cableCapPf = v(kParamCableCapPf);
+    pr.poleOffsetMm = v(kParamPoleOffsetMm);
+    pr.neckDeadSpots = n(kParamNeckDeadSpots) != 0;
+    pr.actionScale = v(kParamAction);
+    pr.fretless = n(kParamFretless) != 0;
+    pr.bodyOutput = n(kParamBodyOutput);
+    pr.strumMs = v(kParamStrumMs);
+    pr.strumAlternate = n(kParamStrumAlt) != 0;
+    pr.strumTriggerKey = n(kParamStrumKey);
+    pr.hasOutput = true;
+    pr.electricOutput = n(kParamElecOutput);
+    pr.lineTrimDb = v(kParamLineTrim);
+    pr.ampGain = v(kParamAmpGain);
+    pr.ampBass = v(kParamAmpBass);
+    pr.ampMid = v(kParamAmpMid);
+    pr.ampTreble = v(kParamAmpTreble);
+    pr.room = v(kParamRoom);
+    pr.humanize = v(kParamHumanize);
+    pr.touch = v(kParamTouch);
+    return pr;
 }
 
 static bool CLAP_ABI presetFromLocation(const clap_plugin_t* p, uint32_t kind, const char* location, const char*) {
@@ -725,6 +830,100 @@ static bool CLAP_ABI presetFromLocation(const clap_plugin_t* p, uint32_t kind, c
 
 static const clap_plugin_preset_load_t kPresetLoadExt = {presetFromLocation};
 
+// ---- What the window asks for ----
+std::string PluginInstance::paramText(int id, double v) const {
+    char t[128] = "";
+    paramsValueToText(&plugin, static_cast<clap_id>(id), v, t, sizeof(t));
+    return t;
+}
+bool PluginInstance::loadSetup(const std::string& path, std::string& err) {
+    pg::GuitarPreset pr;
+    if (!pg::loadPresetFile(path, pr, &err)) return false;
+    applyPresetToPlugin(this, pr);
+    tellHostAll();
+    return true;
+}
+bool PluginInstance::saveSetup(const std::string& path, std::string& err) {
+    pg::GuitarPreset pr = presetFromPlugin(this);
+    const size_t a = path.find_last_of("\\/"), b = path.find_last_of('.');
+    const size_t from = a == std::string::npos ? 0 : a + 1;
+    pr.name = path.substr(from, b != std::string::npos && b > from ? b - from : std::string::npos);
+    if (!pg::savePresetFile(path, pr, &err)) return false;
+    setup = pr.name;
+    return true;
+}
+bool PluginInstance::loadIr(const std::string& path, std::string& err) {
+    if (!engine.bodyIrSlot().loadWav(path, sampleRate, {}, &err)) return false;
+    irPath = path;
+    tellHostAll();
+    return true;
+}
+
+// ---- GUI Extension: the plugin's window, embedded in the host's (Windows) ----
+static PluginInstance* instOf(const clap_plugin_t* p) { return static_cast<PluginInstance*>(p->plugin_data); }
+
+static bool CLAP_ABI guiIsApiSupported(const clap_plugin_t*, const char* api, bool floating) {
+    return !floating && api && std::strcmp(api, CLAP_WINDOW_API_WIN32) == 0;
+}
+static bool CLAP_ABI guiPreferredApi(const clap_plugin_t*, const char** api, bool* floating) {
+    *api = CLAP_WINDOW_API_WIN32;
+    *floating = false;
+    return true;
+}
+static bool CLAP_ABI guiCreate(const clap_plugin_t* p, const char* api, bool floating) {
+    if (!guiIsApiSupported(p, api, floating)) return false;
+    if (!instOf(p)->gui) instOf(p)->gui = std::make_unique<PluginGui>(*instOf(p));
+    return true;
+}
+static void CLAP_ABI guiDestroy(const clap_plugin_t* p) {
+    instOf(p)->guiOpen.store(false);
+    instOf(p)->gui.reset();
+}
+static bool CLAP_ABI guiSetScale(const clap_plugin_t* p, double scale) {
+    if (!instOf(p)->gui || !(scale > 0.0)) return false;
+    instOf(p)->gui->setScale(scale);
+    return true;
+}
+static bool CLAP_ABI guiGetSize(const clap_plugin_t* p, uint32_t* w, uint32_t* h) {
+    if (!instOf(p)->gui) return false;
+    instOf(p)->gui->size(*w, *h);
+    return true;
+}
+static bool CLAP_ABI guiCanResize(const clap_plugin_t*) { return true; }
+static bool CLAP_ABI guiResizeHints(const clap_plugin_t*, clap_gui_resize_hints_t* h) {
+    *h = {true, true, true, PluginGui::kBaseW, PluginGui::kBaseH};
+    return true;
+}
+static bool CLAP_ABI guiAdjustSize(const clap_plugin_t*, uint32_t* w, uint32_t* h) {
+    PluginGui::adjustSize(*w, *h);
+    return true;
+}
+static bool CLAP_ABI guiSetSize(const clap_plugin_t* p, uint32_t w, uint32_t h) {
+    if (!instOf(p)->gui) return false;
+    instOf(p)->gui->setSize(w, h);
+    return true;
+}
+static bool CLAP_ABI guiSetParent(const clap_plugin_t* p, const clap_window_t* win) {
+    if (!instOf(p)->gui || !win || !guiIsApiSupported(p, win->api, false) || !instOf(p)->gui->setParent(win->win32)) return false;
+    instOf(p)->guiOpen.store(true);
+    return true;
+}
+static bool CLAP_ABI guiSetTransient(const clap_plugin_t*, const clap_window_t*) { return false; }
+static void CLAP_ABI guiSuggestTitle(const clap_plugin_t*, const char*) {}
+static bool CLAP_ABI guiShow(const clap_plugin_t* p) {
+    if (!instOf(p)->gui) return false;
+    instOf(p)->gui->show(true);
+    return true;
+}
+static bool CLAP_ABI guiHide(const clap_plugin_t* p) {
+    if (!instOf(p)->gui) return false;
+    instOf(p)->gui->show(false);
+    return true;
+}
+static const clap_plugin_gui_t kGuiExt = {
+    guiIsApiSupported, guiPreferredApi, guiCreate, guiDestroy, guiSetScale, guiGetSize, guiCanResize, guiResizeHints,
+    guiAdjustSize, guiSetSize, guiSetParent, guiSetTransient, guiSuggestTitle, guiShow, guiHide};
+
 // ---- VST3 hints (read by clap-wrapper only) ----
 static uint32_t CLAP_ABI vst3MidiChannels(const clap_plugin_t*, uint32_t) { return 16; } // MPE uses all of them
 static uint32_t CLAP_ABI vst3NoteExpressions(const clap_plugin_t*) {
@@ -735,6 +934,7 @@ static const clap_plugin_as_vst3_t kAsVst3Ext = {vst3MidiChannels, vst3NoteExpre
 // ---- Core Plugin Lifecycle ----
 static bool CLAP_ABI pluginInit(const clap_plugin_t*) { return true; }
 static void CLAP_ABI pluginDestroy(const clap_plugin_t* p) {
+    guiDestroy(p); // a host may forget to
     delete static_cast<PluginInstance*>(p->plugin_data);
 }
 static bool CLAP_ABI pluginActivate(const clap_plugin_t* p, double sampleRate, uint32_t, uint32_t) {
@@ -778,6 +978,8 @@ static clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* p, const 
     uint32_t evIdx = 0;
 
     inst->syncParamsToEngine();
+    inst->playPlucks();
+    float pkL = 0.0f, pkR = 0.0f, pkDi = 0.0f;
 
     for (uint32_t f = 0; f < nFrames; ++f) {
         while (evIdx < nEv) {
@@ -801,12 +1003,23 @@ static clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* p, const 
         inst->output.process(inst->engine, l, r, sL, sR);
         outL[f] = static_cast<float>(std::isfinite(sL) ? sL : 0.0);
         if (outR != outL) outR[f] = static_cast<float>(std::isfinite(sR) ? sR : 0.0);
+        const float d = static_cast<float>(std::isfinite(inst->output.di()) ? inst->output.di() : 0.0);
+        pkL = std::max(pkL, std::abs(outL[f]));
+        pkR = std::max(pkR, std::abs(outR[f]));
+        pkDi = std::max(pkDi, std::abs(d));
         if (diPort) {
-            const float d = static_cast<float>(std::isfinite(inst->output.di()) ? inst->output.di() : 0.0);
             for (uint32_t c = 0; c < diPort->channel_count; ++c) diPort->data32[c][f] = d;
         }
     }
     inst->pushModeNotify(proc->out_events);
+    inst->pushEdits(proc->out_events);
+    if (inst->guiOpen.load(std::memory_order_relaxed)) {
+        inst->publishVis(nFrames);
+        auto raise = [](std::atomic<float>& a, float v) { if (v > a.load(std::memory_order_relaxed)) a.store(v, std::memory_order_relaxed); };
+        raise(inst->pkL, pkL);
+        raise(inst->pkR, pkR);
+        raise(inst->pkDi, pkDi);
+    }
 
     return CLAP_PROCESS_CONTINUE;
 }
@@ -817,6 +1030,7 @@ static const void* CLAP_ABI pluginGetExtension(const clap_plugin_t*, const char*
     if (std::strcmp(id, CLAP_EXT_PARAMS) == 0)      return &kParamsExt;
     if (std::strcmp(id, CLAP_EXT_STATE) == 0)       return &kStateExt;
     if (std::strcmp(id, CLAP_EXT_PRESET_LOAD) == 0) return &kPresetLoadExt;
+    if (std::strcmp(id, CLAP_EXT_GUI) == 0)         return &kGuiExt;
     if (std::strcmp(id, CLAP_PLUGIN_AS_VST3) == 0)  return &kAsVst3Ext;
     return nullptr;
 }

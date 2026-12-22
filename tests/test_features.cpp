@@ -526,6 +526,36 @@ static void testStringVis() {
     for (int c = 0; c < 6; ++c)
         for (int j = 0; j < eng->courseSize(c); ++j) mapOk &= snap->courseOf[eng->courseString(c, j)] == c;
     check(mapOk, "F4d 12-string snapshot maps each physical string to its course");
+    // F4e: G then C (x32010): the low E is muted, still bent at fret 3, and must not be shown as ringing
+    bool cleared = true, rang = true, atOnce = true;
+    double worst = 0.0;
+    for (InstrumentType t : {InstrumentType::ClassicalSpruce, InstrumentType::AcousticDreadnought, InstrumentType::ElectricStrat}) {
+        eng->init(t, fs);
+        PerformanceLayer perf;
+        perf.init(fs);
+        VibrationMeter meter;
+        auto run = [&](double sec) {
+            for (int i = 0; i < static_cast<int>(sec * fs); ++i) {
+                double l = 0.0, r = 0.0;
+                perf.tick(*eng);
+                eng->stepHostSample(l, r);
+                if (i % 800 == 0) meter.update(*eng, 800.0 / fs);
+            }
+        };
+        perf.strumCourses(*eng, {3, 2, 0, 0, 0, 3}, true, 28.0, 0.65, PluckStyle::MediumPick);
+        run(0.8);
+        rang &= meter.course(*eng, 0) > VibrationMeter::kRinging;
+        perf.strumCourses(*eng, {-1, 3, 2, 0, 1, 0}, true, 28.0, 0.65, PluckStyle::MediumPick);
+        run(0.02);
+        eng->captureVis(*snap);
+        for (int c = 0; c < 6; ++c) atOnce &= snap->str[eng->courseString(c, 0)].muted == (c == 0);
+        run(0.98);
+        worst = std::max(worst, meter.course(*eng, 0));
+        cleared &= meter.course(*eng, 0) < VibrationMeter::kRinging;
+        for (int c = 1; c < 6; ++c) rang &= meter.course(*eng, c) > VibrationMeter::kRinging;
+    }
+    check(atOnce, "F4f the snapshot tells within 20 ms which string the chord leaves out");
+    check(rang && cleared, "F4e a string muted by the next chord stops counting as ringing", "muted string " + std::to_string(worst * 1e6) + " uJ");
 }
 
 // ---- F5: JSON presets / Guitar Builder (roadmap 2.4) -----------------------------------------

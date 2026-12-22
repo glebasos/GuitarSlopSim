@@ -816,6 +816,7 @@ public:
             const bool modal = (solver_ == StringSolverType::ModalSav);
             o.modal = modal;
             o.speakingFret = physArt(s).speakingFret();
+            o.muted = physArt(s).leftHandMuteTarget() > 0.5;
             if (modal) {
                 const ModalSavString& m = modalStrings_[s];
                 o.setGeometry(m.params());

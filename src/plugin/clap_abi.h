@@ -121,6 +121,11 @@ typedef struct clap_event_note_expression {
     double value;
 } clap_event_note_expression_t;
 
+typedef struct clap_event_param_gesture {
+    clap_event_header_t header;
+    clap_id param_id;
+} clap_event_param_gesture_t;
+
 typedef struct clap_event_param_value {
     clap_event_header_t header;
     clap_id param_id;
@@ -275,7 +280,19 @@ typedef struct clap_plugin_params {
                            const clap_output_events_t *out);
 } clap_plugin_params_t;
 
+// Host side of clap.params
+enum { CLAP_PARAM_RESCAN_VALUES = 1 << 0 };
+typedef struct clap_host_params {
+    void (CLAP_ABI *rescan)(const clap_host_t *host, uint32_t flags);                  // main thread
+    void (CLAP_ABI *clear)(const clap_host_t *host, clap_id param_id, uint32_t flags); // main thread
+    void (CLAP_ABI *request_flush)(const clap_host_t *host);                           // not the audio thread
+} clap_host_params_t;
+
 #define CLAP_EXT_STATE "clap.state"
+
+typedef struct clap_host_state {
+    void (CLAP_ABI *mark_dirty)(const clap_host_t *host); // main thread
+} clap_host_state_t;
 
 typedef struct clap_istream {
     void *ctx;
@@ -291,6 +308,46 @@ typedef struct clap_plugin_state {
     bool (CLAP_ABI *save)(const clap_plugin_t *plugin, const clap_ostream_t *stream);
     bool (CLAP_ABI *load)(const clap_plugin_t *plugin, const clap_istream_t *stream);
 } clap_plugin_state_t;
+
+// clap.gui: the plugin's window (main thread; sizes are physical pixels with the win32 API)
+#define CLAP_EXT_GUI "clap.gui"
+#define CLAP_WINDOW_API_WIN32 "win32"
+
+typedef struct clap_window {
+    const char *api;
+    union {
+        void *cocoa;
+        unsigned long x11;
+        void *win32; // HWND
+        void *ptr;
+    };
+} clap_window_t;
+
+typedef struct clap_gui_resize_hints {
+    bool can_resize_horizontally;
+    bool can_resize_vertically;
+    bool preserve_aspect_ratio;
+    uint32_t aspect_ratio_width;
+    uint32_t aspect_ratio_height;
+} clap_gui_resize_hints_t;
+
+typedef struct clap_plugin_gui {
+    bool (CLAP_ABI *is_api_supported)(const clap_plugin_t *plugin, const char *api, bool is_floating);
+    bool (CLAP_ABI *get_preferred_api)(const clap_plugin_t *plugin, const char **api, bool *is_floating);
+    bool (CLAP_ABI *create)(const clap_plugin_t *plugin, const char *api, bool is_floating);
+    void (CLAP_ABI *destroy)(const clap_plugin_t *plugin);
+    bool (CLAP_ABI *set_scale)(const clap_plugin_t *plugin, double scale);
+    bool (CLAP_ABI *get_size)(const clap_plugin_t *plugin, uint32_t *width, uint32_t *height);
+    bool (CLAP_ABI *can_resize)(const clap_plugin_t *plugin);
+    bool (CLAP_ABI *get_resize_hints)(const clap_plugin_t *plugin, clap_gui_resize_hints_t *hints);
+    bool (CLAP_ABI *adjust_size)(const clap_plugin_t *plugin, uint32_t *width, uint32_t *height);
+    bool (CLAP_ABI *set_size)(const clap_plugin_t *plugin, uint32_t width, uint32_t height);
+    bool (CLAP_ABI *set_parent)(const clap_plugin_t *plugin, const clap_window_t *window);
+    bool (CLAP_ABI *set_transient)(const clap_plugin_t *plugin, const clap_window_t *window);
+    void (CLAP_ABI *suggest_title)(const clap_plugin_t *plugin, const char *title);
+    bool (CLAP_ABI *show)(const clap_plugin_t *plugin);
+    bool (CLAP_ABI *hide)(const clap_plugin_t *plugin);
+} clap_plugin_gui_t;
 
 // clap.preset-load (CLAP 1.2): the host asks the plugin to load a preset (main thread)
 #define CLAP_EXT_PRESET_LOAD "clap.preset-load"

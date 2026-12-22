@@ -24,6 +24,7 @@ struct StringVisSnapshot {
         double u[2]{};           // saddle (bridge) displacement
         double y[2][kPts]{};     // FDTD: displacement at x = L * i / (kPts - 1)
         int speakingFret = 0;    // stopping fret (fretless: nearest position of the stop)
+        bool muted = false;      // let go or damped by the left hand (it may still be dying away)
         double energy = 0.0;
         // geometry for the side profile (plain values: StringParams itself holds a std::string,
         // which the audio thread must not copy)
@@ -75,5 +76,26 @@ struct StringVisSnapshot {
     Str str[kMaxStrings]{};
 };
 static_assert(std::is_trivially_copyable_v<StringVisSnapshot>, "the vis snapshot is copied by the audio thread");
+
+// How strongly each string is moving, for the display: its kinetic energy, held briefly because that
+// passes through zero twice a period. The total energy will not do: a string pressed to a fret keeps
+// some while it stands still, so a muted string would look as if it rang for ever. Audio thread.
+class VibrationMeter {
+public:
+    static constexpr double kRinging = 1.0e-7; // J; above this a string is shown as sounding (nylon trebles fall to 1e-6 within 2 s)
+    template <class Engine> void update(const Engine& engine, double dt) {
+        const double fall = std::exp(-dt / 0.08);
+        for (int s = 0; s < kMaxStrings; ++s) e_[s] = s < engine.numStrings() ? std::max(e_[s] * fall, engine.stringKineticEnergy(s)) : 0.0;
+    }
+    double string(int s) const { return e_[s]; }
+    template <class Engine> double course(const Engine& engine, int c) const {
+        double e = 0.0;
+        for (int j = 0; c < engine.numCourses() && j < engine.courseSize(c); ++j) e += e_[engine.courseString(c, j)];
+        return e;
+    }
+
+private:
+    double e_[kMaxStrings]{};
+};
 
 } // namespace pg

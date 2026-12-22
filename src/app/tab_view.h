@@ -4,11 +4,14 @@
 //   - Top transport & title bar (Open, Play/Pause, Stop, Follow, Song Title, Loop, Speed/Trainer, Zoom, 1/2-Page)
 //   - Upper white-paper multi-page score canvas with offscreen bitmap page caching + 60-240fps dynamic overlays
 //   - Click-drag / Shift-click / double-click bar selection for practice looping + progressive speed trainer
-//   - Bottom dark Global View (Track list + vibrant red measure-activity grid + loop selection + playhead + markers)
+//   - Bottom Global View (track list, grid of the bars that have notes, loop selection, position, markers)
+// Everything around the score uses the look shared with the rest of the app (ui/look.h): red is where the
+// playback is, amber is what you chose (loop, track, tools).
 
 #include "tab/tab_compiler.h"
 #include "tab/tab_model.h"
 #include "tab/tab_player.h"
+#include "ui/look.h"
 
 #include <algorithm>
 #include <array>
@@ -18,17 +21,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <objidl.h>
-namespace Gdiplus {
-using std::max;
-using std::min;
-}
-#include <gdiplus.h>
 
 namespace pg::ui {
 
@@ -45,9 +37,6 @@ struct TabViewFonts {
     std::unique_ptr<Gdiplus::Font> tech;
     std::unique_ptr<Gdiplus::Font> techItalic;
     std::unique_ptr<Gdiplus::Font> smallTech;
-    std::unique_ptr<Gdiplus::Font> uiBold;
-    std::unique_ptr<Gdiplus::Font> uiReg;
-    std::unique_ptr<Gdiplus::Font> uiTiny;
 
     float builtZoom = 0.0f;
 
@@ -67,18 +56,12 @@ struct TabViewFonts {
         tech       = std::make_unique<Gdiplus::Font>(L"Georgia",   9.5f * z, Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
         techItalic = std::make_unique<Gdiplus::Font>(L"Georgia",   9.5f * z, Gdiplus::FontStyleItalic,  Gdiplus::UnitPixel);
         smallTech  = std::make_unique<Gdiplus::Font>(L"Segoe UI",  8.5f * z, Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        if (!uiBold) {
-            uiBold = std::make_unique<Gdiplus::Font>(L"Segoe UI", 12.0f, Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-            uiReg  = std::make_unique<Gdiplus::Font>(L"Segoe UI", 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            uiTiny = std::make_unique<Gdiplus::Font>(L"Segoe UI", 10.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        }
     }
 
     void destroy() {
         pageTitle.reset(); pageSub.reset(); pageNum.reset(); marker.reset();
         barNum.reset(); timeSig.reset(); clef.reset(); fret.reset();
         fretGrace.reset(); tech.reset(); techItalic.reset(); smallTech.reset();
-        uiBold.reset(); uiReg.reset(); uiTiny.reset();
     }
 };
 
@@ -341,14 +324,14 @@ public:
         // Toolbar controls
         const int by0 = rToolbar.top + 6;
         const int by1 = rToolbar.bottom - 6;
-        int x = rToolbar.left + 12;
+        int x = rToolbar.left + 28;
         rBtnOpen   = {x, by0, x + 88, by1}; x += 94;
         rBtnPlay   = {x, by0, x + 68, by1}; x += 74;
         rBtnStop   = {x, by0, x + 52, by1}; x += 58;
         rBtnFollow = {x, by0, x + 64, by1};
 
-        int rx = rToolbar.right - 12;
-        rBtnLayout    = {rx - 62, by0, rx, by1}; rx -= 68;
+        int rx = rToolbar.right - 28;
+        rBtnLayout    = {rx - 78, by0, rx, by1}; rx -= 86;
         rBtnZoomIn    = {rx - 24, by0, rx, by1}; rx -= 26;
         rZoomLabel    = {rx - 42, by0, rx, by1}; rx -= 44;
         rBtnZoomOut   = {rx - 24, by0, rx, by1}; rx -= 32;
@@ -375,6 +358,7 @@ public:
     // Main paint entry point
     void paint(HDC hdc,
                RECT area,
+               const look::Fonts& looks,
                const pg::tab::Song* song,
                const pg::tab::CompiledTab* tab,
                const std::wstring& titleW,
@@ -395,6 +379,7 @@ public:
         ++frameCounter_;
 
         fonts_.ensure(zoom);
+        looks_ = &looks;
         updateLayoutRects(area);
         ensurePageLayout(tab, song);
 
@@ -606,6 +591,7 @@ public:
     }
 
     TabViewAction onMouseMove(int mx, int my, const pg::tab::Song* song, const pg::tab::CompiledTab* tab) {
+        mouse_ = {mx, my};
         if (speedMenuOpen) {
             hoverMenuIdx = hitTestSpeedMenuRow(mx, my);
             return {};
@@ -795,6 +781,8 @@ private:
     };
 
     TabViewFonts fonts_;
+    const look::Fonts* looks_ = nullptr; // set by paint()
+    POINT mouse_{-1, -1};
     std::vector<TrackRowInfo> tracks_;
 
     // Cached page layout & offscreen bitmaps
@@ -1212,8 +1200,7 @@ private:
         g.FillRectangle(&br, Gdiplus::Rect(r.left, r.top, r.right - r.left, r.bottom - r.top));
     }
 
-    static void fillRoundRect(Gdiplus::Graphics& g, RECT r, float rad,
-                              const Gdiplus::Color& fill, const Gdiplus::Color& border) {
+    static void fillRoundRect(Gdiplus::Graphics& g, RECT r, float rad, const Gdiplus::Color& fill) {
         const float x = static_cast<float>(r.left);
         const float y = static_cast<float>(r.top);
         const float w = static_cast<float>(r.right - r.left);
@@ -1226,9 +1213,7 @@ private:
         path.AddArc(x, y + h - d, d, d, 90, 90);
         path.CloseFigure();
         Gdiplus::SolidBrush br(fill);
-        Gdiplus::Pen pen(border, 1.0f);
         g.FillPath(&br, &path);
-        g.DrawPath(&pen, &path);
     }
 
     static void drawCenteredText(Gdiplus::Graphics& g, RECT r, const std::wstring& txt,
@@ -1244,17 +1229,25 @@ private:
         g.DrawString(txt.c_str(), -1, font, rf, &fmt, &br);
     }
 
-    static void drawLeftText(Gdiplus::Graphics& g, RECT r, const std::wstring& txt,
-                             Gdiplus::Font* font, const Gdiplus::Color& col) {
-        Gdiplus::StringFormat fmt;
-        fmt.SetAlignment(Gdiplus::StringAlignmentNear);
-        fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-        Gdiplus::SolidBrush br(col);
-        Gdiplus::RectF rf(static_cast<float>(r.left), static_cast<float>(r.top),
-                          static_cast<float>(r.right - r.left), static_cast<float>(r.bottom - r.top));
-        g.DrawString(txt.c_str(), -1, font, rf, &fmt, &br);
+    // Text of the interface, written by GDI like everywhere else in the app; clip = keep inside this too
+    void uiText(Gdiplus::Graphics& g, RECT r, const std::wstring& s, look::Type t, const Gdiplus::Color& c, UINT align = DT_LEFT, const RECT* clip = nullptr) const {
+        const HFONT f = looks_->get(t, 1.0f);
+        HDC dc = g.GetHDC();
+        if (!dc) return;
+        const int saved = SaveDC(dc);
+        if (clip) IntersectClipRect(dc, clip->left, clip->top, clip->right, clip->bottom);
+        SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, look::ref(c));
+        DrawTextW(dc, s.c_str(), static_cast<int>(s.size()), &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        RestoreDC(dc, saved);
+        g.ReleaseHDC(dc);
+    }
+    look::St state(const RECT& r, bool enabled = true) const {
+        look::St st;
+        st.enabled = enabled;
+        st.hover = PtInRect(&r, mouse_) != 0 && !speedMenuOpen && !customSpeedOpen && !isDragging();
+        return st;
     }
 
     static void drawLoopIcon(Gdiplus::Graphics& g, RECT r, const Gdiplus::Color& col) {
@@ -1287,18 +1280,6 @@ private:
         g.FillEllipse(&br, x - 3.2f, cy + 1.0f, 6.4f, 4.6f);
         g.DrawLine(&pen, x + 2.6f, cy + 2.8f, x + 2.6f, cy - 6.5f);
         g.DrawLine(&pen, x + 2.6f, cy - 6.5f, x + 6.5f, cy - 4.2f);
-    }
-
-    static void drawUpDownChevron(Gdiplus::Graphics& g, RECT r, const Gdiplus::Color& col) {
-        const float cx = 0.5f * static_cast<float>(r.left + r.right);
-        const float cy = 0.5f * static_cast<float>(r.top + r.bottom);
-        Gdiplus::Pen pen(col, 1.5f);
-        pen.SetStartCap(Gdiplus::LineCapRound);
-        pen.SetEndCap(Gdiplus::LineCapRound);
-        g.DrawLine(&pen, cx - 3.2f, cy - 1.5f, cx, cy - 4.5f);
-        g.DrawLine(&pen, cx, cy - 4.5f, cx + 3.2f, cy - 1.5f);
-        g.DrawLine(&pen, cx - 3.2f, cy + 1.5f, cx, cy + 4.5f);
-        g.DrawLine(&pen, cx, cy + 4.5f, cx + 3.2f, cy + 1.5f);
     }
 
     static int diatonicStepFromMidi(int midi, bool& isSharp) {
@@ -1470,7 +1451,7 @@ private:
                                             const std::wstring& titleW,
                                             const std::wstring& artistW,
                                             const std::wstring& fileNameW) {
-        HBRUSH deskBr = CreateSolidBrush(RGB(74, 78, 86));
+        HBRUSH deskBr = CreateSolidBrush(look::ref(look::stage()));
         FillRect(hdc, &rCanvas, deskBr);
         DeleteObject(deskBr);
 
@@ -1481,7 +1462,7 @@ private:
 
         const float viewTop = scrollY;
         const float viewBot = scrollY + static_cast<float>(rCanvas.bottom - rCanvas.top);
-        HBRUSH shadowBr = CreateSolidBrush(RGB(52, 55, 62));
+        HBRUSH shadowBr = CreateSolidBrush(RGB(22, 20, 18));
 
         for (const auto& pg : pages_) {
             if (pg.y + pg.h < viewTop - 20.0f || pg.y > viewBot + 20.0f) continue;
@@ -1508,99 +1489,59 @@ private:
                       double liveSpeed,
                       int liveLoopPass,
                       int curBarIdx) {
-        Gdiplus::SolidBrush bg(Gdiplus::Color(255, 36, 39, 46));
-        fillRect(g, bg, rToolbar);
-        Gdiplus::Pen botLine(Gdiplus::Color(255, 24, 26, 31), 1.0f);
-        g.DrawLine(&botLine, static_cast<float>(rToolbar.left), static_cast<float>(rToolbar.bottom - 1),
-                   static_cast<float>(rToolbar.right), static_cast<float>(rToolbar.bottom - 1));
+        using namespace look;
+        Painter p(g, *looks_);
+        p.fill(toF(rToolbar), ground());
+        p.hline(static_cast<float>(rToolbar.left), static_cast<float>(rToolbar.right), static_cast<float>(rToolbar.bottom - 1));
 
-        const Gdiplus::Color btnBg(255, 50, 54, 64);
-        const Gdiplus::Color btnBd(255, 76, 82, 96);
-        const Gdiplus::Color blueBg(255, 56, 128, 214);
-        const Gdiplus::Color blueBd(255, 108, 174, 248);
-        const Gdiplus::Color txtOn(255, 238, 242, 250);
-        const Gdiplus::Color txtDim(255, 115, 122, 136);
+        p.button(toF(rBtnOpen), L"Open tab\u2026", state(rBtnOpen));
+        St sp = state(rBtnPlay, tab != nullptr);
+        sp.active = playing;
+        p.button(toF(rBtnPlay), playing ? L"Pause" : L"Play", sp);
+        p.button(toF(rBtnStop), L"Stop", state(rBtnStop, tab != nullptr));
+        p.option(toF(rBtnFollow), L"Follow", autoFollow, state(rBtnFollow));
 
-        fillRoundRect(g, rBtnOpen, 4.0f, btnBg, btnBd);
-        drawCenteredText(g, rBtnOpen, L"Open Tab...", fonts_.uiBold.get(), txtOn);
-
-        fillRoundRect(g, rBtnPlay, 4.0f,
-                      playing ? Gdiplus::Color(255, 42, 140, 96) : (tab ? btnBg : Gdiplus::Color(255, 40, 43, 50)),
-                      playing ? Gdiplus::Color(255, 86, 210, 152) : btnBd);
-        drawCenteredText(g, rBtnPlay, playing ? L"Pause" : L"Play", fonts_.uiBold.get(), tab ? txtOn : txtDim);
-
-        fillRoundRect(g, rBtnStop, 4.0f, tab ? btnBg : Gdiplus::Color(255, 40, 43, 50), btnBd);
-        drawCenteredText(g, rBtnStop, L"Stop", fonts_.uiBold.get(), tab ? txtOn : txtDim);
-
-        fillRoundRect(g, rBtnFollow, 4.0f,
-                      autoFollow ? Gdiplus::Color(255, 46, 88, 148) : btnBg,
-                      autoFollow ? Gdiplus::Color(255, 92, 154, 235) : btnBd);
-        drawCenteredText(g, rBtnFollow, L"Follow", fonts_.uiReg.get(), txtOn);
-
-        // Centered Song Title + Bar + Loop Range + Time
-        RECT rCenter = {rBtnFollow.right + 10, rToolbar.top + 2, rBtnLoop.left - 10, rToolbar.bottom - 2};
-        if (tab) {
-            std::wstring hdr;
-            if (!artistW.empty() && !titleW.empty()) hdr = artistW + L" - " + titleW;
-            else if (!titleW.empty()) hdr = titleW;
-            else hdr = fileNameW;
+        if (tab) { // title, then where the playback is
+            std::wstring name = !artistW.empty() && !titleW.empty() ? artistW + L" \u2013 " + titleW : !titleW.empty() ? titleW : fileNameW;
             const int mNum = (curBarIdx >= 0 && curBarIdx < static_cast<int>(tab->bars.size()))
                              ? (tab->bars[static_cast<size_t>(curBarIdx)].master + 1) : 1;
-            hdr += L"  |  Bar " + std::to_wstring(mNum);
+            std::wstring pos = L"Bar " + std::to_wstring(mNum) + L"     " + fmtTimeW(nowSec) + L" / " + fmtTimeW(tab->duration);
             if (hasSelection && !tab->bars.empty()) {
                 const int a = std::clamp(selMinBar(), 0, static_cast<int>(tab->bars.size()) - 1);
                 const int b = std::clamp(selMaxBar(), 0, static_cast<int>(tab->bars.size()) - 1);
                 const int ma = tab->bars[static_cast<size_t>(a)].master + 1;
                 const int mb = tab->bars[static_cast<size_t>(b)].master + 1;
-                hdr += loopCfg.enabled ? L"  |  Loop " : L"  |  Sel ";
-                hdr += (ma == mb) ? std::to_wstring(ma) : (std::to_wstring(ma) + L"-" + std::to_wstring(mb));
-                if (loopCfg.enabled && loopCfg.progressive && loopCfg.repeatsPerStep > 1) {
-                    hdr += L" (" + std::to_wstring(liveLoopPass + 1) + L"/" + std::to_wstring(loopCfg.repeatsPerStep) + L")";
-                }
+                pos += loopCfg.enabled ? L"     Loop " : L"     Selected ";
+                pos += (ma == mb) ? std::to_wstring(ma) : (std::to_wstring(ma) + L"\u2013" + std::to_wstring(mb));
+                if (loopCfg.enabled && loopCfg.progressive && loopCfg.repeatsPerStep > 1)
+                    pos += L" (" + std::to_wstring(liveLoopPass + 1) + L"/" + std::to_wstring(loopCfg.repeatsPerStep) + L")";
             }
-            hdr += L"  |  " + fmtTimeW(nowSec) + L" / " + fmtTimeW(tab->duration);
-            drawCenteredText(g, rCenter, hdr, fonts_.uiBold.get(), Gdiplus::Color(255, 224, 228, 238));
-        } else {
-            drawCenteredText(g, rCenter, L"Open a Guitar Pro file (.gp, .gpx, .gp5, .gp4, .gp3) or drag & drop anywhere",
-                             fonts_.uiReg.get(), Gdiplus::Color(255, 150, 158, 174));
+            const float x0 = static_cast<float>(rBtnFollow.right + 18), room = static_cast<float>(rBtnLoop.left - 18) - x0;
+            const float wp = p.width(pos, Type::Label) + 4, wn = std::min(p.width(name, Type::Head) + 4, std::max(0.0f, room - wp - 20));
+            const float x = x0 + std::max(0.0f, 0.5f * (room - wn - 20 - wp)), y = static_cast<float>(rToolbar.top), h = static_cast<float>(rToolbar.bottom - rToolbar.top - 1);
+            p.text(RectF(x, y, wn, h), name, Type::Head, ink());
+            p.text(RectF(x + wn + 20, y, wp, h), pos, Type::Label, soft());
         }
 
-        // Loop toggle button (Guitar Pro circular loop icon)
-        fillRoundRect(g, rBtnLoop, 4.0f, loopCfg.enabled ? blueBg : btnBg, loopCfg.enabled ? blueBd : btnBd);
-        drawLoopIcon(g, rBtnLoop, loopCfg.enabled ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 198, 205, 218));
+        p.option(toF(rBtnLoop), L"", loopCfg.enabled, state(rBtnLoop));
+        drawLoopIcon(g, rBtnLoop, loopCfg.enabled ? ink() : soft());
 
-        // Speed / Speed Trainer split button (matches Guitar Pro screenshot)
-        const bool speedHighlighted = loopCfg.progressive || std::abs(liveSpeed - 1.0) > 0.005 || speedMenuOpen || customSpeedOpen;
-        fillRoundRect(g, rBtnSpeed, 4.0f, speedHighlighted ? blueBg : btnBg, speedHighlighted ? blueBd : btnBd);
-        drawNoteIcon(g, static_cast<float>(rBtnSpeed.left) + 13.0f,
-                     0.5f * static_cast<float>(rBtnSpeed.top + rBtnSpeed.bottom),
-                     txtOn);
-        wchar_t spBuf[48];
-        if (loopCfg.progressive) {
-            std::swprintf(spBuf, 48, L"%.0f%% \u2192 %.0f%%", liveSpeed * 100.0, loopCfg.endSpeed * 100.0);
-        } else {
-            std::swprintf(spBuf, 48, L"%.0f%%", liveSpeed * 100.0);
-        }
-        RECT rSpTxt = {rBtnSpeed.left + 22, rBtnSpeed.top, rBtnSpeed.right - 4, rBtnSpeed.bottom};
-        drawCenteredText(g, rSpTxt, spBuf, fonts_.uiBold.get(), txtOn);
+        // Speed and the speed trainer
+        const bool changed = loopCfg.progressive || std::abs(liveSpeed - 1.0) > 0.005, open = speedMenuOpen || customSpeedOpen;
+        p.option(toF(rBtnSpeed), L"", changed || open, state(rBtnSpeed));
+        drawNoteIcon(g, static_cast<float>(rBtnSpeed.left) + 13.0f, 0.5f * static_cast<float>(rBtnSpeed.top + rBtnSpeed.bottom), changed || open ? ink() : soft());
+        const std::wstring sSpeed = loopCfg.progressive ? fmt(L"%.0f%% \u2192 %.0f%%", liveSpeed * 100.0, loopCfg.endSpeed * 100.0) : fmt(L"%.0f%%", liveSpeed * 100.0);
+        p.text(RectF(static_cast<float>(rBtnSpeed.left + 22), static_cast<float>(rBtnSpeed.top), static_cast<float>(rBtnSpeed.right - rBtnSpeed.left - 26),
+                     static_cast<float>(rBtnSpeed.bottom - rBtnSpeed.top)), sSpeed, Type::Label, ink(), Align::Centre);
+        const St sd = state(rBtnSpeedDrop);
+        if (sd.hover) p.round(toF(rBtnSpeedDrop), 3, raised());
+        p.arrow(0.5f * static_cast<float>(rBtnSpeedDrop.left + rBtnSpeedDrop.right), 0.5f * static_cast<float>(rBtnSpeedDrop.top + rBtnSpeedDrop.bottom), 0,
+                sd.hover || open ? amber() : dim(), 4.0f);
 
-        fillRoundRect(g, rBtnSpeedDrop, 4.0f, (speedMenuOpen || customSpeedOpen) ? blueBg : btnBg,
-                      (speedMenuOpen || customSpeedOpen) ? blueBd : btnBd);
-        drawUpDownChevron(g, rBtnSpeedDrop, txtOn);
-
-        // Zoom controls (- 100% +)
-        fillRoundRect(g, rBtnZoomOut, 4.0f, btnBg, btnBd);
-        drawCenteredText(g, rBtnZoomOut, L"-", fonts_.uiBold.get(), txtOn);
-        fillRoundRect(g, rZoomLabel, 4.0f, Gdiplus::Color(255, 28, 31, 38), btnBd);
-        wchar_t zmBuf[16];
-        std::swprintf(zmBuf, 16, L"%.0f%%", zoom * 100.0f);
-        drawCenteredText(g, rZoomLabel, zmBuf, fonts_.uiTiny.get(), txtOn);
-        fillRoundRect(g, rBtnZoomIn, 4.0f, btnBg, btnBd);
-        drawCenteredText(g, rBtnZoomIn, L"+", fonts_.uiBold.get(), txtOn);
-
-        // 2-Page / 1-Page toggle
-        fillRoundRect(g, rBtnLayout, 4.0f, btnBg, btnBd);
-        drawCenteredText(g, rBtnLayout, twoPageMode ? L"2-Page" : L"1-Page", fonts_.uiReg.get(), txtOn);
+        p.option(toF(rBtnZoomOut), L"\u2212", false, state(rBtnZoomOut), Type::Body);
+        p.text(toF(rZoomLabel), fmt(L"%.0f%%", zoom * 100.0f), Type::Label, soft(), Align::Centre);
+        p.option(toF(rBtnZoomIn), L"+", false, state(rBtnZoomIn), Type::Body);
+        p.option(toF(rBtnLayout), twoPageMode ? L"Two pages" : L"One page", false, state(rBtnLayout));
     }
 
     // ---- 2A. Static System Renderer (runs ONLY on page cache miss / zoom change) ----
@@ -1966,7 +1907,7 @@ private:
                                    bool playing,
                                    int curBarIdx) {
         // Scrollbar trough & thumb
-        Gdiplus::SolidBrush sbBg(Gdiplus::Color(255, 52, 56, 64));
+        Gdiplus::SolidBrush sbBg(look::stage());
         fillRect(g, sbBg, rScrollV);
         if (maxScrollY > 1.0f) {
             const float trackH = static_cast<float>(rScrollV.bottom - rScrollV.top);
@@ -1976,14 +1917,16 @@ private:
             const float thumbY = static_cast<float>(rScrollV.top) + (scrollY / maxScrollY) * (trackH - thumbH);
             RECT rThumb = {rScrollV.left + 2, static_cast<int>(thumbY) + 1, rScrollV.right - 2, static_cast<int>(thumbY + thumbH) - 1};
             fillRoundRect(g, rThumb, 4.0f,
-                          draggingScrollV ? Gdiplus::Color(255, 138, 146, 162) : Gdiplus::Color(255, 102, 108, 122),
-                          Gdiplus::Color(255, 120, 128, 142));
+                          draggingScrollV ? look::soft() : look::off());
         }
 
         if (!tab || tab->bars.empty()) {
-            drawCenteredText(g, rCanvas,
-                             L"No Tab Loaded\n\nClick \"Open Tab...\", press Ctrl+O, or drag a Guitar Pro file here",
-                             fonts_.uiBold.get(), Gdiplus::Color(255, 192, 198, 210));
+            Gdiplus::SolidBrush bg(look::stage());
+            fillRect(g, bg, rGlobal);
+            const int mid = (rCanvas.top + rGlobal.bottom) / 2 - 20;
+            uiText(g, {rRoot.left, mid - 24, rRoot.right, mid + 4}, L"No tab open", look::Type::Title, look::ink(), DT_CENTER);
+            uiText(g, {rRoot.left, mid + 8, rRoot.right, mid + 30}, L"Drop a Guitar Pro file on the window (.gp, .gpx, .gp5, .gp4, .gp3), or press Ctrl+O.",
+                   look::Type::Body, look::soft(), DT_CENTER);
             return;
         }
 
@@ -2008,14 +1951,14 @@ private:
 
         const int sMin = hasSelection ? selMinBar() : -1;
         const int sMax = hasSelection ? selMaxBar() : -1;
-        Gdiplus::SolidBrush selFill(loopCfg.enabled ? Gdiplus::Color(78, 56, 152, 255) : Gdiplus::Color(40, 80, 150, 230));
-        Gdiplus::Pen selEdgePen(loopCfg.enabled ? Gdiplus::Color(220, 28, 112, 224) : Gdiplus::Color(140, 80, 140, 210), 2.2f);
-        Gdiplus::SolidBrush activeBarTint(Gdiplus::Color(22, 52, 130, 235));
-        Gdiplus::SolidBrush activeBeatTint(Gdiplus::Color(58, 52, 130, 235));
-        Gdiplus::SolidBrush activePillBr(Gdiplus::Color(255, 222, 236, 255));
-        Gdiplus::SolidBrush activeInkBr(Gdiplus::Color(255, 16, 70, 178));
+        Gdiplus::SolidBrush selFill(loopCfg.enabled ? Gdiplus::Color(92, 240, 176, 72) : Gdiplus::Color(48, 240, 176, 72));
+        Gdiplus::Pen selEdgePen(loopCfg.enabled ? Gdiplus::Color(255, 196, 118, 12) : Gdiplus::Color(150, 196, 118, 12), 2.2f);
+        Gdiplus::SolidBrush activeBarTint(Gdiplus::Color(16, 206, 52, 36));
+        Gdiplus::SolidBrush activeBeatTint(Gdiplus::Color(44, 206, 52, 36));
+        Gdiplus::SolidBrush activePillBr(Gdiplus::Color(255, 253, 228, 223));
+        Gdiplus::SolidBrush activeInkBr(Gdiplus::Color(255, 172, 32, 20));
         Gdiplus::SolidBrush paperBr(Gdiplus::Color(255, 252, 252, 252));
-        Gdiplus::Pen activeNotePen(Gdiplus::Color(255, 16, 70, 178), 1.25f);
+        Gdiplus::Pen activeNotePen(Gdiplus::Color(255, 172, 32, 20), 1.25f);
         Gdiplus::Pen headPen(playing ? Gdiplus::Color(240, 226, 52, 42) : Gdiplus::Color(185, 190, 78, 64), 1.65f);
 
         Gdiplus::StringFormat fmtCenter(Gdiplus::StringFormat::GenericTypographic());
@@ -2045,7 +1988,7 @@ private:
                     const float bx0 = ox + lb.x0;
                     const float bx1 = ox + lb.x1;
 
-                    // 1. Loop / Selection blue highlight (matches Guitar Pro selection screenshot)
+                    // 1. Loop / selection highlight
                     const bool inSel = hasSelection && (lb.barIdx >= sMin && lb.barIdx <= sMax);
                     if (inSel) {
                         g.FillRectangle(&selFill, bx0, hiY0, bx1 - bx0, hiH);
@@ -2069,7 +2012,7 @@ private:
                         }
 
                         const auto& db = tab->bars[static_cast<size_t>(lb.barIdx)];
-                        // Highlight active beat column + blue notehead/fret (only 1 beat = ultra fast)
+                        // Highlight active beat column + red notehead/fret (only 1 beat = ultra fast)
                         for (int k = 0; k < db.nBeats && k < static_cast<int>(lb.beatX.size()); ++k) {
                             const auto& bt = tab->beats[static_cast<size_t>(db.firstBeat + k)];
                             if (nowSec >= bt.t0 && nowSec < std::max(bt.t1, bt.t0 + 0.065)) {
@@ -2135,37 +2078,16 @@ private:
         g.ResetClip();
     }
 
-    // ---- 3. Paint Bottom Guitar Pro Global View (Tracks + Red Measure Matrix + Loop Highlight) ----
+    // ---- 3. Paint Bottom Global View (tracks, bars with notes, loop) ----
     void paintGlobalView(Gdiplus::Graphics& g,
                          const pg::tab::Song* song,
                          const pg::tab::CompiledTab* tab,
                          int curMasterBar,
                          double masterPeak) {
-        Gdiplus::SolidBrush panelBg(Gdiplus::Color(255, 42, 45, 52));
+        if (!song) return; // the empty page covers it
+        Gdiplus::SolidBrush panelBg(look::ground());
         fillRect(g, panelBg, rGlobal);
-        Gdiplus::Pen topSep(Gdiplus::Color(255, 22, 24, 28), 2.0f);
-        g.DrawLine(&topSep, static_cast<float>(rGlobal.left), static_cast<float>(rGlobal.top),
-                   static_cast<float>(rGlobal.right), static_cast<float>(rGlobal.top));
-
-        Gdiplus::SolidBrush hdrBg(Gdiplus::Color(255, 50, 54, 62));
-        fillRect(g, hdrBg, rTrackHdr);
-        fillRect(g, hdrBg, rGridHdr);
-
-        Gdiplus::StringFormat fmtLeft;
-        fmtLeft.SetAlignment(Gdiplus::StringAlignmentNear);
-        fmtLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        fmtLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        fmtLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-
-        Gdiplus::SolidBrush hdrTxt(Gdiplus::Color(255, 190, 196, 210));
-        g.DrawString(L"Tracks", -1, fonts_.uiTiny.get(),
-                     Gdiplus::RectF(static_cast<float>(rTrackHdr.left + 10), static_cast<float>(rTrackHdr.top),
-                                    130.0f, static_cast<float>(rTrackHdr.bottom - rTrackHdr.top)),
-                     &fmtLeft, &hdrTxt);
-        g.DrawString(L"Vol.", -1, fonts_.uiTiny.get(),
-                     Gdiplus::RectF(static_cast<float>(rTrackHdr.right - 74), static_cast<float>(rTrackHdr.top),
-                                    60.0f, static_cast<float>(rTrackHdr.bottom - rTrackHdr.top)),
-                     &fmtLeft, &hdrTxt);
+        uiText(g, {rTrackHdr.left + 28, rTrackHdr.top, rTrackHdr.right, rTrackHdr.bottom}, L"Tracks", look::Type::Small, look::dim());
 
         // Track list rows
         g.SetClip(Gdiplus::RectF(static_cast<float>(rTrackList.left), static_cast<float>(rTrackList.top),
@@ -2173,7 +2095,6 @@ private:
                                  static_cast<float>(rTrackList.bottom - rTrackList.top)));
 
         const int activeSongTrack = tab ? tab->trackIndex : -1;
-        Gdiplus::Pen rowSep(Gdiplus::Color(255, 54, 58, 66), 1.0f);
 
         for (int ti = 0; ti < static_cast<int>(tracks_.size()); ++ti) {
             const float y0 = static_cast<float>(rTrackList.top) + static_cast<float>(ti) * kTrackRowH - trackScrollY;
@@ -2183,66 +2104,32 @@ private:
             const bool isActive = (tr.songTrackIdx == activeSongTrack);
             const bool isPlayable = (tr.playableIdx >= 0);
 
-            Gdiplus::SolidBrush rowBg(isActive ? Gdiplus::Color(255, 72, 80, 98)
-                                               : ((ti & 1) ? Gdiplus::Color(255, 44, 47, 55) : Gdiplus::Color(255, 40, 43, 50)));
-            g.FillRectangle(&rowBg, static_cast<float>(rTrackList.left), y0,
-                            static_cast<float>(rTrackList.right - rTrackList.left), kTrackRowH);
-            g.DrawLine(&rowSep, static_cast<float>(rTrackList.left), y0 + kTrackRowH - 0.5f,
-                       static_cast<float>(rTrackList.right), y0 + kTrackRowH - 0.5f);
-
-            Gdiplus::Color tagCol = isPlayable ? Gdiplus::Color(255, 118, 178, 245) : Gdiplus::Color(255, 118, 122, 134);
-            if (tr.kindTag == L"DRM") tagCol = Gdiplus::Color(255, 180, 130, 100);
-            Gdiplus::SolidBrush tagBr(tagCol);
-            g.DrawString(tr.kindTag.c_str(), -1, fonts_.uiTiny.get(),
-                         Gdiplus::RectF(static_cast<float>(rTrackList.left + 6), y0, 28.0f, kTrackRowH), &fmtLeft, &tagBr);
-
-            std::wstring lbl = std::to_wstring(ti + 1) + L". " + tr.nameW;
-            Gdiplus::SolidBrush nameBr(isActive ? Gdiplus::Color(255, 246, 248, 255)
-                                                : (isPlayable ? Gdiplus::Color(255, 205, 210, 222)
-                                                              : Gdiplus::Color(255, 125, 130, 144)));
-            g.DrawString(lbl.c_str(), -1, isActive ? fonts_.uiBold.get() : fonts_.uiTiny.get(),
-                         Gdiplus::RectF(static_cast<float>(rTrackList.left + 36), y0,
-                                        static_cast<float>(rTrackList.right - rTrackList.left - 116), kTrackRowH),
-                         &fmtLeft, &nameBr);
-
             if (isActive) {
-                Gdiplus::SolidBrush eyeBr(Gdiplus::Color(255, 110, 210, 255));
-                g.FillEllipse(&eyeBr, static_cast<float>(rTrackList.right - 78), y0 + 7.5f, 7.0f, 7.0f);
+                Gdiplus::SolidBrush rowBg(look::raised2()), mark(look::amber());
+                g.FillRectangle(&rowBg, static_cast<float>(rTrackList.left), y0, static_cast<float>(rTrackList.right - rTrackList.left), kTrackRowH);
+                g.FillRectangle(&mark, static_cast<float>(rTrackList.left), y0, 3.0f, kTrackRowH);
             }
-            const float vx0 = static_cast<float>(rTrackList.right - 64);
-            const float vy = y0 + kTrackRowH * 0.5f;
-            Gdiplus::Pen volTrackPen(Gdiplus::Color(255, 28, 30, 36), 3.0f);
-            g.DrawLine(&volTrackPen, vx0, vy, vx0 + 50.0f, vy);
-            Gdiplus::SolidBrush knobBr(isActive ? Gdiplus::Color(255, 220, 226, 238) : Gdiplus::Color(255, 135, 142, 156));
-            g.FillRectangle(&knobBr, vx0 + (isActive ? 34.0f : 26.0f), vy - 5.0f, 4.0f, 10.0f);
+            const int y = static_cast<int>(std::lround(y0)), h = static_cast<int>(kTrackRowH);
+            uiText(g, {rTrackList.left + 28, y, rTrackList.right - 48, y + h}, std::to_wstring(ti + 1) + L"  " + tr.nameW, look::Type::Label,
+                   isActive ? look::ink() : isPlayable ? look::soft() : look::off(), DT_LEFT, &rTrackList);
+            uiText(g, {rTrackList.right - 48, y, rTrackList.right - 12, y + h}, tr.kindTag, look::Type::Small,
+                   isPlayable ? look::dim() : look::off(), DT_RIGHT, &rTrackList);
         }
         g.ResetClip();
 
-        // Master row
-        Gdiplus::SolidBrush masterBg(Gdiplus::Color(255, 34, 37, 44));
-        fillRect(g, masterBg, rMasterRow);
-        g.DrawLine(&rowSep, static_cast<float>(rMasterRow.left), static_cast<float>(rMasterRow.top),
-                   static_cast<float>(rMasterRow.right), static_cast<float>(rMasterRow.top));
-        g.DrawString(L"Master", -1, fonts_.uiTiny.get(),
-                     Gdiplus::RectF(static_cast<float>(rMasterRow.left + 10), static_cast<float>(rMasterRow.top),
-                                    80.0f, static_cast<float>(rMasterRow.bottom - rMasterRow.top)),
-                     &fmtLeft, &hdrTxt);
+        // Output level
+        uiText(g, {rMasterRow.left + 28, rMasterRow.top, rMasterRow.left + 100, rMasterRow.bottom}, L"Output", look::Type::Small, look::dim());
         {
-            const float mx0 = static_cast<float>(rMasterRow.right - 130);
-            const float my0 = static_cast<float>(rMasterRow.top + 6);
-            const float mw = 116.0f, mh = 10.0f;
-            Gdiplus::SolidBrush mBg(Gdiplus::Color(255, 22, 24, 30));
-            g.FillRectangle(&mBg, mx0, my0, mw, mh);
-            const float lvl = static_cast<float>(std::clamp(masterPeak, 0.0, 1.0));
-            Gdiplus::SolidBrush mFill(lvl > 0.85f ? Gdiplus::Color(255, 235, 80, 65) : Gdiplus::Color(255, 72, 198, 136));
-            g.FillRectangle(&mFill, mx0 + 1.0f, my0 + 1.0f, (mw - 2.0f) * lvl, mh - 2.0f);
+            look::Painter p(g, *looks_);
+            p.hline(static_cast<float>(rMasterRow.left), static_cast<float>(rMasterRow.right), static_cast<float>(rMasterRow.top));
+            p.meterBar(look::RectF(static_cast<float>(rMasterRow.left + 84), static_cast<float>(rMasterRow.top + 9), static_cast<float>(rMasterRow.right - rMasterRow.left - 96), 5.0f), masterPeak);
         }
 
-        Gdiplus::Pen vDiv(Gdiplus::Color(255, 24, 26, 32), 1.5f);
+        Gdiplus::Pen vDiv(look::line(), 1.0f);
         g.DrawLine(&vDiv, static_cast<float>(rTrackHdr.right), static_cast<float>(rGlobal.top),
                    static_cast<float>(rTrackHdr.right), static_cast<float>(rGlobal.bottom));
 
-        if (!song || song->masterBars.empty()) return;
+        if (song->masterBars.empty()) return;
 
         const int nBars = static_cast<int>(song->masterBars.size());
         const int firstCol = std::max(0, static_cast<int>(gridScrollX / kGridCellW));
@@ -2268,16 +2155,14 @@ private:
         if (selMasterMin >= 0 && selMasterMax >= selMasterMin) {
             const float sx0 = static_cast<float>(rGridHdr.left) + static_cast<float>(selMasterMin) * kGridCellW - gridScrollX;
             const float sw  = static_cast<float>(selMasterMax - selMasterMin + 1) * kGridCellW;
-            Gdiplus::SolidBrush loopHdrBr(loopCfg.enabled ? Gdiplus::Color(150, 52, 132, 232) : Gdiplus::Color(80, 72, 128, 200));
+            Gdiplus::SolidBrush loopHdrBr(loopCfg.enabled ? look::alpha(look::amber(), 150) : look::alpha(look::amber(), 70));
             g.FillRectangle(&loopHdrBr, sx0, static_cast<float>(rGridHdr.top), sw, static_cast<float>(rGridHdr.bottom - rGridHdr.top));
         }
         for (int c = firstCol; c <= lastCol; ++c) {
             if (c == 0 || ((c + 1) % 4 == 0)) {
                 const float cx = static_cast<float>(rGridHdr.left) + static_cast<float>(c) * kGridCellW - gridScrollX;
-                std::wstring num = std::to_wstring(c + 1);
-                g.DrawString(num.c_str(), -1, fonts_.uiTiny.get(),
-                             Gdiplus::RectF(cx, static_cast<float>(rGridHdr.top), 36.0f, static_cast<float>(rGridHdr.bottom - rGridHdr.top)),
-                             &fmtLeft, &hdrTxt);
+                const int x = static_cast<int>(std::lround(cx));
+                uiText(g, {x + 1, rGridHdr.top, x + 37, rGridHdr.bottom}, std::to_wstring(c + 1), look::Type::Small, look::soft(), DT_LEFT, &rGridHdr);
             }
         }
         g.ResetClip();
@@ -2287,13 +2172,13 @@ private:
                                  static_cast<float>(rGridBody.right - rGridBody.left),
                                  static_cast<float>(rGridBody.bottom - rGridBody.top)));
 
-        Gdiplus::SolidBrush gridBg(Gdiplus::Color(255, 48, 52, 60));
+        Gdiplus::SolidBrush gridBg(look::rgb(32, 30, 28));
         fillRect(g, gridBg, rGridBody);
 
         for (int ti = 0; ti < static_cast<int>(tracks_.size()); ++ti) {
             if (tracks_[static_cast<size_t>(ti)].songTrackIdx == activeSongTrack) {
                 const float y0 = static_cast<float>(rGridBody.top) + static_cast<float>(ti) * kTrackRowH - trackScrollY;
-                Gdiplus::SolidBrush actRowBr(Gdiplus::Color(255, 64, 70, 84));
+                Gdiplus::SolidBrush actRowBr(look::raised2());
                 g.FillRectangle(&actRowBr, static_cast<float>(rGridBody.left), y0,
                                 static_cast<float>(rGridBody.right - rGridBody.left), kTrackRowH);
                 break;
@@ -2302,18 +2187,18 @@ private:
         if (selMasterMin >= 0 && selMasterMax >= selMasterMin) {
             const float sx0 = static_cast<float>(rGridBody.left) + static_cast<float>(selMasterMin) * kGridCellW - gridScrollX;
             const float sw  = static_cast<float>(selMasterMax - selMasterMin + 1) * kGridCellW;
-            Gdiplus::SolidBrush loopBodyBr(loopCfg.enabled ? Gdiplus::Color(70, 56, 152, 255) : Gdiplus::Color(38, 72, 128, 200));
+            Gdiplus::SolidBrush loopBodyBr(loopCfg.enabled ? look::alpha(look::amber(), 70) : look::alpha(look::amber(), 34));
             g.FillRectangle(&loopBodyBr, sx0, static_cast<float>(rGridBody.top), sw, static_cast<float>(rGridBody.bottom - rGridBody.top));
         }
         if (curMasterBar >= firstCol && curMasterBar <= lastCol) {
             const float cx = static_cast<float>(rGridBody.left) + static_cast<float>(curMasterBar) * kGridCellW - gridScrollX;
-            Gdiplus::SolidBrush colHi(Gdiplus::Color(48, 120, 180, 255));
+            Gdiplus::SolidBrush colHi(look::alpha(look::red(), 60));
             g.FillRectangle(&colHi, cx, static_cast<float>(rGridBody.top), kGridCellW,
                             static_cast<float>(rGridBody.bottom - rGridBody.top));
         }
 
-        Gdiplus::Pen gridPen(Gdiplus::Color(255, 60, 64, 74), 1.0f);
-        Gdiplus::Pen gridMajorPen(Gdiplus::Color(255, 76, 80, 92), 1.0f);
+        Gdiplus::Pen gridPen(look::rgb(44, 41, 38), 1.0f);
+        Gdiplus::Pen gridMajorPen(look::rgb(64, 60, 54), 1.0f);
         for (int c = firstCol; c <= lastCol + 1; ++c) {
             const float cx = static_cast<float>(rGridBody.left) + static_cast<float>(c) * kGridCellW - gridScrollX;
             g.DrawLine((c % 4 == 0) ? &gridMajorPen : &gridPen, cx, static_cast<float>(rGridBody.top),
@@ -2325,9 +2210,8 @@ private:
             g.DrawLine(&gridPen, static_cast<float>(rGridBody.left), y0, static_cast<float>(rGridBody.right), y0);
         }
 
-        Gdiplus::SolidBrush redBlock(Gdiplus::Color(255, 238, 34, 24));
-        Gdiplus::SolidBrush cursorOuter(Gdiplus::Color(255, 255, 195, 70));
-        Gdiplus::SolidBrush cursorInner(Gdiplus::Color(255, 14, 16, 20));
+        Gdiplus::SolidBrush barBr(look::rgb(112, 105, 94)), barActiveBr(look::soft()); // bars with notes
+        Gdiplus::SolidBrush cursorOuter(look::red());
 
         for (int ti = 0; ti < static_cast<int>(tracks_.size()); ++ti) {
             const float y0 = static_cast<float>(rGridBody.top) + static_cast<float>(ti) * kTrackRowH - trackScrollY;
@@ -2338,18 +2222,17 @@ private:
             for (int c = firstCol; c <= lastCol; ++c) {
                 const float cx = static_cast<float>(rGridBody.left) + static_cast<float>(c) * kGridCellW - gridScrollX;
                 if (c < static_cast<int>(tr.barHasNotes.size()) && tr.barHasNotes[static_cast<size_t>(c)]) {
-                    g.FillRectangle(&redBlock, cx + 0.5f, y0 + 1.0f, kGridCellW - 1.0f, kTrackRowH - 2.0f);
+                    g.FillRectangle(isActive ? &barActiveBr : &barBr, cx + 1.0f, y0 + 4.0f, kGridCellW - 2.0f, kTrackRowH - 8.0f);
                 }
                 if (isActive && c == curMasterBar) {
                     g.FillRectangle(&cursorOuter, cx + 1.0f, y0 + 1.5f, kGridCellW - 2.0f, kTrackRowH - 3.0f);
-                    g.FillRectangle(&cursorInner, cx + 3.0f, y0 + 3.5f, kGridCellW - 6.0f, kTrackRowH - 7.0f);
                 }
             }
         }
         g.ResetClip();
 
         // Horizontal scrollbar
-        Gdiplus::SolidBrush hsbBg(Gdiplus::Color(255, 32, 35, 42));
+        Gdiplus::SolidBrush hsbBg(look::ground());
         fillRect(g, hsbBg, rGridScrollH);
         const float maxGX = maxGridScrollX(song);
         if (maxGX > 1.0f) {
@@ -2361,27 +2244,21 @@ private:
             RECT rThumb = {static_cast<int>(thumbX) + 1, rGridScrollH.top + 2,
                            static_cast<int>(thumbX + thumbW) - 1, rGridScrollH.bottom - 2};
             fillRoundRect(g, rThumb, 3.0f,
-                          draggingGridH ? Gdiplus::Color(255, 140, 148, 164) : Gdiplus::Color(255, 92, 98, 112),
-                          Gdiplus::Color(255, 112, 118, 134));
+                          draggingGridH ? look::soft() : look::off());
         }
 
         // Section markers strip
-        fillRect(g, masterBg, rMarkerRow);
         g.SetClip(Gdiplus::RectF(static_cast<float>(rMarkerRow.left), static_cast<float>(rMarkerRow.top),
                                  static_cast<float>(rMarkerRow.right - rMarkerRow.left),
                                  static_cast<float>(rMarkerRow.bottom - rMarkerRow.top)));
-        Gdiplus::SolidBrush mkTagBr(Gdiplus::Color(255, 188, 194, 208));
-        Gdiplus::SolidBrush mkDotBr(Gdiplus::Color(255, 220, 224, 232));
+        Gdiplus::SolidBrush mkDotBr(look::soft());
         for (int c = firstCol; c <= lastCol; ++c) {
             const auto& mb = song->masterBars[static_cast<size_t>(c)];
             if (mb.marker.empty()) continue;
             const float cx = static_cast<float>(rMarkerRow.left) + static_cast<float>(c) * kGridCellW - gridScrollX;
-            g.FillRectangle(&mkDotBr, cx + 2.0f, static_cast<float>(rMarkerRow.top + 7), 5.0f, 8.0f);
-            std::wstring mk = widenStr(mb.marker, song->legacyEncoding);
-            g.DrawString(mk.c_str(), -1, fonts_.uiTiny.get(),
-                         Gdiplus::RectF(cx + 10.0f, static_cast<float>(rMarkerRow.top), 140.0f,
-                                        static_cast<float>(rMarkerRow.bottom - rMarkerRow.top)),
-                         &fmtLeft, &mkTagBr);
+            g.FillRectangle(&mkDotBr, cx + 1.0f, static_cast<float>(rMarkerRow.top + 5), 2.0f, 12.0f);
+            const int x = static_cast<int>(std::lround(cx));
+            uiText(g, {x + 7, rMarkerRow.top, x + 150, rMarkerRow.bottom}, widenStr(mb.marker, song->legacyEncoding), look::Type::Small, look::soft(), DT_LEFT, &rMarkerRow);
         }
         g.ResetClip();
     }
@@ -2426,80 +2303,29 @@ private:
         const int s0 = static_cast<int>(std::round(loopCfg.startSpeed * 100.0));
         const int s1 = static_cast<int>(std::round(loopCfg.endSpeed * 100.0));
         const int st = static_cast<int>(std::round(loopCfg.stepSpeed * 100.0));
-        std::swprintf(buf, 64, L"%d%% \u2192 %d%% (+%d%% %dx)", s0, s1, st, loopCfg.repeatsPerStep);
+        std::swprintf(buf, 64, L"%d%% \u2192 %d%%, +%d%% / %d\u00D7", s0, s1, st, loopCfg.repeatsPerStep);
         return buf;
     }
 
     void paintSpeedDropdown(Gdiplus::Graphics& g, double liveSpeed) {
         rSpeedMenu_ = computeSpeedMenuRect();
-        // Shadow
-        Gdiplus::SolidBrush shBr(Gdiplus::Color(115, 0, 0, 0));
-        g.FillRectangle(&shBr, static_cast<float>(rSpeedMenu_.left + 4), static_cast<float>(rSpeedMenu_.top + 5),
-                        static_cast<float>(rSpeedMenu_.right - rSpeedMenu_.left),
-                        static_cast<float>(rSpeedMenu_.bottom - rSpeedMenu_.top));
-        fillRoundRect(g, rSpeedMenu_, 5.0f, Gdiplus::Color(255, 32, 36, 44), Gdiplus::Color(255, 76, 84, 100));
-
-        const Gdiplus::Color txtCol(255, 232, 236, 246);
-        const Gdiplus::Color checkCol(255, 110, 186, 255);
-        Gdiplus::SolidBrush hoverBr(Gdiplus::Color(255, 52, 92, 152));
-        Gdiplus::Pen sepPen(Gdiplus::Color(255, 58, 64, 78), 1.0f);
-
-        for (int i = 0; i < kNumSpeedPresets; ++i) {
-            RECT rr = speedMenuRowRect(i);
-            if (hoverMenuIdx == i) {
-                fillRoundRect(g, rr, 3.0f, Gdiplus::Color(255, 52, 92, 152), Gdiplus::Color(255, 74, 126, 198));
-            }
-            const bool isCur = !loopCfg.progressive && std::abs(liveSpeed - kSpeedPresets[i]) < 0.005;
-            if (isCur) {
-                RECT rc = {rr.left + 8, rr.top, rr.left + 26, rr.bottom};
-                drawCenteredText(g, rc, L"\u2713", fonts_.uiBold.get(), checkCol);
-            }
-            wchar_t lbl[16];
-            std::swprintf(lbl, 16, L"%.0f%%", kSpeedPresets[i] * 100.0);
-            RECT rt = {rr.left + 32, rr.top, rr.right - 8, rr.bottom};
-            drawLeftText(g, rt, lbl, fonts_.uiReg.get(), txtCol);
-        }
-
-        // Divider 1
-        {
-            const int ySep = speedMenuRowRect(kNumSpeedPresets).top - 4;
-            g.DrawLine(&sepPen, static_cast<float>(rSpeedMenu_.left + 8), static_cast<float>(ySep),
-                       static_cast<float>(rSpeedMenu_.right - 8), static_cast<float>(ySep));
-        }
-
-        // Progressive Speed Trainer row
-        {
-            const int idx = kNumSpeedPresets;
-            RECT rr = speedMenuRowRect(idx);
-            if (hoverMenuIdx == idx) {
-                fillRoundRect(g, rr, 3.0f, Gdiplus::Color(255, 52, 92, 152), Gdiplus::Color(255, 74, 126, 198));
-            }
-            if (loopCfg.progressive) {
-                RECT rc = {rr.left + 8, rr.top, rr.left + 26, rr.bottom};
-                drawCenteredText(g, rc, L"\u2713", fonts_.uiBold.get(), checkCol);
-            }
-            RECT rt = {rr.left + 32, rr.top, rr.right - 8, rr.bottom};
-            drawLeftText(g, rt, formatProgressiveLabel(), fonts_.uiBold.get(),
-                         loopCfg.progressive ? Gdiplus::Color(255, 160, 215, 255) : txtCol);
-        }
-
-        // Divider 2
-        {
-            const int ySep = speedMenuRowRect(kNumSpeedPresets + 1).top - 4;
-            g.DrawLine(&sepPen, static_cast<float>(rSpeedMenu_.left + 8), static_cast<float>(ySep),
-                       static_cast<float>(rSpeedMenu_.right - 8), static_cast<float>(ySep));
-        }
-
-        // Custom values...
-        {
-            const int idx = kNumSpeedPresets + 1;
-            RECT rr = speedMenuRowRect(idx);
-            if (hoverMenuIdx == idx) {
-                fillRoundRect(g, rr, 3.0f, Gdiplus::Color(255, 52, 92, 152), Gdiplus::Color(255, 74, 126, 198));
-            }
-            RECT rt = {rr.left + 32, rr.top, rr.right - 8, rr.bottom};
-            drawLeftText(g, rt, L"Custom values...", fonts_.uiReg.get(), txtCol);
-        }
+        using namespace look;
+        Painter p(g, *looks_);
+        const RectF box = toF(rSpeedMenu_);
+        p.round(RectF(box.X + 3, box.Y + 4, box.Width, box.Height), 5, rgb(0, 0, 0, 110));
+        p.round(box, 5, raised());
+        auto rowAt = [&](int idx, const std::wstring& label, bool on) {
+            const RectF rr = toF(speedMenuRowRect(idx));
+            if (hoverMenuIdx == idx) p.round(rr, 3, raised2());
+            if (on) p.disc(rr.X + 17, rr.Y + 0.5f * rr.Height, 3.5f, amber());
+            p.text(RectF(rr.X + 32, rr.Y, rr.Width - 40, rr.Height), label, Type::Label, on || hoverMenuIdx == idx ? ink() : soft());
+        };
+        for (int i = 0; i < kNumSpeedPresets; ++i)
+            rowAt(i, fmt(L"%.0f%%", kSpeedPresets[i] * 100.0), !loopCfg.progressive && std::abs(liveSpeed - kSpeedPresets[i]) < 0.005);
+        rowAt(kNumSpeedPresets, L"Trainer " + formatProgressiveLabel(), loopCfg.progressive);
+        rowAt(kNumSpeedPresets + 1, L"Set your own\u2026", false);
+        for (int i : {kNumSpeedPresets, kNumSpeedPresets + 1})
+            p.fill(RectF(box.X + 8, static_cast<float>(speedMenuRowRect(i).top - 4), box.Width - 16, 1), raised2());
     }
 
     TabViewAction handleSpeedMenuClick(int mx, int my, const pg::tab::CompiledTab* tab) {
@@ -2596,106 +2422,58 @@ private:
         rCustomPanel_ = cr.panel;
         rCustomSlider_ = cr.fixSlider;
 
-        Gdiplus::SolidBrush shBr(Gdiplus::Color(135, 0, 0, 0));
-        g.FillRectangle(&shBr, static_cast<float>(cr.panel.left + 5), static_cast<float>(cr.panel.top + 6),
-                        static_cast<float>(cr.panel.right - cr.panel.left),
-                        static_cast<float>(cr.panel.bottom - cr.panel.top));
-        fillRoundRect(g, cr.panel, 6.0f, Gdiplus::Color(255, 34, 38, 46), Gdiplus::Color(255, 84, 92, 110));
+        using namespace look;
+        Painter p(g, *looks_);
+        const RectF box = toF(cr.panel);
+        p.round(RectF(box.X + 3, box.Y + 4, box.Width, box.Height), 6, rgb(0, 0, 0, 120));
+        p.round(box, 6, raised());
+        auto hot = [&](const RECT& q) { St st; st.hover = PtInRect(&q, mouse_) != 0; return st; };
+        auto btn = [&](const RECT& q, const std::wstring& t) {
+            const St st = hot(q);
+            p.round(toF(q), 4, st.hover ? rgb(84, 79, 72) : raised2());
+            p.text(toF(q), t, Type::Label, ink(), Align::Centre);
+        };
+        auto primary = [&](const RECT& q, const std::wstring& t) {
+            p.round(toF(q), 4, hot(q).hover ? rgb(250, 188, 88) : amber());
+            p.text(toF(q), t, Type::Label, onAmber(), Align::Centre);
+        };
+        auto field = [&](const RECT& q, const std::wstring& t) { p.text(toF(q), t, Type::Body, ink(), Align::Centre); };
+        auto name = [&](const RECT& q, const std::wstring& t) {
+            p.text(RectF(box.X + 14, static_cast<float>(q.top), static_cast<float>(q.left) - box.X - 20, static_cast<float>(q.bottom - q.top)), t, Type::Label, soft());
+        };
 
-        const Gdiplus::Color txtOn(255, 238, 242, 250);
-        const Gdiplus::Color txtSub(255, 178, 186, 202);
-        const Gdiplus::Color btnBg(255, 50, 56, 68);
-        const Gdiplus::Color btnBd(255, 80, 88, 104);
-        const Gdiplus::Color blueBg(255, 52, 122, 208);
-        const Gdiplus::Color blueBd(255, 102, 170, 246);
-
-        RECT rHdr = {cr.panel.left + 14, cr.panel.top + 6, cr.panel.right - 34, cr.panel.top + 30};
-        drawLeftText(g, rHdr, L"Relative Speed & Loop Trainer", fonts_.uiBold.get(), txtOn);
-        fillRoundRect(g, cr.btnClose, 3.0f, btnBg, btnBd);
-        drawCenteredText(g, cr.btnClose, L"\u00D7", fonts_.uiBold.get(), txtOn);
-
-        // Mode tabs
-        fillRoundRect(g, cr.tabFixed, 4.0f, !customProgressiveTab ? blueBg : btnBg, !customProgressiveTab ? blueBd : btnBd);
-        drawCenteredText(g, cr.tabFixed, L"Fixed Speed", fonts_.uiBold.get(), txtOn);
-        fillRoundRect(g, cr.tabProg, 4.0f, customProgressiveTab ? blueBg : btnBg, customProgressiveTab ? blueBd : btnBd);
-        drawCenteredText(g, cr.tabProg, L"Progressive Loop", fonts_.uiBold.get(), txtOn);
+        p.text(RectF(box.X + 14, box.Y + 6, box.Width - 48, 24), L"Playback speed", Type::Head, ink());
+        p.option(toF(cr.btnClose), L"\u00D7", false, hot(cr.btnClose), Type::Body);
+        p.option(toF(cr.tabFixed), L"Fixed speed", !customProgressiveTab, hot(cr.tabFixed));
+        p.option(toF(cr.tabProg), L"Speed trainer", customProgressiveTab, hot(cr.tabProg));
 
         if (!customProgressiveTab) {
-            RECT rLbl = {cr.panel.left + 14, cr.fixMinus.top, cr.fixMinus.left - 8, cr.fixMinus.bottom};
-            drawLeftText(g, rLbl, L"Playback Speed", fonts_.uiReg.get(), txtOn);
-
-            fillRoundRect(g, cr.fixMinus, 4.0f, btnBg, btnBd);
-            drawCenteredText(g, cr.fixMinus, L"-", fonts_.uiBold.get(), txtOn);
-            fillRoundRect(g, cr.fixVal, 4.0f, Gdiplus::Color(255, 24, 27, 34), btnBd);
-            wchar_t vBuf[24];
-            std::swprintf(vBuf, 24, L"%.0f%%", fixedSpeed * 100.0);
-            drawCenteredText(g, cr.fixVal, vBuf, fonts_.uiBold.get(), txtOn);
-            fillRoundRect(g, cr.fixPlus, 4.0f, btnBg, btnBd);
-            drawCenteredText(g, cr.fixPlus, L"+", fonts_.uiBold.get(), txtOn);
-
-            // Slider
-            fillRoundRect(g, cr.fixSlider, 4.0f, Gdiplus::Color(255, 24, 27, 34), btnBd);
-            const double sv = std::clamp((fixedSpeed - kSpeedMin) / (kSpeedMax - kSpeedMin), 0.0, 1.0);
-            RECT rFill = {cr.fixSlider.left + 2, cr.fixSlider.top + 2,
-                          cr.fixSlider.left + 2 + static_cast<int>((cr.fixSlider.right - cr.fixSlider.left - 4) * sv),
-                          cr.fixSlider.bottom - 2};
-            if (rFill.right > rFill.left + 2) {
-                fillRoundRect(g, rFill, 3.0f, blueBg, blueBd);
-            }
-            drawCenteredText(g, cr.fixSlider, L"25%  \u2014  Drag to adjust  \u2014  150%", fonts_.uiTiny.get(), txtOn);
-
-            fillRoundRect(g, cr.fixReset100, 4.0f, btnBg, btnBd);
-            drawCenteredText(g, cr.fixReset100, L"Reset 100%", fonts_.uiReg.get(), txtOn);
-
-            fillRoundRect(g, cr.btnApply, 4.0f, blueBg, blueBd);
-            drawCenteredText(g, cr.btnApply, L"Apply Speed", fonts_.uiBold.get(), txtOn);
+            name(cr.fixMinus, L"Speed");
+            btn(cr.fixMinus, L"\u2212");
+            field(cr.fixVal, fmt(L"%.0f%%", fixedSpeed * 100.0));
+            btn(cr.fixPlus, L"+");
+            St st = hot(cr.fixSlider);
+            st.active = draggingCustomSpeed;
+            const auto norm = [](double v) { return (v - kSpeedMin) / (kSpeedMax - kSpeedMin); };
+            p.slider(toF(cr.fixSlider), fmt(L"%.0f%%", kSpeedMin * 100.0), fmt(L"%.0f%%", kSpeedMax * 100.0), norm(fixedSpeed), norm(1.0), st);
+            btn(cr.fixReset100, L"Back to 100%");
+            primary(cr.btnApply, L"Done");
         } else {
-            const wchar_t* labels[4] = {L"Start speed", L"Target speed", L"Step increase", L"Repeat each step"};
-            wchar_t vals[4][24];
-            std::swprintf(vals[0], 24, L"%.0f%%", loopCfg.startSpeed * 100.0);
-            std::swprintf(vals[1], 24, L"%.0f%%", loopCfg.endSpeed * 100.0);
-            std::swprintf(vals[2], 24, L"+%.0f%%", loopCfg.stepSpeed * 100.0);
-            std::swprintf(vals[3], 24, L"%dx", loopCfg.repeatsPerStep);
-
+            const std::wstring vals[4] = {fmt(L"%.0f%%", loopCfg.startSpeed * 100.0), fmt(L"%.0f%%", loopCfg.endSpeed * 100.0),
+                                          fmt(L"+%.0f%%", loopCfg.stepSpeed * 100.0), fmt(L"%d\u00D7", loopCfg.repeatsPerStep)};
+            static constexpr const wchar_t* labels[4] = {L"Start at", L"End at", L"Faster each step by", L"Repeats per step"};
             for (int i = 0; i < 4; ++i) {
-                RECT rLbl = {cr.panel.left + 14, cr.rowMinus[i].top, cr.rowMinus[i].left - 6, cr.rowMinus[i].bottom};
-                drawLeftText(g, rLbl, labels[i], fonts_.uiReg.get(), txtOn);
-
-                fillRoundRect(g, cr.rowMinus[i], 4.0f, btnBg, btnBd);
-                drawCenteredText(g, cr.rowMinus[i], L"-", fonts_.uiBold.get(), txtOn);
-                fillRoundRect(g, cr.rowVal[i], 4.0f, Gdiplus::Color(255, 24, 27, 34), btnBd);
-                drawCenteredText(g, cr.rowVal[i], vals[i], fonts_.uiBold.get(), txtOn);
-                fillRoundRect(g, cr.rowPlus[i], 4.0f, btnBg, btnBd);
-                drawCenteredText(g, cr.rowPlus[i], L"+", fonts_.uiBold.get(), txtOn);
+                name(cr.rowMinus[i], labels[i]);
+                btn(cr.rowMinus[i], L"\u2212");
+                field(cr.rowVal[i], vals[i]);
+                btn(cr.rowPlus[i], L"+");
             }
-
-            // Summary + live progress
-            RECT rInfo = {cr.panel.left + 14, cr.rowMinus[3].bottom + 10, cr.panel.right - 14, cr.btnApply.top - 6};
-            std::wstring summary = formatProgressiveLabel();
-            if (loopCfg.progressive) {
-                wchar_t liveBuf[48];
-                std::swprintf(liveBuf, 48, L"\nActive: %.0f%%  (Pass %d/%d)", liveSpeed * 100.0, liveLoopPass + 1, loopCfg.repeatsPerStep);
-                summary += liveBuf;
-            } else {
-                summary += hasSelection ? L"\nLoops selected bars & ramps speed" : L"\nTip: drag across bars to pick a loop";
-            }
-            Gdiplus::StringFormat fmtSum;
-            fmtSum.SetAlignment(Gdiplus::StringAlignmentCenter);
-            fmtSum.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            Gdiplus::SolidBrush sumBr(loopCfg.progressive ? Gdiplus::Color(255, 130, 212, 255) : txtSub);
-            g.DrawString(summary.c_str(), -1, fonts_.uiTiny.get(),
-                         Gdiplus::RectF(static_cast<float>(rInfo.left), static_cast<float>(rInfo.top),
-                                        static_cast<float>(rInfo.right - rInfo.left),
-                                        static_cast<float>(rInfo.bottom - rInfo.top)),
-                         &fmtSum, &sumBr);
-
-            fillRoundRect(g, cr.btnReset, 4.0f, btnBg, btnBd);
-            drawCenteredText(g, cr.btnReset, L"Reset Speed", fonts_.uiReg.get(), txtOn);
-
-            fillRoundRect(g, cr.btnApply, 4.0f,
-                          loopCfg.progressive ? Gdiplus::Color(255, 42, 140, 96) : blueBg,
-                          loopCfg.progressive ? Gdiplus::Color(255, 86, 210, 152) : blueBd);
-            drawCenteredText(g, cr.btnApply, loopCfg.progressive ? L"Restart Trainer" : L"Enable Trainer", fonts_.uiBold.get(), txtOn);
+            const RectF info(box.X + 14, static_cast<float>(cr.rowMinus[3].bottom + 8), box.Width - 28, static_cast<float>(cr.btnApply.top - cr.rowMinus[3].bottom - 14));
+            p.wrapped(info, loopCfg.progressive ? fmt(L"Now %.0f%%, pass %d of %d", liveSpeed * 100.0, liveLoopPass + 1, loopCfg.repeatsPerStep)
+                            : std::wstring(hasSelection ? L"Loops the selected bars and speeds up." : L"Drag across bars in the score to choose what to loop."),
+                      Type::Label, loopCfg.progressive ? ink() : dim());
+            btn(cr.btnReset, L"Start again");
+            primary(cr.btnApply, loopCfg.progressive ? L"Restart trainer" : L"Start trainer");
         }
     }
 

@@ -11,6 +11,7 @@
 #include "public.sdk/source/vst/hosting/plugprovider.h"
 #include "public.sdk/source/vst/utility/stringconvert.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
 #include "pluginterfaces/vst/ivstnoteexpression.h"
@@ -195,6 +196,21 @@ int main() {
             const double d = maxDiff(v, c);
             ok &= check("State: a saved project restores the guitar and sounds the same", saved && loaded && std::lround(inst) == 7 && d < 1e-6 && v.peak() > 0.005f,
                         "instrument " + std::to_string(inst) + ", max difference " + std::to_string(d));
+        }
+        {   // the plugin's own window, opened the way a VST3 host does it
+            Vst3Instance inst(mod, cls);
+            IPtr<IPlugView> view = owned(inst.ctl->createView(Vst::ViewType::kEditor));
+            ViewRect r{};
+            HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_OVERLAPPEDWINDOW, 0, 0, 1200, 700, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            const bool sized = view && view->isPlatformTypeSupported(kPlatformTypeHWND) == kResultTrue && view->getSize(&r) == kResultTrue && r.getWidth() > 0;
+            bool opened = sized;
+            for (int k = 0; k < 2 && opened; ++k) { // closed and opened again
+                opened = view->attached(parent, kPlatformTypeHWND) == kResultTrue && GetWindow(parent, GW_CHILD) != nullptr;
+                opened &= view->removed() == kResultTrue;
+            }
+            ok &= check("The plugin's window opens, closes and opens again", opened, std::to_string(r.getWidth()) + " x " + std::to_string(r.getHeight()));
+            view = nullptr;
+            DestroyWindow(parent);
         }
     }
     mod.reset();

@@ -9,7 +9,8 @@
 #include "core/guitar_build.h"
 #include "core/guitar_types.h"
 
-#include <windows.h>
+#include "ui/look.h"
+
 #include <windowsx.h>
 
 #include <algorithm>
@@ -63,23 +64,22 @@ public:
     }
     void leave() { finishEdit(true); dragging_ = false; }
 
-    void paint(HDC hdc, RECT area, HFONT fTitle, HFONT fUi, HFONT fSmall) {
+    void paint(HDC hdc, RECT area, const look::Fonts& fonts) {
         refresh();
         cells_.clear();
         nextId_ = 0;
-        hdc_ = hdc; fUi_ = fUi; fSmall_ = fSmall; fTitle_ = fTitle;
-        fill(area, RGB(20, 22, 27));
+        hdc_ = hdc; fUi_ = fonts.get(look::Type::Head, 1.0f); fSmall_ = fonts.get(look::Type::Label, 1.0f);
         const int w = 1000;
         const int x0 = area.left + std::max(20, static_cast<int>(area.right - area.left - w) / 2);
         int y = area.top + 12;
         paintHeader(x0, y);
         y += 42;
-        y = paintStrings(x0, y, w) + 10;
+        y = paintStrings(x0, y, w) + 16;
         paintParams(x0, y);
-        SelectObject(hdc, fSmall);
+        SelectObject(hdc, fSmall_);
         RECT hint{x0, area.bottom - 24, x0 + w, area.bottom - 6};
         text(hint, L"Drag, scroll (Shift = fine) or click and type to change a value.  Right-click: back to the instrument's own.  "
-                   L"Bright values are yours, dim ones the instrument's.", RGB(125, 134, 152), DT_LEFT);
+                   L"Bright values are yours, dim ones the instrument's.", kDim, DT_LEFT);
     }
 
     SetupAction onMouseDown(HWND hwnd, int mx, int my, bool right) {
@@ -171,7 +171,9 @@ private:
     uint64_t detuneSeed_ = 1;
     POINT hover_{-1, -1};
     HDC hdc_ = nullptr;
-    HFONT fUi_ = nullptr, fSmall_ = nullptr, fTitle_ = nullptr;
+    HFONT fUi_ = nullptr, fSmall_ = nullptr;
+    const COLORREF kInk = look::ref(look::ink()), kSoft = look::ref(look::soft()), kDim = look::ref(look::dim()), kOff = look::ref(look::off());
+    const COLORREF kAmber = look::ref(look::amber()), kRed = look::ref(look::red());
 
     // Cached physics of the shown setup and of the untouched instrument
     int defInst_ = -1;
@@ -261,8 +263,7 @@ private:
     }
 
     // ---------------------------------------------------------------- drawing
-    void fill(RECT r, COLORREF c) { HBRUSH b = CreateSolidBrush(c); FillRect(hdc_, &r, b); DeleteObject(b); }
-    void box(RECT r, COLORREF f, COLORREF border, int rad = 5) {
+    void box(RECT r, COLORREF f, COLORREF border, int rad = 6) {
         HBRUSH br = CreateSolidBrush(f);
         HPEN pen = CreatePen(PS_SOLID, 1, border);
         HGDIOBJ ob = SelectObject(hdc_, br), op = SelectObject(hdc_, pen);
@@ -270,6 +271,7 @@ private:
         SelectObject(hdc_, ob); SelectObject(hdc_, op);
         DeleteObject(br); DeleteObject(pen);
     }
+    void box(RECT r, COLORREF f) { box(r, f, f); }
     void text(RECT r, const std::wstring& t, COLORREF c, UINT align) {
         SetTextColor(hdc_, c);
         SetBkMode(hdc_, TRANSPARENT);
@@ -277,20 +279,33 @@ private:
     }
     void drawCell(const Cell& c, bool own, bool menu) {
         const bool hov = PtInRect(&c.r, hover_) != 0, ed = editId_ == c.id;
-        box(c.r, ed ? RGB(24, 44, 70) : hov ? RGB(44, 50, 62) : RGB(33, 37, 46), ed ? RGB(100, 175, 255) : hov ? RGB(84, 96, 118) : RGB(52, 58, 71));
+        const COLORREF face = ed ? RGB(14, 13, 12) : hov || own ? look::ref(look::raised2()) : RGB(36, 34, 31);
+        box(c.r, face, ed ? kAmber : face);
         SelectObject(hdc_, fSmall_);
         RECT t{c.r.left + 7, c.r.top, c.r.right - (menu ? 18 : 7), c.r.bottom};
-        text(t, ed ? editText_ + (editFresh_ ? L"" : L"|") : c.label, ed ? RGB(255, 255, 255) : own ? RGB(255, 205, 120) : RGB(158, 167, 184),
+        text(t, ed ? editText_ + (editFresh_ ? L"" : L"|") : c.label, ed || own ? kInk : kDim,
              menu ? DT_LEFT : DT_CENTER);
-        if (menu) { RECT a{c.r.right - 18, c.r.top, c.r.right - 4, c.r.bottom}; text(a, L"\u25BE", RGB(140, 150, 170), DT_CENTER); }
+        if (menu) { RECT a{c.r.right - 18, c.r.top, c.r.right - 4, c.r.bottom}; arrow((a.left + a.right) / 2, (a.top + a.bottom) / 2, hov ? kAmber : kDim); }
+    }
+    void arrow(int x, int y, COLORREF c) {
+        HBRUSH br = CreateSolidBrush(c);
+        HGDIOBJ ob = SelectObject(hdc_, br), op = SelectObject(hdc_, GetStockObject(NULL_PEN));
+        const POINT t[3] = {{x - 4, y - 2}, {x + 5, y - 2}, {x, y + 3}};
+        Polygon(hdc_, t, 3);
+        SelectObject(hdc_, ob); SelectObject(hdc_, op);
+        DeleteObject(br);
+    }
+    void menuButton(RECT r, const std::wstring& label, std::function<SetupAction(HWND)> fn) {
+        button(r, label, std::move(fn));
+        arrow(r.right - 14, (r.top + r.bottom) / 2, PtInRect(&r, hover_) ? kAmber : kDim);
     }
     void button(RECT r, const std::wstring& label, std::function<SetupAction(HWND)> fn, bool accent = false) {
         Cell c;
         c.id = nextId_++; c.r = r; c.label = label; c.action = std::move(fn);
         const bool hov = PtInRect(&r, hover_) != 0;
-        box(r, accent ? (hov ? RGB(62, 138, 230) : RGB(45, 118, 210)) : (hov ? RGB(52, 58, 72) : RGB(38, 43, 54)), accent ? RGB(100, 175, 255) : RGB(70, 78, 95));
+        box(r, accent ? (hov ? RGB(250, 188, 88) : kAmber) : look::ref(hov ? look::raised2() : look::raised()));
         SelectObject(hdc_, fSmall_);
-        text(r, label, RGB(232, 236, 245), DT_CENTER);
+        text(r, label, accent ? look::ref(look::onAmber()) : kInk, DT_CENTER);
         cells_.push_back(std::move(c));
     }
     // Native popup menu; returns the chosen index or -1
@@ -350,8 +365,8 @@ private:
         cells_.push_back(std::move(c));
     }
     static constexpr int kRow = 24;
-    void label(int x, int y, int w, const wchar_t* t) { SelectObject(hdc_, fSmall_); text({x, y, x + w, y + kRow}, t, RGB(178, 187, 204), DT_LEFT); }
-    void title(int x, int y, const wchar_t* t) { SelectObject(hdc_, fUi_); text({x, y, x + 240, y + 22}, t, RGB(120, 185, 255), DT_LEFT); }
+    void label(int x, int y, int w, const wchar_t* t) { SelectObject(hdc_, fSmall_); text({x, y, x + w, y + kRow}, t, kSoft, DT_LEFT); }
+    void title(int x, int y, const wchar_t* t) { SelectObject(hdc_, fUi_); text({x, y, x + 240, y + 22}, t, kInk, DT_LEFT); }
     static constexpr int kColW = 235, kValW = 96;
     void numRow(int x, int& y, const wchar_t* l, const Num& n) {
         label(x, y, kColW - kValW - 4, l);
@@ -374,7 +389,7 @@ private:
     void paintHeader(int x, int y) {
         auto next = [&](int w) { RECT r{x, y, x + w, y + 30}; x += w + 8; return r; };
         const RECT rInst = next(190);
-        button(rInst, wide(instrumentName(inst())) + L"  \u25BE", [this, rInst](HWND h) {
+        menuButton(rInst, wide(instrumentName(inst())), [this, rInst](HWND h) {
             std::vector<std::wstring> it;
             for (int i = 0; i < kNumInstruments; ++i) it.push_back(wide(instrumentName(static_cast<InstrumentType>(i))));
             const int s = popup(h, rInst, it, m_.instrument);
@@ -384,7 +399,7 @@ private:
             return SetupAction::SelectInstrument;
         });
         const RECT rSet = next(120);
-        button(rSet, L"String set  \u25BE", [this, rSet](HWND h) {
+        menuButton(rSet, L"String set", [this, rSet](HWND h) {
             std::vector<std::wstring> it{L"Instrument's own strings"};
             std::vector<const StringSetPreset*> sets{nullptr};
             for (const auto& s : kStringSets) if (s.courses == courses()) { it.push_back(wide(s.name)); sets.push_back(&s); }
@@ -396,7 +411,7 @@ private:
             return SetupAction::None;
         });
         const RECT rTun = next(100);
-        button(rTun, L"Tuning  \u25BE", [this, rTun](HWND h) {
+        menuButton(rTun, L"Tuning", [this, rTun](HWND h) {
             const int nc = courses();
             std::vector<std::wstring> it{L"Standard", L"Half step down", L"Whole step down", L"Two steps down", L"Half step up"};
             static constexpr int kShift[5] = {0, -1, -2, -4, 1};
@@ -412,7 +427,7 @@ private:
             return SetupAction::None;
         });
         const RECT rDet = next(130);
-        button(rDet, L"Out of tune  \u25BE", [this, rDet](HWND h) {
+        menuButton(rDet, L"Out of tune", [this, rDet](HWND h) {
             const int s = popup(h, rDet, {L"In tune", L"", L"Slightly off (up to 6 cents)", L"Needs tuning (up to 18 cents)",
                                           L"Campfire guitar (up to 40 cents)", L"Awful (up to 90 cents)", L"",
                                           L"A = 440 Hz", L"A = 432 Hz", L"A = 415 Hz (baroque)", L"A = 446 Hz (sharp)"}, -1);
@@ -434,10 +449,10 @@ private:
             touch();
             return SetupAction::None;
         });
-        x += 38;
-        button(next(80), L"Load...", [](HWND) { return SetupAction::LoadPreset; });
-        button(next(80), L"Save...", [](HWND) { return SetupAction::SavePreset; });
-        button(next(100), L"\u25B6  Strum", [](HWND) { return SetupAction::Strum; }, true);
+        x += 54;
+        button(next(80), L"Open\u2026", [](HWND) { return SetupAction::LoadPreset; });
+        button(next(80), L"Save\u2026", [](HWND) { return SetupAction::SavePreset; });
+        button(next(100), L"Strum", [](HWND) { return SetupAction::Strum; }, true);
     }
 
     void setNote(int c, int n) {
@@ -449,12 +464,11 @@ private:
     int paintStrings(int x0, int y, int w) {
         const int nc = courses();
         const int rowH = 25;
-        RECT card{x0 - 10, y, x0 + w + 10, y + 28 + nc * rowH + 6};
-        box(card, RGB(26, 29, 36), RGB(48, 54, 66), 8);
+        const int end = y + 28 + nc * rowH + 6;
         static constexpr int kX[10] = {0, 62, 136, 236, 366, 540, 626, 730, 860, 1000};
         static const wchar_t* const kHead[9] = {L"String", L"Note", L"Detune", L"Gauge", L"Material", L"Core", L"Saddle shift", L"Tension", L""};
         SelectObject(hdc_, fSmall_);
-        for (int i = 0; i < 9; ++i) text({x0 + kX[i] + 4, y + 4, x0 + kX[i + 1] - 4, y + 26}, kHead[i], RGB(130, 142, 164), DT_LEFT);
+        for (int i = 0; i < 9; ++i) text({x0 + kX[i] + 4, y + 4, x0 + kX[i + 1] - 4, y + 26}, kHead[i], kDim, DT_LEFT);
         y += 28;
         BuildOverrides& b = m_.build;
         for (int row = 0; row < nc; ++row, y += rowH) {
@@ -464,7 +478,7 @@ private:
             const StringParams& s = curStr(c);
             const auto mat = static_cast<StringMaterial>(b.material[c]);
             SelectObject(hdc_, fSmall_);
-            text({x0 + 8, y, x0 + kX[1], y + rowH}, std::to_wstring(row + 1), RGB(200, 207, 220), DT_LEFT);
+            text({x0 + 8, y, x0 + kX[1], y + rowH}, std::to_wstring(row + 1), kSoft, DT_LEFT);
             {   // open note
                 Cell n;
                 n.id = nextId_++; n.r = cell(1); n.label = noteName(m_.notes[c]);
@@ -513,22 +527,23 @@ private:
             enumCell(cell(4), &b.material[c], kNumStringMaterials, -1, [](int i) { return stringMaterialInfo(static_cast<StringMaterial>(i)).label; });
             if (stringMaterialInfo(mat).wound)
                 numCell(cell(5), {&b.coreRatio[c], 100.0, typicalCoreRatio(mat, s.outerDiameter), build_range::kCoreRatio, 1.0, 0, L"%"});
-            else { SelectObject(hdc_, fSmall_); text(cell(5), L"\u2013", RGB(95, 103, 120), DT_CENTER); }
+            else { SelectObject(hdc_, fSmall_); text(cell(5), L"\u2013", kOff, DT_CENTER); }
             numCell(cell(6), {&b.saddleShift[c], 1000.0, 0.0, build_range::kSaddleShift, 0.1, 1, L"mm"});
             wchar_t t[48];
             std::swprintf(t, 48, L"%.0f N   %.1f lb", s.tension, s.tension / 4.4482216);
             SelectObject(hdc_, fSmall_);
-            text({x0 + kX[7] + 6, y, x0 + kX[8], y + rowH}, t, RGB(205, 212, 225), DT_LEFT);
+            text({x0 + kX[7] + 6, y, x0 + kX[8], y + rowH}, t, kSoft, DT_LEFT);
             const double stress = stringStressRatio(s, mat);
             std::wstring rem;
-            COLORREF col = RGB(120, 200, 150);
-            if (stress > 1.0) { rem = L"would snap for real"; col = RGB(255, 120, 110); }
-            else if (stress > 0.85) { rem = L"close to breaking"; col = RGB(250, 185, 90); }
-            else if (s.tension < 0.45 * d.tension) { rem = L"floppy"; col = RGB(250, 185, 90); }
-            if (electric() && s.magneticWeight() < 1e-3) { rem = L"silent on pickups"; col = RGB(255, 120, 110); }
+            COLORREF col = kDim;
+            if (stress > 1.0) { rem = L"would snap for real"; col = kRed; }
+            else if (stress > 0.85) { rem = L"close to breaking"; col = kAmber; }
+            else if (s.tension < 0.45 * d.tension) { rem = L"floppy"; col = kAmber; }
+            if (electric() && s.magneticWeight() < 1e-3) { rem = L"silent on pickups"; col = kRed; }
             text({x0 + kX[8] + 4, y, x0 + kX[9], y + rowH}, rem, col, DT_LEFT);
         }
-        return card.bottom;
+        box({x0, end, x0 + w, end + 2}, look::ref(look::line()));
+        return end;
     }
 
     // ---------------------------------------------------------------- everything else
@@ -607,7 +622,7 @@ private:
         static const wchar_t* const kPu[3] = {L"Bridge", L"Middle", L"Neck"};
         const int px = cx[2] + 104, pw = (cx[3] + kColW - px) / 3;
         SelectObject(hdc_, fSmall_);
-        for (int i = 0; i < 3; ++i) text({px + i * pw, y, px + (i + 1) * pw - 6, y + 22}, kPu[i], RGB(130, 142, 164), DT_CENTER);
+        for (int i = 0; i < 3; ++i) text({px + i * pw, y, px + (i + 1) * pw - 6, y + 22}, kPu[i], kDim, DT_CENTER);
         y += kRow;
         const bool hum = defPu_[0].humbuckerSpacing > 0.0;
         static const wchar_t* const kRowL[4] = {L"Type", L"Position", L"Distance", L"Output"};
