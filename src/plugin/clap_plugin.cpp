@@ -725,6 +725,13 @@ static bool CLAP_ABI presetFromLocation(const clap_plugin_t* p, uint32_t kind, c
 
 static const clap_plugin_preset_load_t kPresetLoadExt = {presetFromLocation};
 
+// ---- VST3 hints (read by clap-wrapper only) ----
+static uint32_t CLAP_ABI vst3MidiChannels(const clap_plugin_t*, uint32_t) { return 16; } // MPE uses all of them
+static uint32_t CLAP_ABI vst3NoteExpressions(const clap_plugin_t*) {
+    return AS_VST3_NOTE_EXPRESSION_TUNING | AS_VST3_NOTE_EXPRESSION_VIBRATO | AS_VST3_NOTE_EXPRESSION_PRESSURE;
+}
+static const clap_plugin_as_vst3_t kAsVst3Ext = {vst3MidiChannels, vst3NoteExpressions};
+
 // ---- Core Plugin Lifecycle ----
 static bool CLAP_ABI pluginInit(const clap_plugin_t*) { return true; }
 static void CLAP_ABI pluginDestroy(const clap_plugin_t* p) {
@@ -752,6 +759,8 @@ static void CLAP_ABI pluginReset(const clap_plugin_t* p) {
     inst->engine.reset();
     inst->perf.reset();
     inst->output.reset();
+    // perf.reset() also puts these two back to its defaults: re-apply them at the next sync
+    inst->applied[kParamPluckStyle] = inst->applied[kParamPickPos] = -1e9;
 }
 
 static clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* p, const clap_process_t* proc) {
@@ -808,6 +817,7 @@ static const void* CLAP_ABI pluginGetExtension(const clap_plugin_t*, const char*
     if (std::strcmp(id, CLAP_EXT_PARAMS) == 0)      return &kParamsExt;
     if (std::strcmp(id, CLAP_EXT_STATE) == 0)       return &kStateExt;
     if (std::strcmp(id, CLAP_EXT_PRESET_LOAD) == 0) return &kPresetLoadExt;
+    if (std::strcmp(id, CLAP_PLUGIN_AS_VST3) == 0)  return &kAsVst3Ext;
     return nullptr;
 }
 static void CLAP_ABI pluginOnMainThread(const clap_plugin_t*) {}

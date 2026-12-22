@@ -34,7 +34,7 @@ Built from the governing equations and peer-reviewed reference papers documented
 
 Electric guitars and basses have a **Line Out**: the voltage at the guitar's jack, after pickups, pots, cable and input load, with no amp, cabinet, room, saturation or limiter. 0 dBFS = 12.2 dBu (4.46 V peak), the instrument-input full scale many amp sims are calibrated to, so normal playing peaks around −20 dBFS. That is correct; the amp sim adds the gain.
 
-- **In a DAW (`PhysicalGuitar.clap`):** *Electric Output* is **Line Out** by default: put the amp sim right after the plugin. The second output port **Line Out (DI)** always carries the dry mono signal, so you can hear the built-in amp on the main output and feed a sim from the DI at the same time.
+- **In a DAW (VST3, CLAP or LV2):** *Electric Output* is **Line Out** by default: put the amp sim right after the plugin. The second output port **Line Out (DI)** always carries the dry mono signal, so you can hear the built-in amp on the main output and feed a sim from the DI at the same time.
 - **In the standalone app:** choose **LINE OUT** in the Output card (Ctrl+L). To reach a sim running in another program, send the app to a virtual audio cable in the Audio tab, or record.
 - **Record to WAV** (Ctrl+R): in Amp mode it saves two files, the amp sound and the dry DI, for re-amping.
 - **Level:** use *Line Out Trim* (−12…+24 dB) if a sim wants a hotter or colder input. The app shows the peak in volts and dBFS. Turn the sim's cabinet on; a DI without one sounds thin and is meant to.
@@ -133,7 +133,10 @@ cmake --build build
   - Keys: Z–M and Q–P play notes with the digits 2 3 5 6 7 9 0 as black keys, Shift = harder, Space = strum, ↑/↓ = bend, F1–F12 = technique, Ctrl+1…0 = guitar, Ctrl+L = Line Out / Amp, Ctrl+R = record, Ctrl+F = fretless, Ctrl+P = side view of the string, Ctrl+Space = chord loop, ←/→ = chord pad.
   - Mouse: right-click a control = its default, wheel over a slider = fine steps, right-click a chord pad = upstroke.
   - `--snapshot out.png [--view 0|1|2] [--instrument N] [--line-out] [--chords] [--size WxH] [--tab file]` paints one frame to a PNG without a window or sound.
-- **`build/PhysicalGuitar.clap`** — Real-time **CLAP 1.2.2** DAW instrument plugin (copy to `C:\Program Files\Common Files\CLAP\` and scan in REAPER, Bitwig, FL Studio, Studio One, etc.).
+- **DAW instrument plugins**, three formats of the same plugin code (see [Plugins for DAWs](#plugins-for-daws)):
+  - **`build/PhysicalGuitar.vst3`** — **VST3** (Ableton Live, Cubase, FL Studio, REAPER, Studio One, Bitwig…).
+  - **`build/PhysicalGuitar.clap`** — **CLAP 1.2.2** (REAPER, Bitwig, FL Studio, Studio One…).
+  - **`build/PhysicalGuitar.lv2`** — **LV2** (Ardour, REAPER…).
 - **`build/physguitar_technique_tests.exe`** — Expressive-technique tests: harmonic selectivity, hammer-on/pull-off pitch against the model's own fretted pitch, bend/vibrato cache and energy behaviour, floating-tremolo droop, choke-out, slide stability and squeak pitch, slap/pop, body tap, the performance layer (legato, harmonic mapping, MPE, keyswitches, all 12 modes) and pickup level under bends.
 - **`build/physguitar_tests.exe`** — Automated physical verification & real-time CPU benchmark suite (energy conservation, FFT pitch/inharmonicity, fret buzz + 4-semitone bend sweep, Christensen–Vistisen SPD & modes, sympathetic resonance, RLC circuit & pickup nonlinearity, multi-chord stability audit).
 - **`build/physguitar_dsp_tests.exe`** — FFT, partitioned convolver, IR slot and IR design tests; output stage (Line Out exactness and level, amp bounds) and playing feel (silent fretting, no fret slap at normal force, no slap when re-fretting a ringing string, hammer-on against a clean pick).
@@ -141,8 +144,31 @@ cmake --build build
 - **`build/physguitar_setup.exe`** — Parametric guitars without the app: `list` (materials, woods, string sets, tunings), `new <instrument 0-9> <out.json>` (template with every parameter), `info <preset.json>` (gauges, pitch, tensions, warnings), `render <preset.json> <out.wav>`.
 - **`build/physguitar_irtool.exe`** — Designs a regularized mic/piezo transfer-filter IR from two recordings.
 - **`build/test_clap_host.exe`** — End-to-end CLAP host loader & audio verification test for `PhysicalGuitar.clap`.
+- **`build/test_vst3_host.exe`**, **`build/test_lv2_host.exe`** — Load the VST3 / LV2 like a DAW and require the same samples as the CLAP (notes, bends, controllers, parameters, saved state).
 - **`build/physguitar_tabtool.exe`** — Guitar Pro tab tool: parse scan, track info, action dump and offline WAV render of a tab through the engine.
 - **`build/physguitar_render.exe`** — Offline 24-bit stereo WAV showcase renderer (writes 6 demos into `renders/`; `physguitar_render --expressive` writes the technique demos into `renders/expressive/` instead and leaves the six reference renders untouched).
+
+### Plugins for DAWs
+
+Copy the plugin you need, then rescan plugins in the DAW. Use one format per project: DAWs treat them as different plugins. The system folders need an elevated PowerShell:
+
+```powershell
+Copy-Item -Recurse -Force build\PhysicalGuitar.vst3 "C:\Program Files\Common Files\VST3\"
+```
+```powershell
+New-Item -ItemType Directory -Force "C:\Program Files\Common Files\CLAP" | Out-Null; Copy-Item -Force build\PhysicalGuitar.clap "C:\Program Files\Common Files\CLAP\"
+```
+```powershell
+New-Item -ItemType Directory -Force "C:\Program Files\Common Files\LV2" | Out-Null; Copy-Item -Recurse -Force build\PhysicalGuitar.lv2 "C:\Program Files\Common Files\LV2\"
+```
+
+- Each format is self-contained (no VC++ redistributable, and the VST3 / LV2 do not need the CLAP installed). A CPU with AVX2 is required.
+- The plugins have no window of their own yet: the DAW shows its generic parameter list. JSON presets load only in CLAP hosts that support `preset-load`; the VST3 and LV2 keep a build in the project state but cannot open a preset file.
+- LV2: a keyswitch changes the play mode, but the *Play Mode* control in the DAW does not follow (LV2 plugins cannot move their own controls).
+- **SDKs:** the first configure downloads pinned versions of [clap-wrapper](https://github.com/free-audio/clap-wrapper), [CLAP](https://github.com/free-audio/clap), the [VST3 SDK 3.8](https://github.com/steinbergmedia/vst3sdk) (all MIT) and the [LV2 headers](https://github.com/lv2/lv2) (ISC) into `build/_deps`; licences are in `.licenses/`. To build without them: `-DPHYSGUITAR_BUILD_VST3=OFF -DPHYSGUITAR_BUILD_LV2=OFF`.
+- **Not built:** AU (Logic, GarageBand) needs a Mac, AAX (Pro Tools) needs Avid's SDK and signing, and VST2 is no longer licensed by Steinberg.
+
+VST is a trademark of Steinberg Media Technologies GmbH, registered in Europe and other countries.
 
 ### Rendered Audio Demos (`renders/`)
 Electrics play through the built-in amp; `04`–`06` also come as `…_line_out.wav`, the dry signal at its true level, to try in your amp sim.

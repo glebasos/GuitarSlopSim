@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "plugin/clap_abi.h"
+#include "plugin_script.h"
 
 #include <algorithm>
 #include <cmath>
@@ -520,6 +521,24 @@ int main() {
         ok &= check("Line Out mode: main output equals the DI port exactly; Amp mode leaves the DI port dry",
                     diff < 1e-7f && diPeak > 0.01f && diffAmp > 0.01f,
                     "diff=" + std::to_string(diff) + ", DI peak=" + std::to_string(diPeak) + ", amp-DI=" + std::to_string(diffAmp));
+    }
+
+    // reset() (hosts call it on stop, seek or bounce) silences the plugin but keeps every parameter
+    {
+        pgtest::ClapRef ref(pgtest::exeDir() + "\\PhysicalGuitar.clap");
+        std::string lost;
+        for (double inst : {2.0, 3.0}) {
+            for (uint32_t i = 1; i < nParams; ++i) {
+                clap_param_info_t info{};
+                params->get_info(plug, i, &info);
+                const double v = (info.default_value - info.min_value > info.max_value - info.default_value) ? info.min_value : info.max_value;
+                const pgtest::Script set = {{pgtest::Ev::Param, 0, 0, 0, inst}, {pgtest::Ev::Param, 0, 0, static_cast<int>(i), v}};
+                const pgtest::Script notes = {{pgtest::Ev::NoteOn, 0, 5, 45, 0.8}, {pgtest::Ev::NoteOn, 6, 0, 52, 0.8}, {pgtest::Ev::NoteOn, 12, 0, 84, 0.8}};
+                const double d = pgtest::maxDiff(ref.render(notes, false, &set, false, 30), ref.render(notes, false, &set, true, 30));
+                if (d > 1e-7) lost += std::string(lost.empty() ? "" : ", ") + info.name;
+            }
+        }
+        ok &= check("reset() keeps every parameter (acoustic and electric)", lost.empty(), lost.empty() ? "" : "lost: " + lost);
     }
 
     plug->stop_processing(plug);

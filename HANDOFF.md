@@ -19,6 +19,9 @@
 - **Tests changed on purpose:** strum-onset detection in F2 (relative to the strum, since choked strings are now quieter) and the bent-note level band in the technique suite (−6 to −6.5 dB at the neck pickup; measured −6.1).
 - CPU tests need an idle machine: on 2026-12-22 the previous commit measured 249–313 / 298–371 ms in the same runs where this tree measured 269–287 / 279–303 ms (limit 300).
 
+- **VST3 and LV2 (`cmake/plugins.cmake`):** `clap_plugin.cpp` is compiled once (object library) and linked into the `.clap`, the `.vst3` (clap-wrapper 0.18.0 + VST3 SDK 3.8.0) and the `.lv2` (`src/plugin/lv2_plugin.cpp`; `.ttl` written by `tools/lv2_ttl.cpp` during the build). `test_vst3_host` and `test_lv2_host` require the same samples as the CLAP; Steinberg's validator passes 47/47. Never change the CLAP plugin id (the VST3 class id is its hash) or the LV2 URI and `param_<id>` symbols.
+- **Fix:** the plugin's `reset()` dropped Pluck Style and Pick Position back to their defaults until the control was moved; `test_clap_host` now checks every parameter across a reset.
+
 ---
 
 ## 1. Session 2026-12-18
@@ -60,7 +63,7 @@ The `setActionScale` feature (roadmap §2.6: action ×0.5–×2.0 with a smooth 
 ## 4. Prioritized Next-Session Improvements
 
 1. Listen: Line Out into a real amp sim, the plugin in a real DAW (only the test host has loaded it), hammer-ons and picking touch by ear.
-2. **§2.4 VST3:** add `clap-wrapper` + VST3 SDK (needs the owner's OK to download; check licences into `.licenses/`).
+2. **§2.4 plugin window and presets:** the plugins have no GUI, and JSON presets are unreachable from the VST3 / LV2. `clap.preset-discovery` would give the VST3 a program list through clap-wrapper.
 3. **§2.7 FDTD performance:** profile first (FDTD is 10–20× slower than real time), then AVX2 lane-packing; gates: Test 10 passivity, golden hashes.
 4. Lit-review leftovers: Foster $R\|L$ eddy ladder (currently one parallel R), body-knock test.
 5. **§2.1b:** blocked on a measured mic response of a modelled instrument.
@@ -80,5 +83,7 @@ cmd /c "call E:\Soft\VS26\VC\Auxiliary\Build\vcvars64.bat >nul && cmake --build 
 .\build\physguitar_tab_tests.exe
 .\build\physguitar_technique_tests.exe
 .\build\test_clap_host.exe
+.\build\test_vst3_host.exe
+.\build\test_lv2_host.exe
 .\build\test_audio_output.exe
 ```

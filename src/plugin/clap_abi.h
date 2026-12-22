@@ -303,6 +303,19 @@ typedef struct clap_plugin_preset_load {
                                    const char *location, const char *load_key);
 } clap_plugin_preset_load_t;
 
+// clap-wrapper extension (MIT License, https://github.com/free-audio/clap-wrapper, clapwrapper/vst3.h):
+// tells the VST3 build which note expressions and how many MIDI channels the plugin understands
+#define CLAP_PLUGIN_AS_VST3 "clap.plugin-info-as-vst3/0"
+enum {
+    AS_VST3_NOTE_EXPRESSION_TUNING = 1 << 2,
+    AS_VST3_NOTE_EXPRESSION_VIBRATO = 1 << 3,
+    AS_VST3_NOTE_EXPRESSION_PRESSURE = 1 << 6,
+};
+typedef struct clap_plugin_as_vst3 {
+    uint32_t (CLAP_ABI *getNumMIDIChannels)(const clap_plugin_t *plugin, uint32_t note_port); // 1..16
+    uint32_t (CLAP_ABI *supportedNoteExpressions)(const clap_plugin_t *plugin);               // bitmap
+} clap_plugin_as_vst3_t;
+
 #ifdef __cplusplus
 }
 #endif
