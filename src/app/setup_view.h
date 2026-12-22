@@ -10,6 +10,8 @@
 #include "core/guitar_types.h"
 
 #include "ui/look.h"
+#include "ui/tips.h"
+#include "ui/tooltip.h"
 
 #include <windowsx.h>
 
@@ -63,10 +65,17 @@ public:
         return d;
     }
     void leave() { finishEdit(true); dragging_ = false; }
+    // What the row, cell or button under the mouse is; empty while a value is dragged or typed
+    look::Tip tip() const {
+        if (!dragging_ && editId_ < 0 && !inMenu_)
+            for (const auto& t : tips_) if (look::in(t.at, static_cast<float>(hover_.x), static_cast<float>(hover_.y))) return t;
+        return {};
+    }
 
     void paint(HDC hdc, RECT area, const look::Fonts& fonts) {
         refresh();
         cells_.clear();
+        tips_.clear();
         nextId_ = 0;
         hdc_ = hdc; fUi_ = fonts.get(look::Type::Head, 1.0f); fSmall_ = fonts.get(look::Type::Label, 1.0f);
         const int w = 1000;
@@ -160,6 +169,7 @@ private:
     bool dirty_ = false;
     ULONGLONG dirtyMs_ = 0;
     std::vector<Cell> cells_;
+    std::vector<look::Tip> tips_;
     int nextId_ = 0;
     bool dragging_ = false, dragMoved_ = false, wasEditing_ = false, inMenu_ = false;
     int dragId_ = -1, dragX_ = 0;
@@ -368,13 +378,59 @@ private:
     void label(int x, int y, int w, const wchar_t* t) { SelectObject(hdc_, fSmall_); text({x, y, x + w, y + kRow}, t, kSoft, DT_LEFT); }
     void title(int x, int y, const wchar_t* t) { SelectObject(hdc_, fUi_); text({x, y, x + 240, y + 22}, t, kInk, DT_LEFT); }
     static constexpr int kColW = 235, kValW = 96;
+    void about(RECT r, std::wstring name, const wchar_t* what) { tips_.push_back({look::toF(r), std::move(name), what, {}}); }
+    // What a row of the lower half sets, by its label
+    static const wchar_t* rowTip(const wchar_t* l) {
+        static constexpr const wchar_t* k[][2] = {
+            {L"Reference A4", L"The pitch of A that the whole guitar is tuned to. 440 Hz is standard."},
+            {L"String age", L"From fresh to years old. Old strings lose their treble and ring shorter."},
+            {L"Pair detune", L"How far the two strings of each pair are out of tune with each other. A little gives the shimmer of a 12-string."},
+            {L"String behind nut", L"String between the nut and the tuning peg. It stretches too, so a longer piece makes bends change the pitch less."},
+            {L"String behind saddle", L"String between the saddle and where it is anchored. It stretches too, so a longer piece makes bends change the pitch less."},
+            {L"Density", L"Weight of the material. Heavier strings need more tension for the same note."},
+            {L"Stiffness", L"How stiff the material is. Stiffer strings sound more metallic, with stretched overtones."},
+            {L"Internal loss", L"Energy the material swallows. More makes the sound duller and shorter."},
+            {L"Magnetic", L"How strongly magnetic pickups hear the string."},
+            {L"Scale, bass side", L"Vibrating length of the lowest open string. Longer means more tension and a tighter low end."},
+            {L"Scale, treble side", L"Vibrating length of the highest open string. Different from the bass side = a multi-scale guitar."},
+            {L"Action, bass side", L"Height of the lowest string over the 12th fret. Low plays easily but buzzes sooner."},
+            {L"Action, treble side", L"Height of the highest string over the 12th fret. Low plays easily but buzzes sooner."},
+            {L"Height at the nut", L"Height of the open strings at the nut. Too low and open strings buzz on the first frets."},
+            {L"Fret height", L"How far the frets stand out of the fretboard."},
+            {L"Fretboard radius", L"Curve of the fretboard, in inches. A small radius is strongly curved, and big bends choke sooner."},
+            {L"Fretboard radius (flat)", L"This fretboard is flat. Set a radius in inches to curve it."},
+            {L"Angle over saddle", L"How steeply the strings bend over the saddle. Steeper drives the body more when the string tension swings."},
+            {L"Saddle height", L"Height of the strings above the top. Higher lets the strings rock the bridge more."},
+            {L"Top wood", L"Wood of the top, the part that makes most of the sound."},
+            {L"Back wood", L"Wood of the back and sides."},
+            {L"Top thickness", L"Thinner tops are louder and boomier, thicker ones ring longer."},
+            {L"Damping", L"How quickly the body's own ringing dies away. 100 % = as this guitar was built."},
+            {L"Body size", L"Outline of the body. Larger bodies have a lower, fuller bass."},
+            {L"Body depth", L"Depth of the air inside. Deeper lowers the bass resonance."},
+            {L"Soundhole", L"Diameter of the soundhole. A larger hole raises the bass resonance."},
+            {L"Body wood", L"Wood of the solid body. It changes how the bridge takes energy from the strings."},
+            {L"Body damping", L"How much the body swallows. More makes notes die sooner. 100 % = as this guitar was built."},
+            {L"Neck stiffness", L"A stiffer neck moves the dead spots to other frets."},
+            {L"Neck weight", L"A lighter neck has deeper dead spots: frets where notes die quickly."},
+            {L"Tremolo springs", L"Total strength of the springs. Softer springs let a bend detune the other strings more."},
+            {L"Coil inductance", L"The main trait of a pickup's coil. More is darker, with the peak at a lower pitch."},
+            {L"Coil resistance", L"Resistance of the wire in the coil. More softens the resonant peak."},
+            {L"Coil capacitance", L"Capacitance inside the coil. More moves the resonant peak down."},
+            {L"Volume pot", L"Value of the volume knob. Larger is brighter: 250 k\u03A9 is usual with single coils, 500 k\u03A9 with humbuckers."},
+            {L"Tone pot", L"Value of the tone knob. Larger is a little brighter when the tone is fully up."},
+            {L"Tone capacitor", L"What the tone knob cuts with. Larger takes away more when it is turned down."}};
+        for (const auto& e : k) if (std::wcscmp(e[0], l) == 0) return e[1];
+        return L"";
+    }
     void numRow(int x, int& y, const wchar_t* l, const Num& n) {
         label(x, y, kColW - kValW - 4, l);
+        about({x, y, x + kColW, y + kRow}, l, rowTip(l));
         numCell({x + kColW - kValW, y + 1, x + kColW, y + kRow - 1}, n);
         y += kRow;
     }
     template <class InfoFn> void enumRow(int x, int& y, const wchar_t* l, int* v, int count, int defIdx, InfoFn info) {
         label(x, y, 84, l);
+        about({x, y, x + kColW, y + kRow}, l, rowTip(l));
         enumCell({x + 84, y + 1, x + kColW, y + kRow - 1}, v, count, defIdx, info);
         y += kRow;
     }
@@ -389,6 +445,7 @@ private:
     void paintHeader(int x, int y) {
         auto next = [&](int w) { RECT r{x, y, x + w, y + 30}; x += w + 8; return r; };
         const RECT rInst = next(190);
+        about(rInst, L"Guitar", L"The instrument that this setup starts from. Choosing another one loads its own values.");
         menuButton(rInst, wide(instrumentName(inst())), [this, rInst](HWND h) {
             std::vector<std::wstring> it;
             for (int i = 0; i < kNumInstruments; ++i) it.push_back(wide(instrumentName(static_cast<InstrumentType>(i))));
@@ -399,6 +456,7 @@ private:
             return SetupAction::SelectInstrument;
         });
         const RECT rSet = next(120);
+        about(rSet, L"String set", L"Fills the table with the gauges and materials of a ready-made set.");
         menuButton(rSet, L"String set", [this, rSet](HWND h) {
             std::vector<std::wstring> it{L"Instrument's own strings"};
             std::vector<const StringSetPreset*> sets{nullptr};
@@ -411,6 +469,7 @@ private:
             return SetupAction::None;
         });
         const RECT rTun = next(100);
+        about(rTun, L"Tuning", L"Tunes all strings at once: standard, lowered, drop and open tunings.");
         menuButton(rTun, L"Tuning", [this, rTun](HWND h) {
             const int nc = courses();
             std::vector<std::wstring> it{L"Standard", L"Half step down", L"Whole step down", L"Two steps down", L"Half step up"};
@@ -427,6 +486,7 @@ private:
             return SetupAction::None;
         });
         const RECT rDet = next(130);
+        about(rDet, L"Out of tune", L"Puts the strings slightly or badly out of tune, by chance each time, or changes the reference pitch.");
         menuButton(rDet, L"Out of tune", [this, rDet](HWND h) {
             const int s = popup(h, rDet, {L"In tune", L"", L"Slightly off (up to 6 cents)", L"Needs tuning (up to 18 cents)",
                                           L"Campfire guitar (up to 40 cents)", L"Awful (up to 90 cents)", L"",
@@ -440,7 +500,9 @@ private:
             touch();
             return SetupAction::None;
         });
-        button(next(90), L"Reset all", [this](HWND) {
+        const RECT rAll = next(90);
+        about(rAll, L"Reset all", L"Puts every value on this page back to the instrument's own.");
+        button(rAll, L"Reset all", [this](HWND) {
             m_.build = BuildOverrides{};
             m_.fretboardRadiusM = 0.0;
             m_.tremolo = 0;
@@ -450,9 +512,13 @@ private:
             return SetupAction::None;
         });
         x += 54;
-        button(next(80), L"Open\u2026", [](HWND) { return SetupAction::LoadPreset; });
-        button(next(80), L"Save\u2026", [](HWND) { return SetupAction::SavePreset; });
-        button(next(100), L"Strum", [](HWND) { return SetupAction::Strum; }, true);
+        const RECT rOpen = next(80), rSave = next(80), rStrum = next(100);
+        about(rOpen, L"Open", L"Opens a saved guitar with all its settings.");
+        about(rSave, L"Save", L"Saves this guitar with all its settings. The plugin can open the file too.");
+        about(rStrum, L"Strum", L"Strums the guitar as it is set up now.");
+        button(rOpen, L"Open\u2026", [](HWND) { return SetupAction::LoadPreset; });
+        button(rSave, L"Save\u2026", [](HWND) { return SetupAction::SavePreset; });
+        button(rStrum, L"Strum", [](HWND) { return SetupAction::Strum; }, true);
     }
 
     void setNote(int c, int n) {
@@ -477,6 +543,15 @@ private:
             const StringParams& d = defStr(c);
             const StringParams& s = curStr(c);
             const auto mat = static_cast<StringMaterial>(b.material[c]);
+            static constexpr const wchar_t* kColTip[9] = {
+                L"", L"The note of the open string. The tension follows, so the string always lands on its note.",
+                L"How far this string is out of tune, in cents (hundredths of a semitone).",
+                L"Thickness. Type .046 or 46 for inches, 1.2mm for millimetres. Thicker strings are tighter and fuller.",
+                L"What the string is made of.",
+                L"Share of the core wire in a wound string. A thinner core is more flexible and rings brighter.",
+                L"Moves this string's saddle back (+) or forward. It corrects notes that go sharp or flat up the neck.",
+                L"How hard the string pulls at this pitch.", L""};
+            for (int i = 1; i < 8; ++i) about(cell(i), L"String " + std::to_wstring(row + 1) + L": " + kHead[i], kColTip[i]);
             SelectObject(hdc_, fSmall_);
             text({x0 + 8, y, x0 + kX[1], y + rowH}, std::to_wstring(row + 1), kSoft, DT_LEFT);
             {   // open note
@@ -589,6 +664,7 @@ private:
         numRow(cx[1], y, L"Angle over saddle", {&b.breakAngleDeg, 1.0, lo.breakAngleRad * 180.0 / kPi, kBreakAngle, 1.0, 0, L"\u00B0"});
         if (!electric()) numRow(cx[1], y, L"Saddle height", {&b.saddleHeight, 1000.0, lo.saddleHeightM, kSaddleHeight, 0.5, 1, L"mm"});
         label(cx[1], y, 130, L"Frets");
+        about({cx[1], y, cx[1] + kColW, y + kRow}, L"Frets", tips::kFretless);
         {
             Cell c;
             c.id = nextId_++; c.r = {cx[1] + kColW - kValW, y + 1, cx[1] + kColW, y + kRow - 1};
@@ -630,6 +706,12 @@ private:
             label(cx[2], y, 100, kRowL[r]);
             for (int i = 0; i < 3; ++i) {
                 const RECT rc{px + i * pw, y + 1, px + (i + 1) * pw - 6, y + kRow - 1};
+                static constexpr const wchar_t* kPuTip[4] = {
+                    L"Single coils are bright and clear, humbuckers thicker, a P90 lies between them.",
+                    L"Distance from the saddle. Nearer to it is brighter, farther away rounder.",
+                    L"Gap between the string and the pickup. Closer is louder and picks up more of the string's distortion.",
+                    L"Strength of the pickup compared with this guitar's own."};
+                about(rc, std::wstring(kPu[i]) + L" pickup: " + kRowL[r], kPuTip[r]);
                 if (r == 0) enumCell(rc, &b.pickupType[i], kNumPickupTypes, static_cast<int>(hum ? PickupType::Humbucker : PickupType::SingleCoil),
                                      [](int k) { return pickupTypeInfo(static_cast<PickupType>(k)).label; });
                 else if (r == 1) { // shown as the distance from the saddle
@@ -658,6 +740,7 @@ private:
         numRow(cx[2], y, L"Neck stiffness", {&b.neckStiffness, 100.0, 1.0, kNeck, 5.0, 0, L"%"});
         numRow(cx[2], y, L"Neck weight", {&b.neckMass, 100.0, 1.0, kNeck, 5.0, 0, L"%"});
         label(cx[2], y, 84, L"Bridge");
+        about({cx[2], y, cx[2] + kColW, y + kRow}, L"Bridge", tips::bridge(m_.tremolo));
         menuCell({cx[2] + 84, y + 1, cx[2] + kColW, y + kRow - 1},
                  m_.tremolo == 2 ? L"Floating tremolo" : m_.tremolo == 1 ? L"Decked tremolo" : L"Hardtail", m_.tremolo != 0,
                  {L"Hardtail", L"Decked tremolo", L"Floating tremolo"}, m_.tremolo, [this](int s) { m_.tremolo = s; }, [this] { m_.tremolo = 0; });

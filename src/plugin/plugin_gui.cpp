@@ -3,6 +3,8 @@
 #include "core/acoustic_body.h"
 #include "plugin_params.h"
 #include "ui/fretboard.h"
+#include "ui/tips.h"
+#include "ui/tooltip.h"
 
 #include <commdlg.h>
 #include <windowsx.h>
@@ -40,44 +42,48 @@ struct Item {
 
 struct Text { RectF r; std::wstring s; Type t; Col c; bool wrap; };
 
-// One line about the control under the mouse
-const wchar_t* helpFor(int id) {
+// What a parameter does; option = the value that an option button sets, or the current one
+const wchar_t* aboutParam(int id, int option) {
     switch (id) {
-    case kParamPluckStyle: return L"What strikes the string";
-    case kParamTouch:      return L"Overall picking force: soft to firm";
-    case kParamHumanize:   return L"Small differences in force, place and timing between strokes";
-    case kParamPickPos:    return L"Where the string is struck; you can also drag the pick on the guitar";
-    case kParamPalmMute:   return L"Weight of the palm on the strings (also breath controller, CC2)";
-    case kParamPalmDistMm: return L"Distance of the palm from the saddle (also CC11)";
-    case kParamPlayMode:   return L"How notes are played. The key next to a name switches to it while you play";
-    case kParamHarmonicQ:  return L"Which harmonic: 2 = octave, 3 = octave and a fifth, 4 = two octaves\u2026";
-    case kParamHarmOffMm:  return L"How far the touching finger or thumb misses the exact node";
-    case kParamSlideMs:    return L"Time a slide takes from fret to fret";
-    case kParamSqueak:     return L"Finger or slide noise on wound strings";
-    case kParamStrumMs:    return L"Time the pick takes to cross all strings";
-    case kParamStrumAlt:   return L"Alternate down and up strokes on the strum key";
-    case kParamStrumKey:   return L"Hold a chord below this key; it and the 11 keys above strum, chuck and arpeggiate";
-    case kParamWheelMode:  return L"Pitch wheel: bend the last string, move the tremolo arm, or one bend per note (MPE)";
-    case kParamVibRateHz:  return L"Vibrato speed; the mod wheel sets the amount";
-    case kParamPickupSel:  return L"Pickups in use; you can also click them on the guitar";
-    case kParamElecVol:    return L"The guitar's own volume knob";
-    case kParamElecTone:   return L"The guitar's own tone knob";
-    case kParamTrebleBleed: return L"Capacitor across the volume knob: keeps the treble when you turn down";
-    case kParamCableCapPf: return L"Cable capacitance: a longer cable is darker";
-    case kParamPoleOffsetMm: return L"Sideways offset between strings and pickup poles";
-    case kParamAmpLoad:    return L"Input the guitar is plugged into: 1 M\u03A9 is normal, 68 k\u03A9 is darker";
-    case kParamTremolo:    return L"On a floating bridge, bending one string detunes the others. The wheel moves the arm in Whammy mode";
-    case kParamFbRadius:   return L"Curve of the fretboard: high bends choke out on a small radius";
-    case kParamFretless:   return L"No frets: notes glide to where the finger lands";
-    case kParamNeckDeadSpots: return L"Frets where the neck soaks up the string's energy, as on real solid bodies";
-    case kParamAction:     return L"String height: low buzzes when played hard, high stays clean";
-    case kParamBodyOutput: return L"Microphones in front of the body, or the under-saddle pickup through an impulse response";
-    case kParamMicPreset:  return L"Where the stereo microphones stand";
-    case kParamHBridge:    return L"Lets the bridge also rock sideways";
-    case kParamElecOutput: return L"The second output of the plugin always carries the dry line signal";
-    case kParamLineTrim:   return L"0 dB is right for amp sims that expect 12.2 dBu at full scale";
-    case kParamRoom:       return L"Small room around the amp or the microphones";
-    case kParamGainDb:     return L"Level of the main output";
+    case kParamPluckStyle: return tips::pluck(option);
+    case kParamPlayMode:   return tips::playMode(option);
+    case kParamWheelMode:  return tips::wheel(option);
+    case kParamPickupSel:  return tips::pickup(option);
+    case kParamMicPreset:  return tips::mics(option);
+    case kParamBodyOutput: return tips::soundFrom(option);
+    case kParamElecOutput: return tips::output(option);
+    case kParamTremolo:    return tips::bridge(option);
+    case kParamTouch:      return tips::kTouch;
+    case kParamHumanize:   return tips::kHumanize;
+    case kParamPickPos:    return tips::kPickPos;
+    case kParamPalmMute:   return tips::kPalmMute;
+    case kParamPalmDistMm: return tips::kPalmDist;
+    case kParamHarmonicQ:  return tips::kHarmNumber;
+    case kParamHarmOffMm:  return tips::kHarmOffset;
+    case kParamSlideMs:    return tips::kSlideMs;
+    case kParamSqueak:     return tips::kSqueak;
+    case kParamStrumMs:    return tips::kStrumMs;
+    case kParamStrumAlt:   return tips::kStrumAlt;
+    case kParamStrumKey:   return tips::kStrumKey;
+    case kParamVibRateHz:  return tips::kVibrato;
+    case kParamElecVol:    return tips::kVolume;
+    case kParamElecTone:   return tips::kTone;
+    case kParamTrebleBleed: return tips::kBleed;
+    case kParamCableCapPf: return tips::kCable;
+    case kParamPoleOffsetMm: return tips::kPoles;
+    case kParamAmpLoad:    return tips::kLoad;
+    case kParamFbRadius:   return tips::kFbRadius;
+    case kParamFretless:   return tips::kFretless;
+    case kParamNeckDeadSpots: return tips::kDeadSpots;
+    case kParamAction:     return tips::kAction;
+    case kParamHBridge:    return tips::kRocking;
+    case kParamLineTrim:   return tips::kTrim;
+    case kParamAmpGain:    return tips::kGain;
+    case kParamAmpBass:    return tips::kBass;
+    case kParamAmpMid:     return tips::kMid;
+    case kParamAmpTreble:  return tips::kTreble;
+    case kParamRoom:       return tips::kRoom;
+    case kParamGainDb:     return tips::kMaster;
     default: return L"";
     }
 }
@@ -160,6 +166,7 @@ struct PluginGui::Impl {
     float mx = -1, my = -1;
     Fretboard::Hit over{};
     bool tracking = false;
+    Tooltip tooltip;
 
     enum class Drag { None, Param, Pick, Strum } drag = Drag::None;
     int dragId = -1, lastCourse = -1;
@@ -336,8 +343,9 @@ struct PluginGui::Impl {
         Painter pt(g, fonts);
         paintHeader(pt);
         paintStage(pt);
+        if (!stageOnly) paintPanel(pt);
+        tooltip.paint(pt, RectF(0, 0, kW, kH));
         if (stageOnly) return;
-        paintPanel(pt);
         const bool all = !clip || (clip->left <= 0 && clip->top <= 0 && clip->right >= static_cast<LONG>(pxW) && clip->bottom >= static_cast<LONG>(pxH));
         if (all) for (int k = 0; k < kNumParams; ++k) shown[k] = p(k); // else the timer still has to repaint the rest
     }
@@ -428,20 +436,42 @@ struct PluginGui::Impl {
         using Part = Fretboard::Part;
         if (!message.empty()) return message;
         if (drag == Drag::Pick || over.part == Part::Pick) return L"Drag the marker to where the strings should be struck: bright near the bridge, round near the neck";
-        if (drag == Drag::Param) return helpFor(dragId);
         if (over.part == Part::Fret)
             return keyName(link.openNote(over.course) + over.fret) + (over.fret ? L", fret " + std::to_wstring(over.fret) : std::wstring(L", open string")) + L". Hold to let it ring";
         if (over.part == Part::Strings) return L"Drag across the strings to strum";
-        const Item* it = itemAt(mx, my);
+        return {};
+    }
+
+    // What the control under the mouse does
+    Tip tipNow() const {
+        const Item* it = drag == Drag::None ? itemAt(mx, my) : nullptr;
         if (!it) return {};
+        Tip t;
+        t.at = it->r;
+        t.title = it->label;
         switch (it->what) {
-        case What::SetupOpen: return L"Open a guitar setup (.json) saved by the app or by this plugin";
-        case What::SetupSave: return L"Save this guitar with all its settings; the app opens it too";
-        case What::IrLoad: return L"A measured body response, for example one made with physguitar_irtool";
-        case What::GuitarMenu: case What::GuitarPrev: case What::GuitarNext: return L"Choose the guitar";
-        case What::Knob: return std::wstring(helpFor(it->id)) + (*helpFor(it->id) ? L". " : L"") + L"Double-click resets, Shift is fine";
-        default: return it->id >= 0 ? helpFor(it->id) : L"";
+        case What::GuitarMenu: t.text = tips::guitar(pi(kParamInstrument)); t.how = L"Click to choose another guitar"; break;
+        case What::GuitarPrev: t.title = L"Previous guitar"; t.text = L"Goes to the guitar before this one in the list."; break;
+        case What::GuitarNext: t.title = L"Next guitar"; t.text = L"Goes to the guitar after this one in the list."; break;
+        case What::Page: {
+            static constexpr const wchar_t* k[3] = {L"How the guitar is played: picking, techniques, strumming and bending.",
+                                                    L"The guitar itself: pickups or microphones, neck, bridge and setup files.", L"What leaves the plugin: line out or amp, room and level."};
+            t.text = tips::pick(k, static_cast<int>(it->value));
+            break;
         }
+        case What::SetupOpen: t.title = L"Open setup"; t.text = L"Opens a guitar saved by the app or by this plugin: strings, tuning, woods, pickups and settings."; break;
+        case What::SetupSave: t.title = L"Save setup"; t.text = L"Saves this guitar with all its settings. The app can open the file too."; break;
+        case What::IrLoad: t.title = L"Body impulse response"; t.text = tips::kLoadIr; break;
+        case What::IrClear: t.title = L"Remove"; t.text = L"Takes the impulse response out: you hear the bare pickup."; break;
+        case What::Knob: t.text = aboutParam(it->id, 0); t.how = tips::kKnobHow; break;
+        case What::Option:
+            t.text = aboutParam(it->id, static_cast<int>(it->value));
+            if (it->id == kParamPlayMode) t.how = L"The key next to the name switches to it while you play";
+            break;
+        case What::Select: case What::Toggle: t.text = aboutParam(it->id, pi(it->id)); t.how = tips::kChoiceHow; break;
+        case What::None: break;
+        }
+        return t;
     }
 
     void paintItem(Painter& pt, const Item& it) {
@@ -597,6 +627,7 @@ struct PluginGui::Impl {
     void down(float x, float y, bool twice) {
         using Part = Fretboard::Part;
         mx = x; my = y;
+        tooltip.dismiss();
         endDrag();
         layout();
         syncBoard();
@@ -678,6 +709,7 @@ struct PluginGui::Impl {
         if (drag != Drag::None) { drag = Drag::None; redraw(); }
     }
     void rightDown(float x, float y) { // back to the default
+        tooltip.dismiss();
         layout();
         const Item* it = itemAt(x, y);
         if (it && it->id >= 0 && it->id != kParamInstrument) setOnce(it->id, kParamDefs[it->id].defV);
@@ -709,6 +741,7 @@ struct PluginGui::Impl {
             meters |= v > 1e-3 || pk[k] > 1e-3;
             pk[k] = v > 1e-3 ? v : 0.0;
         }
+        if (tooltip.track(tipNow(), now)) redraw();
         if (!IsWindowVisible(hwnd)) return;
         if (!message.empty() && now > messageUntil) { message.clear(); redraw(); }
         for (int k = 0; k < kNumParams; ++k) if (std::abs(shown[k] - p(k)) > 1e-9) { redraw(); return; }

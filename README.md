@@ -131,8 +131,8 @@ cmake --build build
 ### Deliverables in `build/`
 - **`build/PhysicalGuitarApp.exe`** — Real-time standalone Windows app (low-latency WASAPI audio, USB MIDI input): 10 instruments, the whole string from nut to saddle drawn to scale with its live vibration, pickups or soundhole, pick and palm position (click a fret to play it, drag across the strings over the body to strum), chord pads, and three cards: Playing, Guitar and Output (Line Out / Amp switch, tone, room, level meter, recorder). Guitar Pro tab player with a scrolling tab staff.
   - Keys: Z–M and Q–P play notes with the digits 2 3 5 6 7 9 0 as black keys, Shift = harder, Space = strum, ↑/↓ = bend, F1–F12 = technique, Ctrl+1…0 = guitar, Ctrl+L = Line Out / Amp, Ctrl+R = record, Ctrl+F = fretless, Ctrl+P = side view of the string, Ctrl+Space = chord loop, ←/→ = chord pad.
-  - Mouse: drag a knob up or down (Shift = fine) or use the wheel; right-click or double-click = its default. Drag the pick marker above the strings to move the pick. Right-click a chord pad = upstroke.
-  - `--snapshot out.png [--view 0|1|2|3] [--instrument N] [--line-out] [--chords] [--side-view] [--size WxH] [--tab file] [--click X,Y] [--shift-click X,Y]` paints one frame to a PNG without a window or sound.
+  - Mouse: drag a knob up or down (Shift = fine) or use the wheel; right-click or double-click = its default. Drag the pick marker above the strings to move the pick. Right-click a chord pad = upstroke. Rest the mouse on any knob or button to read what it does.
+  - `--snapshot out.png [--view 0|1|2|3] [--instrument N] [--line-out] [--chords] [--side-view] [--size WxH] [--tab file] [--click X,Y] [--shift-click X,Y] [--hover X,Y]` paints one frame to a PNG without a window or sound.
 - **DAW instrument plugins**, three formats of the same plugin code (see [Plugins for DAWs](#plugins-for-daws)):
   - **`build/PhysicalGuitar.vst3`** — **VST3** (Ableton Live, Cubase, FL Studio, REAPER, Studio One, Bitwig…).
   - **`build/PhysicalGuitar.clap`** — **CLAP 1.2.2** (REAPER, Bitwig, FL Studio, Studio One…).
@@ -164,7 +164,7 @@ New-Item -ItemType Directory -Force "C:\Program Files\Common Files\LV2" | Out-Nu
 ```
 
 - Each format is self-contained (no VC++ redistributable, and the VST3 / LV2 do not need the CLAP installed). A CPU with AVX2 is required.
-- **Plugin window (VST3 and CLAP, Windows):** the strings over the fretboard, live and playable with the mouse, above three pages: *Playing*, *Guitar* and *Output*. It resizes from 70 % to 300 %, opens and saves the same guitar setup files (JSON) as the app, and loads a body IR. Every move of a knob reaches the DAW as an automatable gesture. The LV2 has no window of its own: the host shows its parameter list.
+- **Plugin window (VST3 and CLAP, Windows):** the strings over the fretboard, live and playable with the mouse, above three pages: *Playing*, *Guitar* and *Output*. It resizes from 70 % to 300 %, opens and saves the same guitar setup files (JSON) as the app, and loads a body IR. Every move of a knob reaches the DAW as an automatable gesture, and every control explains itself when the mouse rests on it. The LV2 has no window of its own: the host shows its parameter list.
 - LV2: a keyswitch changes the play mode, but the *Play Mode* control in the DAW does not follow (LV2 plugins cannot move their own controls).
 - **SDKs:** the first configure downloads pinned versions of [clap-wrapper](https://github.com/free-audio/clap-wrapper), [CLAP](https://github.com/free-audio/clap), the [VST3 SDK 3.8](https://github.com/steinbergmedia/vst3sdk) (all MIT) and the [LV2 headers](https://github.com/lv2/lv2) (ISC) into `build/_deps`; licences are in `.licenses/`. To build without them: `-DPHYSGUITAR_BUILD_VST3=OFF -DPHYSGUITAR_BUILD_LV2=OFF`.
 - **Not built:** AU (Logic, GarageBand) needs a Mac, AAX (Pro Tools) needs Avid's SDK and signing, and VST2 is no longer licensed by Steinberg.

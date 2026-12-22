@@ -2,6 +2,7 @@
 
 #include "app/audio_output.h"
 #include "ui/look.h"
+#include "ui/tooltip.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -203,6 +204,22 @@ public:
         hoverPt_ = {mx, my};
     }
 
+    // What the control under the mouse does
+    look::Tip tip() const {
+        if (openMenu_ != OpenMenu::None) return {};
+        const struct { const RECT& r; const wchar_t *title, *text; } k[] = {
+            {rDropDriver_, L"Driver", L"Standard shares the device with other programs. Exclusive takes it over, for less delay."},
+            {rDropOutput_, L"Output device", L"The sound card, headphones or virtual cable that the guitar plays through."},
+            {rDropChannel_, L"Channels", L"Which outputs of the device are used."},
+            {rBtnCheck_, L"Test tone", L"Plays a short tone, to check the device and the channels."},
+            {rDropBuffer_, L"Buffer", L"Sound prepared in advance. Smaller answers your playing faster, larger avoids crackles and dropouts."},
+            {rDropMidi_, L"MIDI input", L"The keyboard or controller that plays the guitar."},
+            {rBtnRefresh_, L"Look for devices again", L"Finds sound and MIDI devices that were plugged in after the start."},
+            {rBtnDefault_, L"Reset audio settings", L"Standard driver, default device, channels 1/2 and a buffer of 1024 samples."}};
+        for (const auto& e : k) if (PtInRect(&e.r, hoverPt_)) return {look::toF(e.r), e.title, e.text, {}};
+        return {};
+    }
+
     void onMouseWheel(int delta) {
         if (openMenu_ == OpenMenu::None) return;
         const int total = static_cast<int>(currentMenuItems().size());
@@ -223,7 +240,7 @@ private:
 
     OpenMenu openMenu_ = OpenMenu::None;
     int menuScroll_ = 0;
-    POINT hoverPt_{0, 0};
+    POINT hoverPt_{-1, -1};
 
     RECT lastArea_{};
     RECT rAudioHdr_{};

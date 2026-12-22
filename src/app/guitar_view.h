@@ -14,6 +14,8 @@
 #include "core/string_vis.h"
 #include "ui/fretboard.h"
 #include "ui/look.h"
+#include "ui/tips.h"
+#include "ui/tooltip.h"
 
 #include <algorithm>
 #include <array>
@@ -316,6 +318,19 @@ public:
 
     bool isElectric() const { return electric_; }
 
+    // What the control under the mouse does; empty while one is being dragged
+    look::Tip tip(const GuitarModel& m, const GuitarLive& live) const {
+        look::Tip t;
+        if (active_ != Ctl::Count) return t;
+        for (const Item& it : items_)
+            if (look::in(it.r, hx_, hy_)) {
+                t.at = it.r;
+                describe(t, it, m, live);
+                break;
+            }
+        return t;
+    }
+
 private:
     static constexpr float kMargin = 28.0f, kPadsH = 60.0f, kPanelH = 312.0f, kStatusH = 30.0f, kRow = 28.0f;
 
@@ -456,6 +471,92 @@ private:
         }
     }
 
+    static void describe(look::Tip& t, const Item& it, const GuitarModel& m, const GuitarLive& live) {
+        using look::wide;
+        const int o = it.option, v = it.ctl < Ctl::NumValues ? m.i(it.ctl) : 0;
+        const CtlSpec s = ctlSpec(it.ctl);
+        t.title = wide(s.label);
+        if (it.ctl < Ctl::NumValues) t.how = s.kind == CtlKind::Slider ? tips::kKnobHow : s.kind == CtlKind::Segments ? L"" : tips::kChoiceHow;
+        auto say = [&](const wchar_t* text) { t.text = text; };
+        auto full = [&](std::wstring title, const wchar_t* text, const wchar_t* how = L"") { t.title = std::move(title); t.text = text; t.how = how; };
+        auto chord = [&](int pad) { return wide(chordName(live.chords->pads[static_cast<size_t>(pad)])); };
+        switch (it.ctl) {
+        case Ctl::Instrument: full(look::guitarTitle(o), tips::guitar(o)); t.how = L"Ctrl+" + std::to_wstring((o + 1) % 10); break;
+        case Ctl::Technique: t.title += L": " + valueText(it.ctl, m[it.ctl]); say(tips::playMode(v)); t.how = L"Click to choose. F1\u2013F12 choose too. Right-click = default"; break;
+        case Ctl::PluckStyle: full(wide(s.opts[o].text), tips::pluck(o)); break;
+        case Ctl::Pickup: full(wide(s.opts[o].text), tips::pickup(o)); break;
+        case Ctl::WheelMode: say(tips::wheel(v)); break;
+        case Ctl::Mics: say(tips::mics(v)); break;
+        case Ctl::BodyOut: say(tips::soundFrom(v)); break;
+        case Ctl::Tremolo: say(tips::bridge(v)); break;
+        case Ctl::OutMode: full(o ? L"Amp" : L"Line out", tips::output(o), L"Ctrl+L switches"); break;
+        case Ctl::PickPos: say(tips::kPickPos); break;
+        case Ctl::PalmMute: say(tips::kPalmMute); break;
+        case Ctl::Touch: say(tips::kTouch); break;
+        case Ctl::Humanize: say(tips::kHumanize); break;
+        case Ctl::Action: say(tips::kAction); break;
+        case Ctl::Fretless: say(tips::kFretless); break;
+        case Ctl::StrumMs: say(tips::kStrumMs); break;
+        case Ctl::StrumAlt: say(tips::kStrumAlt); break;
+        case Ctl::SlideMs: say(tips::kSlideMs); break;
+        case Ctl::Squeak: say(tips::kSqueak); break;
+        case Ctl::VibRate: say(tips::kVibrato); break;
+        case Ctl::Volume: say(tips::kVolume); break;
+        case Ctl::Tone: say(tips::kTone); break;
+        case Ctl::Cable: say(tips::kCable); break;
+        case Ctl::Load: say(tips::kLoad); break;
+        case Ctl::Bleed: say(tips::kBleed); break;
+        case Ctl::PoleOffset: say(tips::kPoles); break;
+        case Ctl::DeadSpots: say(tips::kDeadSpots); break;
+        case Ctl::HBridge: say(tips::kRocking); break;
+        case Ctl::Trim: say(tips::kTrim); break;
+        case Ctl::AmpGain: say(tips::kGain); break;
+        case Ctl::AmpBass: say(tips::kBass); break;
+        case Ctl::AmpMid: say(tips::kMid); break;
+        case Ctl::AmpTreble: say(tips::kTreble); break;
+        case Ctl::Room: say(tips::kRoom); break;
+        case Ctl::Master: say(tips::kMaster); break;
+        case Ctl::LoopTempo: say(L"Speed of the loop, in beats per minute."); break;
+        case Ctl::LoopPattern: say(L"The strumming or picking rhythm played on every chord of the loop."); break;
+        case Ctl::LoopSwing: say(L"Plays every second eighth note later: from even to a shuffle."); break;
+        case Ctl::LoopLevel: say(L"How hard the loop is strummed."); break;
+        case Ctl::LoopRepeat: say(L"Starts the loop again when it ends. Off = plays it once."); break;
+        case Ctl::LoadIr: full(L"Body impulse response", tips::kLoadIr, live.irName.empty() ? L"" : L"Right-click removes it"); break;
+        case Ctl::PresetOpen: full(L"Open preset", L"Opens a saved guitar with all its settings and chords.", L"Ctrl+Shift+O, or drop the file on the window"); break;
+        case Ctl::PresetSave: full(L"Save preset", L"Saves this guitar with all its settings and chords. The plugin can open the file too.", L"Ctrl+S"); break;
+        case Ctl::Record:
+            if (live.recordSec >= 0.0) full(L"Stop and save", L"Ends the recording and saves it.", L"Ctrl+R");
+            else full(L"Record", m.i(Ctl::OutMode) == 1 && isElectricInstrument(static_cast<InstrumentType>(m.i(Ctl::Instrument)))
+                          ? L"Records what you hear to a WAV file, and the dry line out to a second one." : L"Records what you hear to a WAV file.", L"Ctrl+R");
+            break;
+        case Ctl::Scope:
+            if (o == static_cast<int>(Strip::SideView)) full(L"Side view", L"Shows the loudest string from the side, over its frets.", L"Ctrl+P switches");
+            else full(L"Waveform", L"Shows the sound that is playing.", L"Ctrl+P switches");
+            break;
+        case Ctl::TabStrip: full(L"Tab player", L"Opens the Tab Player page."); break;
+        case Ctl::Chord: full(chord(o), L"Strums this chord and makes it the current one.", L"Right-click = upstroke. Space strums it again"); break;
+        case Ctl::LoopPlay:
+            if (live.playStep >= 0) full(L"Stop loop", L"Stops the chord loop.", L"Ctrl+Space");
+            else full(L"Play loop", live.chords->numSteps ? L"Plays the chord loop. Edit chords changes it." : L"The loop is empty. Put chords into it with Edit chords.", L"Ctrl+Space");
+            break;
+        case Ctl::ChordEdit: t.title = L"Edit chords"; say(L"Change the chords on the pads and build a loop from them. Click again to go back."); break;
+        case Ctl::ChordRoot: full(wide(pitchClassName(o)), L"Root note of the chord on this pad."); break;
+        case Ctl::ChordKind: full(wide(kChordTypes[o].label), L"Kind of chord on this pad: together with the root note it makes the chord."); break;
+        case Ctl::ShapePrev: full(L"Previous shape", L"The same chord, fingered another way."); break;
+        case Ctl::ShapeNext: full(L"Next shape", L"The same chord, fingered another way."); break;
+        case Ctl::ChordHear: full(L"Hear it", L"Strums the chord on this pad.", L"Right-click = upstroke"); break;
+        case Ctl::KeyFill: full(L"Fill the pads", L"Replaces all ten chords with those of a key, or with the open chords."); break;
+        case Ctl::LoopStep: full(chord(live.chords->steps[o].pad), L"A step of the loop. Click it to change its length or place.", L"Right-click removes it"); break;
+        case Ctl::LoopAdd: full(L"Add " + chord(live.activeChord), L"Puts the current chord at the end of the loop."); break;
+        case Ctl::LoopBeats: full(L"Step length", L"How many beats the selected step of the loop lasts."); break;
+        case Ctl::LoopLeft: full(L"Move left", L"Moves the selected step earlier in the loop."); break;
+        case Ctl::LoopRight: full(L"Move right", L"Moves the selected step later in the loop."); break;
+        case Ctl::LoopRemove: full(L"Remove", L"Takes the selected step out of the loop."); break;
+        case Ctl::LoopClear: full(L"Clear all", L"Empties the loop. The chords on the pads stay."); break;
+        case Ctl::Count: break;
+        }
+    }
+
     std::wstring helpLine(const GuitarLive& live) const {
         using Part = look::Fretboard::Part;
         const auto a = boardHover();
@@ -463,9 +564,6 @@ private:
         if (a.part == Part::Strings) return L"Drag across the strings to strum. A string sounds as if picked where you touch it";
         if (a.part == Part::Fret && !edit_)
             return look::wide(live.openNotes[static_cast<size_t>(a.course)]) + (a.fret ? L" string, fret " + std::to_wstring(a.fret) : std::wstring(L" string, open"));
-        for (const Item& it : items_)
-            if (look::in(it.r, hx_, hy_) && it.ctl < Ctl::NumValues && ctlSpec(it.ctl).kind == CtlKind::Slider)
-                return L"Drag up or down (Shift = fine) or scroll. Right-click or double-click puts the default back";
         return L"Z\u2013M, Q\u2013P and digits play (Shift = harder)    Space strums    \u2190 \u2192 chord    \u2191 \u2193 bend    F1\u2013F12 technique    Ctrl+Space loop    Ctrl+1\u20260 guitar";
     }
 

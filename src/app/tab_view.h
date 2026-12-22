@@ -12,6 +12,7 @@
 #include "tab/tab_model.h"
 #include "tab/tab_player.h"
 #include "ui/look.h"
+#include "ui/tooltip.h"
 
 #include <algorithm>
 #include <array>
@@ -185,6 +186,50 @@ public:
 
     bool isDragging() const {
         return draggingScrollV || draggingGridH || draggingSheetSel || draggingGridSel || draggingCustomSpeed;
+    }
+
+    void onMouseLeave() { if (!isDragging()) mouse_ = {-1, -1}; }
+
+    // What the button under the mouse does
+    look::Tip tip(bool playing) const {
+        if (isDragging() || speedMenuOpen) return {};
+        look::Tip t;
+        auto is = [&](const RECT& r, std::wstring title, const wchar_t* text, const wchar_t* how = L"") {
+            if (t || !PtInRect(&r, mouse_)) return;
+            t = {look::toF(r), std::move(title), text, how};
+        };
+        if (customSpeedOpen) {
+            const auto cr = layoutCustomPanel();
+            is(cr.btnClose, L"Close", L"Closes this panel. The speed stays as it is.");
+            is(cr.tabFixed, L"Fixed speed", L"Play at one speed all the time.");
+            is(cr.tabProg, L"Speed trainer", L"Loops the chosen bars and plays them a little faster after every few passes.");
+            if (!customProgressiveTab) {
+                is(cr.fixMinus, L"Slower", L"5 % slower. The pitch does not change.");
+                is(cr.fixPlus, L"Faster", L"5 % faster. The pitch does not change.");
+                is(cr.fixSlider, L"Speed", L"Drag to set the speed. The pitch does not change.");
+                is(cr.fixReset100, L"Back to 100%", L"Plays at the speed written in the tab.");
+                is(cr.btnApply, L"Done", L"Keeps this speed and closes the panel.");
+            } else {
+                static constexpr const wchar_t* kName[4] = {L"Start at", L"End at", L"Faster each step by", L"Repeats per step"};
+                static constexpr const wchar_t* kText[4] = {L"Speed of the first pass.", L"The speed you want to reach. The trainer stays there.",
+                                                            L"How much the speed goes up at each step.", L"How often the bars are played before the next step."};
+                for (int i = 0; i < 4; ++i) { is(cr.rowMinus[i], kName[i], kText[i]); is(cr.rowPlus[i], kName[i], kText[i]); }
+                is(cr.btnReset, L"Start again", L"Goes back to the starting speed.");
+                is(cr.btnApply, L"Start trainer", L"Starts looping the chosen bars at the starting speed.");
+            }
+            return t;
+        }
+        is(rBtnOpen, L"Open tab", L"Opens a Guitar Pro file.", L"Ctrl+O, or drop the file on the window");
+        is(rBtnPlay, playing ? L"Pause" : L"Play", playing ? L"Pauses the tab where it is." : L"Plays the tab on this guitar.", L"Enter or Space");
+        is(rBtnStop, L"Stop", L"Stops and goes back to the start.", L"Home");
+        is(rBtnFollow, L"Follow", L"Scrolls the page along with the music.");
+        is(rBtnLoop, L"Loop", L"Repeats the chosen bars, or the whole tab if none are chosen.", L"Drag across bars to choose them. Esc clears");
+        for (const RECT& r : {rBtnSpeed, rBtnSpeedDrop}) is(r, L"Speed", L"How fast the tab plays, and the speed trainer. The pitch does not change.");
+        is(rBtnZoomOut, L"Smaller", L"Makes the notation smaller.", L"Ctrl+wheel");
+        is(rZoomLabel, L"Zoom", L"Size of the notation. Click for 100 %.");
+        is(rBtnZoomIn, L"Larger", L"Makes the notation larger.", L"Ctrl+wheel");
+        is(rBtnLayout, L"Page layout", L"Switches between one page and two pages side by side.");
+        return t;
     }
 
     int selMinBar() const { return std::min(selBarA, selBarB); }

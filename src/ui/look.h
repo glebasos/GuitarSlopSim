@@ -197,6 +197,17 @@ public:
         ReleaseDC(nullptr, dc);
         return static_cast<float>(z.cx) / k;
     }
+    // Height that wrapped() text takes in a box w wide
+    float wrappedHeight(const std::wstring& s, Type t, float w) const {
+        const float k = scale();
+        HDC dc = GetDC(nullptr);
+        HGDIOBJ old = SelectObject(dc, fonts.get(t, k));
+        RECT r{0, 0, static_cast<LONG>(std::lround(w * k)), 0};
+        DrawTextW(dc, s.c_str(), static_cast<int>(s.size()), &r, DT_NOPREFIX | DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+        SelectObject(dc, old);
+        ReleaseDC(nullptr, dc);
+        return static_cast<float>(r.bottom) / k;
+    }
     void flush() {
         if (words_.empty()) return;
         HDC dc = g.GetHDC();

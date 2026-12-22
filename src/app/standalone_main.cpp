@@ -169,6 +169,10 @@ struct AppState {
     // UI state (main thread only). `ui` holds the value of every control of the Guitar tab.
     pg::ui::GuitarModel ui;
     pg::ui::GuitarView view;
+    pg::look::Tip tip;                 // for the control under the mouse, found while painting
+    pg::look::Tooltip tooltip;
+    POINT mouse{-1, -1};               // in the window, -1 = outside
+    bool mouseTracked = false;
     int lastSixIdx = 0;    // last 6-course instrument picked (restored after a bass / 7 / 8-string tab)
     int numCourses = 6;    // courses drawn on the fretboard
     double irPreparedRate = 0.0;
@@ -1571,8 +1575,7 @@ void paintTopNavBar(HDC hdc, const RECT& rc) {
     Gdiplus::Graphics g(hdc);
     Painter p(g, gUi.fonts);
     p.text(RectF(28, 0, 160, kTopBarH), L"PhysicalGuitar", Type::Title, ink());
-    POINT mouse{-1, -1};
-    if (gApp.hwnd && GetCursorPos(&mouse)) ScreenToClient(gApp.hwnd, &mouse);
+    const POINT mouse = gApp.mouse;
     static constexpr const wchar_t* kTabs[4] = {L"Guitar", L"Tab Player", L"Audio", L"Guitar Setup"};
     p.hline(0, static_cast<float>(rc.right), kTopBarH - 1);
     for (int i = 0; i < 4; ++i) {
@@ -1580,6 +1583,10 @@ void paintTopNavBar(HDC hdc, const RECT& rc) {
         St st;
         st.hover = PtInRect(&tr, mouse) != 0;
         p.tab(toF(tr), kTabs[i], gApp.activeTab == i, st);
+        static constexpr const wchar_t* kTabTips[4] = {
+            L"Play the guitar, choose how it is played and set its sound.", L"Open Guitar Pro tabs and let the guitar play them.",
+            L"Choose the sound output and the MIDI keyboard.", L"Build your own guitar: strings, tuning, neck, body and pickups."};
+        if (st.hover) gApp.tip = {toF(tr), kTabs[i], kTabTips[i], {}};
         if (i == 1 && gApp.tabPlaying.load(std::memory_order_relaxed)) // a tab is playing
             p.arrow(static_cast<float>(tr.left) + 3, 0.5f * static_cast<float>(tr.top + tr.bottom), 2, amber(), 3.5f);
     }
@@ -1588,6 +1595,7 @@ void paintTopNavBar(HDC hdc, const RECT& rc) {
     const auto st = gApp.audioCtrl.getStatus();
     const RECT rs = getTopStatusRect(rc);
     const bool hover = PtInRect(&rs, mouse) != 0;
+    if (hover) gApp.tip = {toF(rs), L"Sound output", L"Where the sound goes, how busy the processor is, and the MIDI input. Click to change them.", {}};
     std::wstring dev = st.activeDeviceName;
     if (dev.size() > 34) dev = dev.substr(0, 32) + L"\u2026";
     std::wstring s = st.active ? dev + fmt(L", %.4g kHz     CPU %.0f%%", st.sampleRate / 1000.0, gApp.cpuPct.load()) : std::wstring(L"No audio output");
@@ -1667,12 +1675,14 @@ void paintGuitarTab(HDC hdc, const RECT& area) {
     live.tabPlaying = tab;
     gApp.view.layout(area, gApp.ui, live, gApp.chordEdit, gApp.strip);
     gApp.view.paint(hdc, gUi.fonts, gApp.ui, live);
+    if (!gApp.tip && !gApp.draggingStrum) gApp.tip = gApp.view.tip(gApp.ui, live);
 }
 
 void paintTo(HDC hdc, const RECT& rc) {
     HBRUSH bg = CreateSolidBrush(pg::look::ref(pg::look::ground()));
     FillRect(hdc, &rc, bg);
     DeleteObject(bg);
+    gApp.tip = {};
     paintTopNavBar(hdc, rc);
 
     const RECT area = {0, kTopBarH, rc.right, rc.bottom};
@@ -1680,6 +1690,7 @@ void paintTo(HDC hdc, const RECT& rc) {
         gApp.audioView.paint(hdc, area, gUi.fonts,
                              gApp.audioCtrl.getStatus(),
                              gApp.masterPeak.load(std::memory_order_relaxed));
+        if (!gApp.tip) gApp.tip = gApp.audioView.tip();
     } else if (gApp.activeTab == 1) {
         gApp.tabView.paint(hdc, area, gUi.fonts,
                            gApp.song.get(),
@@ -1692,11 +1703,19 @@ void paintTo(HDC hdc, const RECT& rc) {
                            gApp.tabLiveSpeed.load(std::memory_order_relaxed),
                            gApp.tabLoopPass.load(std::memory_order_relaxed),
                            gApp.masterPeak.load(std::memory_order_relaxed));
+        if (!gApp.tip) gApp.tip = gApp.tabView.tip(gApp.tabPlaying.load(std::memory_order_relaxed));
     } else if (gApp.activeTab == 3) {
         gApp.setupView.sync(currentSetup());
         gApp.setupView.paint(hdc, area, gUi.fonts);
+        if (!gApp.tip) gApp.tip = gApp.setupView.tip();
     } else {
         paintGuitarTab(hdc, area);
+    }
+    gApp.tooltip.track(gApp.tip, GetTickCount64());
+    if (gApp.tooltip.shown()) {
+        Gdiplus::Graphics g(hdc);
+        pg::look::Painter p(g, gUi.fonts);
+        gApp.tooltip.paint(p, pg::look::toF(rc));
     }
 }
 
@@ -1889,6 +1908,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int mx = static_cast<short>(LOWORD(lp)), my = static_cast<short>(HIWORD(lp));
         POINT pt{mx, my};
         bool rightBtn = (msg == WM_RBUTTONDOWN);
+        gApp.tooltip.dismiss();
 
         auto inRect = [&](RECT r) { return PtInRect(&r, pt) != 0; };
 
@@ -1953,6 +1973,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         int mx = static_cast<short>(LOWORD(lp));
         int my = static_cast<short>(HIWORD(lp));
+        gApp.mouse = {mx, my};
+        if (!gApp.mouseTracked) {
+            TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd, 0};
+            gApp.mouseTracked = TrackMouseEvent(&t) != 0;
+        }
         if (gApp.activeTab == 2) {
             gApp.audioView.onMouseMove(mx, my);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1975,6 +2000,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case WM_MOUSELEAVE: // nothing is under the mouse any more
+        gApp.mouseTracked = false;
+        gApp.mouse = {-1, -1};
+        gApp.view.setHover(-1, -1);
+        gApp.audioView.onMouseMove(-1, -1);
+        gApp.tabView.onMouseLeave();
+        if (!gApp.setupView.isDragging()) gApp.setupView.onMouseMove(-1, -1);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_LBUTTONUP:
     case WM_RBUTTONUP: {
         gApp.draggingStrum = false;
@@ -2180,12 +2214,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
-// PhysicalGuitarApp --snapshot out.png [--size WxH] [--view 0|1|2|3] [--instrument N] [--line-out] [--chords] [--side-view] [--click X,Y] [--shift-click X,Y] [--tab file.gp5]
+// PhysicalGuitarApp --snapshot out.png [--size WxH] [--view 0|1|2|3] [--instrument N] [--line-out] [--chords] [--side-view] [--click X,Y] [--shift-click X,Y] [--hover X,Y] [--tab file.gp5]
 // Paints one frame to a PNG with no window and no sound (documentation, layout checks).
 int snapshot(int argc, LPWSTR* argv) {
     int w = kWinW, h = kWinH, inst = 3;
     struct Click { int x, y; bool shift; };
     std::vector<Click> clicks;
+    POINT hover{-1, -1};
     for (int i = 3; i < argc; ++i) {
         const std::wstring k = argv[i];
         if (k == L"--line-out") { gApp.ui[Ctl::OutMode] = 0; continue; }
@@ -2194,6 +2229,7 @@ int snapshot(int argc, LPWSTR* argv) {
         if (i + 1 >= argc) break;
         const wchar_t* v = argv[++i];
         if (k == L"--click" || k == L"--shift-click") { int x = 0, y = 0; if (swscanf_s(v, L"%d,%d", &x, &y) == 2) clicks.push_back({x, y, k == L"--shift-click"}); }
+        else if (k == L"--hover") { int x = 0, y = 0; if (swscanf_s(v, L"%d,%d", &x, &y) == 2) hover = {x, y}; }
         else if (k == L"--size") swscanf_s(v, L"%dx%d", &w, &h);
         else if (k == L"--view") gApp.activeTab = std::clamp(_wtoi(v), 0, 3);
         else if (k == L"--instrument") inst = std::clamp(_wtoi(v), 0, pg::kNumInstruments - 1);
@@ -2245,6 +2281,16 @@ int snapshot(int argc, LPWSTR* argv) {
             applyTabViewAction(nullptr, gApp.tabView.onMouseUp(gApp.song.get(), gApp.tab.get()));
         }
         if (gApp.activeTab == 2) { gApp.audioView.onMouseDown(c.x, c.y); gApp.audioView.onMouseMove(c.x, c.y + 60); }
+        paintTo(hdc, RECT{0, 0, w, h});
+    }
+    if (hover.x >= 0) { // the mouse rests there until the tooltip comes up
+        gApp.mouse = hover;
+        gApp.view.setHover(hover.x, hover.y);
+        gApp.audioView.onMouseMove(hover.x, hover.y);
+        gApp.tabView.onMouseMove(hover.x, hover.y, gApp.song.get(), gApp.tab.get());
+        gApp.setupView.onMouseMove(hover.x, hover.y);
+        paintTo(hdc, RECT{0, 0, w, h});
+        Sleep(static_cast<DWORD>(pg::look::Tooltip::kDelayMs) + 50);
         paintTo(hdc, RECT{0, 0, w, h});
     }
     GdiFlush();

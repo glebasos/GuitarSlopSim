@@ -109,7 +109,7 @@ void drag(HWND w, int x0, int y0, int x1, int y1) {
     SendMessageW(w, WM_LBUTTONUP, 0, at(x1, y1));
 }
 // Paints the window into a bitmap: returns how many different colours it has, optionally saves it
-int shot(HWND w, const std::string& file = {}) {
+int shot(HWND w, const std::string& file = {}, std::vector<COLORREF>* pixels = nullptr) {
     RECT r;
     GetClientRect(w, &r);
     HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
@@ -118,6 +118,7 @@ int shot(HWND w, const std::string& file = {}) {
     SendMessageW(w, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
     std::vector<COLORREF> px;
     for (int y = 3; y < r.bottom; y += 9) for (int x = 3; x < r.right; x += 9) px.push_back(GetPixel(dc, x, y));
+    if (pixels) *pixels = px;
     std::sort(px.begin(), px.end());
     const int colours = static_cast<int>(std::unique(px.begin(), px.end()) - px.begin());
     SelectObject(dc, old);
@@ -220,6 +221,39 @@ int main(int argc, char** argv) {
         click(v, 500, 384);
         click(v, 59, 24);   // next guitar
         ok &= check("The arrows step through the guitars", a.value(0) == 1.0 && a.value(8) == 0.0);
+    }
+
+    // tooltips: not at once, up while the mouse rests on a control, gone after a click
+    {
+        a.process(400);
+        SendMessageW(v, WM_TIMER, 1, 0);
+        const auto rest = [&](int x, int y, DWORD ms, const char* name) {
+            SendMessageW(v, WM_MOUSEMOVE, 0, at(x, y));
+            SendMessageW(v, WM_TIMER, 1, 0);
+            Sleep(ms);
+            SendMessageW(v, WM_TIMER, 1, 0);
+            std::vector<COLORREF> px;
+            shot(v, shots.empty() ? "" : shots + "\\" + name, &px);
+            return px;
+        };
+        const auto differ = [](const std::vector<COLORREF>& p, const std::vector<COLORREF>& q) {
+            int n = 0;
+            for (size_t k = 0; k < p.size(); ++k) n += p[k] != q[k];
+            return n;
+        };
+        const auto before = rest(64, 458, 0, "tip_before.png");
+        const auto after = rest(64, 458, 520, "tip_knob.png");
+        const auto next = rest(500, 411, 0, "tip_option.png"); // straight on from a control with its box up
+        click(v, 500, 384);
+        SendMessageW(v, WM_MOUSEMOVE, 0, at(64, 458));
+        SendMessageW(v, WM_LBUTTONDOWN, MK_LBUTTON, at(64, 458));
+        SendMessageW(v, WM_LBUTTONUP, 0, at(64, 458));
+        const auto clicked = rest(64, 458, 520, "tip_clicked.png");
+        SendMessageW(v, WM_MOUSELEAVE, 0, 0);
+        SendMessageW(v, WM_TIMER, 1, 0);
+        const int up = differ(before, after), gone = differ(before, clicked);
+        ok &= check("A tooltip comes up when the mouse rests on a knob, and a click puts it away", up > 80 && differ(before, next) > 80 && gone < up / 2,
+                    std::to_string(up) + " and " + std::to_string(gone) + " of " + std::to_string(before.size()) + " points differ");
     }
 
     // the strings: a click on the neck sounds, the live picture arrives
