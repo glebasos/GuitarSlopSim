@@ -2,6 +2,7 @@
 
 #include "guitar_build.h"
 #include "guitar_types.h"
+#include "measured_guitar.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,9 +13,9 @@ namespace pg {
 // Path B: Clean Solid-Body Electric Guitar Output
 //
 // Components:
-//  1. Solid-body structural bank coupled at the bridge (wood-calibrated damping per Ryniewicz
-//     et al. 2024) + cantilevered neck flexural mobility preset (`makeNeckMobility`) for true
-//     stopping-fret dead spots (Fleischer & Zwicker 1998/1999; Pate et al. 2014).
+//  1. Solid-body structural bank coupled at the bridge (measured for the Strat, else hand-set with
+//     damping per Ryniewicz et al. 2024) + neck mobility at the nut and frets (`makeNeckMobility`)
+//     for true dead spots (Yudasaka et al. 2025; Fleischer & Zwicker 1998/1999; Pate et al. 2014).
 //  2. Electromagnetic Magnetic Pickups (Horton & Moore 2009; Paiva, Pakarinen & Valimaki 2012):
 //     - Spatial pole-piece aperture window + dual-coil humbucker comb spacing
 //     - Asymmetric vertical & symmetric horizontal nonlinear distance-dependent flux map
@@ -112,7 +113,8 @@ public:
         tone01_ = 0.85;
         rebuildCircuitMatrices();
 
-        // 2. Solid-body structural modes seen at the bridge.
+        // 2. Solid-body structural modes seen at the bridge: measured for the Strat (Yudasaka et al.
+        // 2025, measured_guitar.h), hand-set for the others.
         // Wood-dependent damping scaling calibrated to Ryniewicz et al. (2024, Table 3):
         //   Ash-body electric (Strat): lower damping (xi ~ 0.009) -> brighter, longer body ring
         //   Mahogany/Walnut-body (Les Paul): higher damping (xi ~ 0.020) -> ~2x faster body damping
@@ -137,7 +139,19 @@ public:
             {1150.0,0.022, 8.5, false},
         };
         modes_.clear();
-        for (const auto& t : traps) {
+        onePoint_ = type == InstrumentType::ElectricStrat;
+        if (onePoint_) {
+            // Measured at the bridge of a bolt-on solid body; one point, so all strings share it
+            for (const auto& t : measured_guitar::kBridge) {
+                StructuralMode m;
+                m.freqHz = t.freqHz;
+                m.zeta = t.zeta;
+                m.mass = 1.0;
+                updateModeCoefs(m);
+                for (int s = 0; s < nStr_; ++s) { m.phi[s] = t.v; m.phi[nStr_ + s] = t.h; }
+                modes_.push_back(m);
+            }
+        } else for (const auto& t : traps) {
             StructuralMode m;
             m.freqHz = t.f * bankFreqScale;
             m.zeta = t.zeta * woodDampScale;
@@ -266,40 +280,31 @@ public:
 
     const CircuitSpec& circuit() const { return ckt_; }
 
-    // Calibrated cantilevered neck flexural modes for electric guitar stopping-fret dead spots
-    // (Fleischer & Zwicker 1998/1999; Pate et al. 2014; Ryniewicz et al. 2024).
+    // Neck mobility at the nut and the frets. The Strat takes the bank measured on a bolt-on
+    // 25.5" solid body (measured_guitar.h, Yudasaka et al. 2025). No such data exist for the set neck
+    // and the basses, which keep hand-set vertical cantilever modes (Fleischer & Zwicker 1998/1999;
+    // Pate et al. 2014).
     static NeckMobilitySpec makeNeckMobility(InstrumentType type) {
         NeckMobilitySpec spec{};
         if (isBassInstrument(type)) {
             // Bolt-on 34" bass neck: long, heavy cantilever -> lower modes; the classic bass dead
-            // spot sits on the G string around frets 5-7 (C3-D3, ~131-147 Hz). Hand-set.
-            spec.enabled = true;
-            spec.heelFrac = 0.62; // ~fret 16-17 bolt-on heel
-            spec.modes[0] = { 78.0, 0.020, 0.90};
-            spec.modes[1] = {140.0, 0.016, 0.42}; // G-string fret 5-7 dead spot
-            spec.modes[2] = {300.0, 0.020, 0.65};
-        } else if (type == InstrumentType::Electric7String || type == InstrumentType::Electric8String) {
-            // Wider, stiffer multi-scale-style neck: Strat-like modes, ~20% heavier (hand-set)
-            spec.enabled = true;
-            spec.heelFrac = 0.58;
-            spec.modes[0] = {170.0, 0.020, 0.62};
-            spec.modes[1] = {285.0, 0.018, 0.44};
-            spec.modes[2] = {570.0, 0.022, 0.66};
+            // spot sits on the G string around frets 5-7 (C3-D3, ~131-147 Hz). Heel ~fret 16-17.
+            spec.setCantilever(0.62, {{{78.0, 0.020, 0.90}, {140.0, 0.016, 0.42}, {300.0, 0.020, 0.65}}});
         } else if (type == InstrumentType::ElectricLesPaulPAF) {
-            // Set mahogany neck: heavier modal mass & higher wood damping -> gentler, higher-pitched dead spots
+            // Set mahogany neck: heavier modal mass & higher wood damping -> gentler, higher-pitched
+            // dead spots (F4: G3 fret 10 / B3 fret 6). Heel ~fret 14-15.
+            spec.setCantilever(0.55, {{{198.0, 0.024, 0.65}, {348.0, 0.022, 0.45}, {535.0, 0.024, 0.55}}});
+        } else if (isElectricInstrument(type)) {
+            // Strat; the 7/8-strings' wider neck is taken as the same one ~20% heavier (hand-set)
+            const bool extended = type != InstrumentType::ElectricStrat;
+            static_assert(measured_guitar::kNeckModes <= NeckMobilitySpec::kMaxModes);
             spec.enabled = true;
-            spec.heelFrac = 0.55; // ~fret 14-15 set-neck heel
-            spec.modes[0] = {198.0, 0.024, 0.65};
-            spec.modes[1] = {348.0, 0.022, 0.45}; // subtle F4 dead spot (G3 fret 10 / B3 fret 6)
-            spec.modes[2] = {535.0, 0.024, 0.55};
-        } else if (type == InstrumentType::ElectricStrat) {
-            // Bolt-on maple neck: lighter modal mass (~1/3 neck mass per Fleischer & Zwicker 1998)
-            // -> classic Strat mid-neck D4 dead spot (Re[Y_neck] ~ 0.06-0.08 s/kg)
-            spec.enabled = true;
-            spec.heelFrac = 0.58; // ~fret 15-16 bolt-on heel
-            spec.modes[0] = {176.0, 0.018, 0.52}; // low-fret neck bend (~F3)
-            spec.modes[1] = {293.0, 0.016, 0.36}; // classic mid-neck dead spot (G3 fret 7 / B3 fret 3 = D4, T60 ~1.3s)
-            spec.modes[2] = {585.0, 0.020, 0.55}; // 3rd neck bending mode (~D5, Euler-Bernoulli ~2x f2)
+            spec.numModes = measured_guitar::kNeckModes;
+            for (int r = 0; r < spec.numModes; ++r) {
+                const auto& m = measured_guitar::kNeck[r];
+                spec.modes[r] = {m.freqHz * (extended ? 0.97 : 1.0), m.zeta, extended ? 1.2 : 1.0};
+                for (int f = 0; f <= kNumFrets; ++f) { spec.shapeV[r][f] = m.v[f]; spec.shapeH[r][f] = m.h[f]; }
+            }
         }
         return spec;
     }
@@ -315,8 +320,21 @@ public:
         return G_;
     }
 
+    // All saddles move as one point (one V and one H motion): the joint bridge solve is then 2x2
+    bool onePointBridge() const { return onePoint_; }
+
     std::array<double, kMaxBridgeCh> prepareFreeVelocities() {
         std::array<double, kMaxBridgeCh> vFree{};
+        if (onePoint_) {
+            double vV = 0.0, vH = 0.0;
+            for (auto& m : modes_) {
+                m.vFree = m.aV * m.v - m.aQ * m.q;
+                vV += m.phi[0] * m.vFree;
+                vH += m.phi[nStr_] * m.vFree;
+            }
+            for (int s = 0; s < nStr_; ++s) { vFree[s] = vV; vFree[nStr_ + s] = vH; }
+            return vFree;
+        }
         for (auto& m : modes_) {
             m.vFree = m.aV * m.v - m.aQ * m.q;
             for (int ch = 0; ch < nCh_; ++ch) {
@@ -327,9 +345,12 @@ public:
     }
 
     void finishBridgeStep(const std::array<double, kMaxBridgeCh>& fBridge) {
+        double fV = 0.0, fH = 0.0;
+        if (onePoint_) for (int s = 0; s < nStr_; ++s) { fV += fBridge[s]; fH += fBridge[nStr_ + s]; }
         for (auto& m : modes_) {
             double fm = 0.0;
-            for (int ch = 0; ch < nCh_; ++ch) fm += m.phi[ch] * fBridge[ch];
+            if (onePoint_) fm = m.phi[0] * fV + m.phi[nStr_] * fH;
+            else for (int ch = 0; ch < nCh_; ++ch) fm += m.phi[ch] * fBridge[ch];
             double vNew = m.vFree + m.gamma * fm;
             m.q += 0.5 * dt_ * (m.v + vNew);
             m.v = vNew;
@@ -663,6 +684,7 @@ private:
     double volume01_ = 1.0;
     double tone01_ = 0.85;
 
+    bool onePoint_ = false;
     std::vector<StructuralMode> modes_;
     std::array<std::array<double, kMaxBridgeCh>, kMaxBridgeCh> G_{};
     int nStr_ = kStdStrings, nCh_ = 2 * kStdStrings;

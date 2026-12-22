@@ -657,7 +657,30 @@ public:
             rhs[i] = vFreeS[i] - vFreeB[i] - gf;
         }
         std::array<double, kMaxBridgeCh> fCoup{};
-        if (hRigid_) {
+        if (isElectric_ && electricPath_.onePointBridge()) {
+            // Every string pulls on the same point: F_s = A_s^{-1} (rhs_s - w), w = G sum_s F_s the
+            // bridge velocity under the strings, (I + G S) w = G sum_s A_s^{-1} rhs_s, S = sum_s A_s^{-1}.
+            const double g00 = G[0][0], g01 = G[0][nS], g11 = G[nS][nS];
+            double inv[kMaxStrings][3], S00 = 0.0, S01 = 0.0, S11 = 0.0, b0 = 0.0, b1 = 0.0;
+            for (int s = 0; s < nS; ++s) {
+                const double a = Ablk[s][0][0], b = Ablk[s][0][1], d = Ablk[s][1][1];
+                const double iDet = 1.0 / (a * d - b * b);
+                inv[s][0] = d * iDet; inv[s][1] = -b * iDet; inv[s][2] = a * iDet;
+                S00 += inv[s][0]; S01 += inv[s][1]; S11 += inv[s][2];
+                b0 += inv[s][0] * rhs[s] + inv[s][1] * rhs[nS + s];
+                b1 += inv[s][1] * rhs[s] + inv[s][2] * rhs[nS + s];
+            }
+            const double m00 = 1.0 + g00 * S00 + g01 * S01, m01 = g00 * S01 + g01 * S11;
+            const double m10 = g01 * S00 + g11 * S01, m11 = 1.0 + g01 * S01 + g11 * S11;
+            const double r0 = g00 * b0 + g01 * b1, r1 = g01 * b0 + g11 * b1;
+            const double iM = 1.0 / (m00 * m11 - m01 * m10);
+            const double w0 = (m11 * r0 - m01 * r1) * iM, w1 = (m00 * r1 - m10 * r0) * iM;
+            for (int s = 0; s < nS; ++s) {
+                const double e0 = rhs[s] - w0, e1 = rhs[nS + s] - w1;
+                fCoup[s] = inv[s][0] * e0 + inv[s][1] * e1;
+                fCoup[nS + s] = inv[s][1] * e0 + inv[s][2] * e1;
+            }
+        } else if (hRigid_) {
             // G has no H rows/columns: per string  b F_V + d F_H = rhs_H  gives F_H; the V forces
             // solve (G_VV + diag(a - b^2/d)) F_V = rhs_V - (b/d) rhs_H  (exact Schur complement).
             const int n = nS;

@@ -804,11 +804,14 @@ int main() {
     // ======================================================================================
     std::cout << "\n[T10] Pickup level under bends and transverse vibrato (Strat, B3 fret 10)\n";
     {
-        // 25 ms-window RMS envelope (dB) of the engine output for one plucked note
-        auto envelope = [](ElectricPath::PickupSelector sel, double bendSt, double vibSt) {
+        // 25 ms-window RMS envelope (dB) of the engine output for one plucked note.
+        // The bend check runs with a rigid neck: A4 sits next to the measured ~415 Hz neck mode, so
+        // unbent it dies up to ~2 dB/s faster than bent, which is decay (test_physics 20B), not pickup level.
+        auto envelope = [](ElectricPath::PickupSelector sel, double bendSt, double vibSt, bool neck = true) {
             auto h = std::make_unique<GuitarEngine>();
             GuitarEngine& eng = *h;
             eng.init(InstrumentType::ElectricStrat, kHostFs, StringSolverType::ModalSav);
+            eng.setNeckDeadSpotsEnabled(neck);
             eng.setPickupSelector(sel);
             eng.setFret(4, 10, 1.0);
             const int win = static_cast<int>(0.025 * kHostFs);
@@ -841,9 +844,9 @@ int main() {
         std::string detail;
         bool inBand = true;
         for (const auto& pu : pus) {
-            const double ref = meanDb(envelope(pu.sel, 0.0, 0.0));
+            const double ref = meanDb(envelope(pu.sel, 0.0, 0.0, false));
             for (double st : {1.0, 2.0}) {
-                const double d = meanDb(envelope(pu.sel, st, 0.0)) - ref;
+                const double d = meanDb(envelope(pu.sel, st, 0.0, false)) - ref;
                 inBand &= (d > -6.5 && d < 2.0);
                 detail += std::string(pu.name) + " +" + fmt(st, 0) + " st " + fmt(d, 2) + " dB; ";
             }

@@ -497,9 +497,9 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
     }
 
     // =========================================================================
-    // TEST 20: Horizontal Dipole Energy-Sink Coupling & Electric Neck Mobility Dead Spots
+    // TEST 20: Horizontal Dipole Energy-Sink Coupling & Electric Neck Mobility
     // =========================================================================
-    std::cout << "\n[Test 20] Horizontal Dipole Coupling (Perry/Wright) & Electric Neck Dead Spots (Fleischer/Pate)\n";
+    std::cout << "\n[Test 20] Horizontal Dipole Coupling (Perry/Wright) & Electric Neck Mobility (Yudasaka 2025)\n";
     {
         // 20A-1: Perry Y_xy / Y_xx cross-admittance at T(2,1) (229.9 Hz) and T(2,2) (544.2 Hz)
         auto bodyH = std::make_unique<AcousticBody>();
@@ -615,64 +615,136 @@ bool runPaperCalibrationTests(double hostFs, double fs) {
                     ", E_end/E_untoggled=" + std::to_string(eG / std::max(1e-30, eRef)));
         }
 
-        // 20B: Electric Neck Mobility Dead Spot (Strat G3 fret 7 = D4 293.7 Hz near 293 Hz mode-2 antinode)
-        //      Measure fundamental partial decay (Fleischer & Zwicker / Pate et al. protocol) vs Neck OFF
-        //      and Live fret 12, PLUS exact fretted coupled passivity!
-        auto measureFundDecayDb = [&](int fret, bool neckOn, double& outMaxRelInc) {
+        // 20B: neck mobility at the nut and frets (Yudasaka et al. 2025, bank in measured_guitar.h)
+        auto elec = makeElectricSteelSet();
+        const NeckMobilitySpec neck = ElectricPath::makeNeckMobility(InstrumentType::ElectricStrat);
+
+        // 20B-1: lossless string + neck, pluck at 45 deg (both polarisations, full coupling, Kirchhoff-Carrier
+        //        and fret contacts on): the discrete energy is constant, open (nut) and fretted
+        auto losslessDrift = [&](int str, int fret) {
+            auto st = std::make_unique<ModalSavString>();
+            ModalSavString::Config c;
+            c.enableDamping = false;
+            st->init(elec[str], fs, c);
+            st->setNeckMobility(neck);
+            st->setFret(fret, 1.0);
+            for (int n = 0; n < 30000; ++n) st->step();
+            PluckEvent ev = makePluckPreset(PluckStyle::StiffPick, 0.75, 0.80, true);
+            ev.angleRad = 0.25 * kPi;
+            st->triggerPluck(ev);
+            for (int n = 0; n < 6000; ++n) st->step();
+            auto energy = [&] { return st->computeDiscreteEnergy() + st->pointSpringEnergy(); };
+            const double e0 = energy();
+            double drift = 0.0;
+            for (int n = 0; n < 48000; ++n) { st->step(); drift = std::max(drift, std::abs(energy() - e0) / e0); }
+            return drift;
+        };
+        double drift = 0.0;
+        for (int fret : {0, 2, 9}) for (int str : {0, 3}) drift = std::max(drift, losslessDrift(str, fret));
+        allPass &= assertNear("Neck modes at nut and frets, V-H coupled: lossless energy constant (<1e-10)",
+                              drift < 1e-10, "max relative drift=" + fmtSci(drift));
+
+        // 20B-2: extra decay of a partial = 2 f1 Z0 Re Y(f) (weakly terminated ideal string), with Y
+        //        summed from the bank: an independent check of the coupling at the nut and at frets
+        auto conductance = [&](int fret, double hz) {
+            double y = 0.0;
+            const double w = kTwoPi * hz;
+            for (int r = 0; r < neck.numModes; ++r) {
+                const double wr = kTwoPi * neck.modes[r].freqHz, d = 2.0 * neck.modes[r].zeta * wr * w;
+                const double a = wr * wr - w * w, psi = neck.shapeV[r][fret];
+                y += psi * psi / neck.modes[r].mass * w * d / (a * a + d * d);
+            }
+            return y;
+        };
+        auto decayRate = [&](int str, int fret, int partial, bool neckOn) { // amplitude, 1/s
+            auto st = std::make_unique<ModalSavString>();
+            ModalSavString::Config c;
+            c.enableNonlinearity = false;
+            c.enableBarriers = false;
+            st->init(elec[str], fs, c);
+            if (neckOn) st->setNeckMobility(neck);
+            st->setFret(fret, 1.0);
+            for (int n = 0; n < 20000; ++n) st->step();
+            PluckEvent ev = makePluckPreset(PluckStyle::StiffPick, 0.5, 0.87, true);
+            ev.angleRad = 0.0;
+            st->triggerPluck(ev);
+            for (int n = 0; n < 9600; ++n) st->step();
+            const int nWin = 48000, nGap = 28800;
+            std::vector<double> early(nWin), late(nWin);
+            for (int n = 0; n < nGap + nWin; ++n) {
+                st->step();
+                const double f = st->bridgeForce(0);
+                if (n < nWin) early[n] = f;
+                if (n >= nGap) late[n - nGap] = f;
+            }
+            const double hz = elec[str].f0 * std::exp2(fret / 12.0) * partial;
+            double best = 0.0, at = hz;
+            for (double f = 0.99 * hz; f < 1.02 * hz; f += 0.5) {
+                const double m = magAtHz(early, fs, f);
+                if (m > best) { best = m; at = f; }
+            }
+            return std::log(best / std::max(1e-300, magAtHz(late, fs, at))) / (nGap / fs);
+        };
+        struct Case { int str, fret, partial; };
+        double worst = 1.0;
+        std::string detail;
+        for (const Case& c : {Case{0, 0, 5}, Case{3, 0, 1}, Case{0, 9, 3}, Case{4, 9, 1}}) {
+            const double f1 = elec[c.str].f0 * std::exp2(c.fret / 12.0);
+            const double Z0 = std::sqrt(elec[c.str].tension * elec[c.str].linearDensity);
+            const double theory = 2.0 * f1 * Z0 * conductance(c.fret, c.partial * f1);
+            const double sim = decayRate(c.str, c.fret, c.partial, true) - decayRate(c.str, c.fret, c.partial, false);
+            const double ratio = std::max(sim / theory, theory / std::max(1e-9, sim));
+            worst = std::max(worst, ratio);
+            detail += "s" + std::to_string(c.str) + " f" + std::to_string(c.fret) + " m" + std::to_string(c.partial) +
+                      ": " + std::to_string(sim) + " vs " + std::to_string(theory) + " 1/s; ";
+        }
+        allPass &= assertNear("Extra decay from the neck = 2 f1 Z0 Re Y at the nut and at frets (within 1.35x)", worst < 1.35, detail);
+
+        // 20B-3: the paper's finding (Figs. 7 and 9) in the whole guitar: the low E loses its 175 Hz partial
+        //        fast at frets 1-2 and slowly at fret 13, its ~400 Hz partial fast at frets 8-9 and
+        //        slowly at fret 4; and the fretted guitar stays passive
+        auto partialRate = [&](int fret, int partial, double& outMaxRelInc) {
             auto eng = std::make_unique<GuitarEngine>();
             eng->init(InstrumentType::ElectricStrat, hostFs, StringSolverType::ModalSav);
-            eng->setNeckDeadSpotsEnabled(neckOn);
             eng->setBreakAngleForcing(false);
-            eng->setFret(3, fret, 1.0);
+            for (int c = 1; c < kStdStrings; ++c) eng->setLeftHandMute(c, 1.0);
+            eng->setFret(0, fret, 1.0);
             double l = 0.0, r = 0.0;
-            for (int n = 0; n < static_cast<int>(0.025 * fs); ++n) eng->stepPhysicsTick(l, r);
-            PluckEvent ev = makePluckPreset(PluckStyle::StiffPick, 0.75, 0.80, true);
+            for (int n = 0; n < 30000; ++n) eng->stepPhysicsTick(l, r);
+            PluckEvent ev = makePluckPreset(PluckStyle::StiffPick, 0.4, 0.87, true);
             ev.angleRad = 0.0;
-            eng->pluckString(3, ev);
-            for (int n = 0; n < static_cast<int>(0.030 * fs); ++n) eng->stepPhysicsTick(l, r);
-
-            auto totalE = [&]() {
+            eng->pluckString(0, ev);
+            for (int n = 0; n < 9600; ++n) eng->stepPhysicsTick(l, r);
+            auto totalE = [&] {
                 double e = eng->totalMechanicalEnergy();
-                for (int s = 0; s < kStdStrings; ++s) e += eng->modalString(s).pointSpringEnergy();
+                for (int s = 0; s < kStdStrings; ++s) {
+                    // incl. the constant force that balances a fretted string's rest load on the saddle
+                    const ModalSavString& m = eng->modalString(s);
+                    e += m.pointSpringEnergy() + m.articulation().bridgePreload() * m.bridgeDisplacement(0);
+                }
                 return e;
             };
             double ePrev = totalE();
-            const double eTot0 = std::max(1e-30, ePrev);
-            outMaxRelInc = 0.0;
-
-            const int nWin = 16384; // ~0.17 s window
-            const int nGap = static_cast<int>(0.35 * fs);
+            const double e0 = std::max(1e-30, ePrev);
+            const int nWin = 38400, nGap = 38400;
             std::vector<double> early(nWin), late(nWin);
-            auto stepAndTrack = [&](double& outSample) {
+            for (int n = 0; n < nGap + nWin; ++n) {
                 eng->stepPhysicsTick(l, r);
-                double e = totalE();
-                outMaxRelInc = std::max(outMaxRelInc, (e - ePrev) / eTot0);
+                const double e = totalE();
+                outMaxRelInc = std::max(outMaxRelInc, (e - ePrev) / e0);
                 ePrev = e;
-                outSample = l;
-            };
-            for (int n = 0; n < nWin; ++n) stepAndTrack(early[n]);
-            double dummy = 0.0;
-            for (int n = 0; n < nGap; ++n) stepAndTrack(dummy);
-            for (int n = 0; n < nWin; ++n) stepAndTrack(late[n]);
-
-            const double fNote = eng->stringParams()[3].f0 * std::pow(2.0, fret / 12.0);
-            const double mEarly = magAtHz(early, fs, fNote);
-            const double mLate  = magAtHz(late,  fs, fNote);
-            return 20.0 * std::log10(std::max(1e-15, mEarly) / std::max(1e-15, mLate)); // positive = dB decayed
+                if (n < nWin) early[n] = eng->bridgeForce(0); else late[n - nGap] = eng->bridgeForce(0);
+            }
+            const double hz = eng->stringParams()[0].f0 * std::exp2(fret / 12.0) * partial;
+            return std::log(magAtHz(early, fs, hz) / std::max(1e-300, magAtHz(late, fs, hz))) / (nGap / fs);
         };
-
-        double relIncDead = 0.0, relIncOff = 0.0, relIncLive = 0.0;
-        const double decayDeadDb = measureFundDecayDb(7,  true,  relIncDead);
-        const double decayOffDb  = measureFundDecayDb(7,  false, relIncOff);
-        const double decayLiveDb = measureFundDecayDb(12, true,  relIncLive);
-        const double extraVsOff  = decayDeadDb - decayOffDb;
-        const double extraVsLive = decayDeadDb - decayLiveDb;
-        allPass &= assertNear(
-            "Strat neck mobility: fret-7 D4 fundamental decays >5 dB faster than neck-off & live fret-12, exact fretted passivity (<1e-12)",
-            extraVsOff > 5.0 && extraVsLive > 3.0 && relIncDead < 1e-12,
-            "decayDead=" + std::to_string(decayDeadDb) + " dB, decayOff=" + std::to_string(decayOffDb) +
-            " dB (+" + std::to_string(extraVsOff) + " dB), decayFret12=" + std::to_string(decayLiveDb) +
-            " dB (+" + std::to_string(extraVsLive) + " dB), maxRelInc=" + fmtSci(relIncDead));
+        double relInc = 0.0;
+        const double r2 = partialRate(2, 2, relInc), r13 = partialRate(13, 1, relInc);
+        const double r9 = partialRate(9, 3, relInc), r4 = partialRate(4, 4, relInc);
+        allPass &= assertNear("Low E decay map as measured: 175 Hz dies fast at fret 2, not 13; ~415 Hz at fret 9, not 4; passive (<1e-12)",
+                              r2 > 2.0 * r13 && r9 > 2.0 * r4 && relInc < 1e-12,
+                              "fret 2: " + std::to_string(r2) + ", fret 13: " + std::to_string(r13) + ", fret 9: " +
+                                  std::to_string(r9) + ", fret 4: " + std::to_string(r4) + " 1/s, maxRelInc=" + fmtSci(relInc));
     }
 
     return allPass;
@@ -924,7 +996,8 @@ int main() {
     // =========================================================================
     std::cout << "\n[Test 5] 6-String Joint Bridge Solve & Sympathetic Resonance\n";
     {
-        GuitarEngine eng;
+        auto engOwner = std::make_unique<GuitarEngine>();
+        GuitarEngine& eng = *engOwner;
         eng.init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
         // Pluck ONLY open low E2 (string 0) — strings 1..5 are completely untouched!
         eng.pluckString(0, makePluckPreset(PluckStyle::FingerNail, 0.9, 0.82, true));
@@ -1024,7 +1097,8 @@ int main() {
         auto bench = [&](InstrumentType inst, double velocity, PluckStyle style, double& sink) {
             double best = 1e30;
             for (int run = 0; run < kBenchRuns; ++run) {
-                GuitarEngine eng;
+                auto engOwner = std::make_unique<GuitarEngine>();
+                GuitarEngine& eng = *engOwner;
                 eng.init(inst, hostFs, StringSolverType::ModalSav);
                 PerformanceLayer perf;
                 perf.init(hostFs);
@@ -1069,7 +1143,8 @@ int main() {
     // =========================================================================
     std::cout << "\n[Test 8] Multi-Chord Fretting (incl. Fret 1), Hammer-On & Bend Audio Stability Audit\n";
     {
-        GuitarEngine eng;
+        auto engOwner = std::make_unique<GuitarEngine>();
+        GuitarEngine& eng = *engOwner;
         eng.init(InstrumentType::ClassicalSpruce, hostFs, StringSolverType::ModalSav);
         PerformanceLayer perf;
         perf.init(hostFs);
@@ -1110,7 +1185,8 @@ int main() {
         int failedCases = 0;
         double maxPeakAll = 0.0;
         for (int inst = 0; inst < 5; ++inst) {
-            GuitarEngine eng;
+            auto engOwner = std::make_unique<GuitarEngine>();
+            GuitarEngine& eng = *engOwner;
             eng.init(static_cast<InstrumentType>(inst), hostFs, StringSolverType::ModalSav);
             for (int fret : {0, 1, 4, 6, 8, 10, 12, 15}) {
                 eng.reset();
@@ -1142,7 +1218,8 @@ int main() {
     {
         for (int inst : {0, 3}) {
             for (auto solver : {StringSolverType::ModalSav, StringSolverType::FdtdSav}) {
-                GuitarEngine eng;
+                auto engOwner = std::make_unique<GuitarEngine>();
+                GuitarEngine& eng = *engOwner;
                 eng.init(static_cast<InstrumentType>(inst), hostFs, solver);
                 eng.setBreakAngleForcing(false);
                 eng.pluckString(0, makePluckPreset(PluckStyle::StiffPick, 0.9, 0.85, true));
@@ -1260,7 +1337,8 @@ int main() {
         int failedCases = 0;
         double maxPeakAll = 0.0;
         for (int inst = 0; inst < 5; ++inst) {
-            GuitarEngine eng;
+            auto engOwner = std::make_unique<GuitarEngine>();
+            GuitarEngine& eng = *engOwner;
             eng.init(static_cast<InstrumentType>(inst), hostFs, StringSolverType::FdtdSav);
             for (int fret : {0, 1, 5, 12}) {
                 eng.reset();

@@ -52,30 +52,41 @@ enum class StringSolverType {
     ModalSav
 };
 
-// Lightweight 3-mode flexural neck admittance for electric guitar fret dead spots
-// (Fleischer & Zwicker 1998/1999; Pate et al. 2014; Ryniewicz et al. 2024).
-// Mode shapes psi_r(x_f) along the cantilevered neck [0, heelFrac * L]:
-//   r = 0: 1st cantilever bend  cos((pi/2) * u)        (antinode near low frets)
-//   r = 1: 2nd neck bend        sin(pi * u)            (classic mid-neck dead spot, frets 5-10)
-//   r = 2: 3rd neck bend        sin(2*pi * u)          (upper-neck dead spot, frets 10-12)
+// Neck mobility of an electric guitar at the nut and at every fret, as a bank of structural modes
+// that move in both string polarisations (Yudasaka et al. 2025; Fleischer & Zwicker 1998/1999;
+// Pate et al. 2014). A mode has one frequency, damping and mass and a real shape (psi_V, psi_H)
+// along the neck, so the 2x2 mobility sum_r psi_p psi_q / m_r (...) is reciprocal and passive, and a
+// mode that twists or leans couples the two polarisations by itself.
 struct NeckMobilitySpec {
-    static constexpr int kNumModes = 3;
+    static constexpr int kMaxModes = 20;
     bool enabled = false;
-    double heelFrac = 0.58; // Neck-body heel joint position x_heel / L (~fret 15)
+    int numModes = 0;
     struct Mode {
         double freqHz = 290.0;
         double zeta = 0.016;
-        double mass = 0.65; // Effective modal mass at antinode (kg)
+        double mass = 1.0; // modal mass (kg) for the shapes below
     };
-    std::array<Mode, kNumModes> modes{};
+    std::array<Mode, kMaxModes> modes{};
+    // Mode shapes at the nut (index 0) and at frets 1..kNumFrets
+    std::array<std::array<double, kNumFrets + 1>, kMaxModes> shapeV{}, shapeH{};
 
-    double modeShape(int r, double xNorm) const {
-        if (!enabled || r < 0 || r >= kNumModes || heelFrac <= 1e-4) return 0.0;
-        if (xNorm <= 0.0 || xNorm >= heelFrac) return 0.0;
-        const double u = xNorm / heelFrac;
-        if (r == 0) return std::cos(0.5 * kPi * u);
-        if (r == 1) return std::sin(kPi * u);
-        return std::sin(2.0 * kPi * u);
+    // Hand-set instruments: vertical bending of a cantilever clamped at the heel (x / L = heelFrac)
+    //   r = 0: 1st bend  cos((pi/2) u)   (largest at the nut)
+    //   r = 1: 2nd bend  sin(pi u)       (mid-neck, frets 5-10)
+    //   r = 2: 3rd bend  sin(2 pi u)     (upper neck, frets 10-12)
+    void setCantilever(double heelFrac, const std::array<Mode, 3>& m) {
+        enabled = true;
+        numModes = 3;
+        for (int r = 0; r < 3; ++r) {
+            modes[r] = m[r];
+            for (int f = 0; f <= kNumFrets; ++f) {
+                const double u = (1.0 - std::exp2(-f / 12.0)) / heelFrac;
+                shapeH[r][f] = 0.0;
+                shapeV[r][f] = (u >= 1.0) ? 0.0
+                             : (r == 0)   ? std::cos(0.5 * kPi * u)
+                                          : std::sin(r * kPi * u);
+            }
+        }
     }
 };
 

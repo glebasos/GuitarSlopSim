@@ -242,8 +242,17 @@ $$p_{LF}(t) \propto \frac{\rho_a}{2\pi R}\left(S_p \ddot{x}_p + S_h \ddot{x}_h +
 
 ## 8. Path B — Clean Solid-Body Electric Guitar
 
-### 8.1 Solid-Body Structural Bank (at the Bridge)
-The bridge couples to a hand-set 10-mode structural bank (95–1150 Hz, modal masses 2.4–8.5 kg, $\zeta$ 1.4–3%). It is not taken from the papers. Neck "dead spots" (Fleischer & Zwicker) come from neck mobility at the **fret** where the string is stopped; the fret is rigid in this model, so dead spots are **not** reproduced.
+### 8.1 Structural Modes at the Bridge, the Nut and the Frets
+**Bridge.** The Strat uses 11 modes fitted to the bridge admittance of Yudasaka et al. (2025); it was measured at one point, so all saddles share one V and one H motion and the joint solve is an exact $2\times 2$. The other electrics use a hand-set 10-mode bank (95–1150 Hz, modal masses 2.4–8.5 kg, $\zeta$ 1.4–3%), not taken from the papers.
+
+**Neck.** Modes $r$ with real shapes $(\psi_{\perp,r}, \psi_{\parallel,r})$ at the nut and every fret give the $2\times 2$ admittance
+$$Y_{pq}(f,\omega) = \sum_r \frac{\psi_{p,r}(f)\,\psi_{q,r}(f)}{m_r}\,\frac{j\omega}{\omega_r^2-\omega^2+2j\zeta_r\omega_r\omega},$$
+reciprocal and passive by construction. For the Strat, $\omega_r, \zeta_r, \psi_r$ are fitted to the curves of Yudasaka et al. (2025, Fig. 2), read off the figures (`measured_guitar.h`): 20 modes, 109–1730 Hz.
+
+- *Speaking fret:* the clamp $F = k_F(y - y_T - y_N) + c_F(\dot y - \dot y_N)$ (centered) stands on the neck. Eliminating the neck modes' centered update gives $\mathbf{F} = \mathbf{D}^{-1}\mathbf{F}_\text{free}$, $\mathbf{D} = \mathbf{I} + \tfrac12(k\,k_F + c_F)\mathbf{Y}_k$ with the $2\times 2$ step mobility $\mathbf{Y}_k$. The diagonal of $\mathbf{D}^{-1}$ softens the clamp of each polarisation; the off-diagonal couples them and enters the closed-form solve as a $2\times 2$ low-rank update between the Woodbury and Sherman–Morrison steps.
+- *Nut:* the string's end moves with the neck, $y(0)=n$. With $g_m = \sqrt{2/L}/p_m$ (projection of $1-x/L$) the elastic energy is $\tfrac12\sum_m K_m(q_m - g_m n)^2 + \tfrac{T}{2L}(u-n)^2$. Its cross terms are forces at step $n$, like $K z^n$, so no solve is needed and the discrete energy stays exact.
+- *Checks (Test 20B):* lossless energy constant to $<10^{-10}$; extra decay of a partial equals $2 f_1 Z_0\,\mathrm{Re}\,Y$ at nut and frets; the low E's fast-decaying partials sit where the paper measured them. Against the paper's measured decay rates (Fig. 9b, 110 partials below 1 kHz, frets 0–14) the correlation is 0.59 (the paper's own waveguide model: 0.58; the hand-set neck used before: 0.24).
+- *Limits:* nothing is known outside 100–2000 Hz; the paper's coupled bridge curve exceeds what a passive single point allows near 735 Hz and is not reproduced there; every string has its own copy of the neck; the FDTD solver has no neck.
 
 ### 8.2 Nonlinear Magnetic Pickup (Horton & Moore 2009; Paiva et al. 2012)
 For a pickup centered at $x_{pu}$ (e.g., Bridge $x_{pu} = 0.935 L$, Middle $x_{pu} = 0.840 L$, Neck $x_{pu} = 0.748 L$) with finite magnetic pole aperture $W$ ($W \approx 8\,\text{mm}$):

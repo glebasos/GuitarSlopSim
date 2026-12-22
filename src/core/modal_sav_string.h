@@ -134,6 +134,8 @@ public:
         for (auto& d : dynPhi_) d.assign(Np_, 0.0);
         for (auto& v : dynVer_) v = ~0u;
         for (auto& f : fComb_) f.assign(Np_, 0.0);
+        nutK_.assign(Np_, 0.0);
+        neckPsi_.assign((kNumFrets + 1) * 2 * kNeckModes, 0.0);
 
         effectiveTension_ = p_.tension;
         updateStiffness();
@@ -184,33 +186,52 @@ public:
         art_.addPreload(R * x / L_ * (1.0 + dT / effectiveTension_));
     }
 
-    // Configure optional 3-mode cantilevered neck flexural mobility at the stopping fret
-    // (Fleischer & Zwicker 1998/1999; Pate et al. 2014). Allocation-free.
+    // Neck mobility at both of the string's neck-side supports, in both polarisations (Yudasaka et al.
+    // 2025; Fleischer & Zwicker 1998/1999; Pate et al. 2014). Allocation-free.
+    //  - At the speaking fret the stiff fret clamp pushes on the neck modes instead of on ground: an
+    //    exact 2x2 Schur complement per step (realizeOp), implicit like the clamp itself.
+    //  - The nut end of the string moves with the neck, y(0) = n. In the pinned basis the elastic
+    //    energy is 1/2 sum_m K_m (q_m - g_m n)^2 + T/(2L) (u - n)^2, g_m = norm / p_m the projection of
+    //    the ramp 1 - x/L. Its cross terms are plain forces at time n (as K z^n is), so the coupling
+    //    is explicit, needs no solve and keeps the discrete energy exactly.
+    // Every string carries its own copy of the neck: strings do not hear each other through it.
     void setNeckMobility(const NeckMobilitySpec& spec) {
         neck_.enabled = spec.enabled;
-        neck_.active = false;
-        neck_.fret = 0;
-        neck_.opIdx = -1;
+        neck_.nm = std::min(spec.numModes, kNeckModes);
+        neck_.np = (neck_.nm + 3) & ~3;
+        std::fill(neckPsi_.begin(), neckPsi_.end(), 0.0);
         resetNeckState();
         if (!spec.enabled) return;
-        for (int r = 0; r < kNeckModes; ++r) {
+        for (int r = 0; r < kNeckModes; ++r) neck_.m[r] = neck_.k[r] = neck_.alpha[r] = neck_.B[r] = 0.0;
+        for (int r = 0; r < neck_.nm; ++r) {
             const double mr = std::max(0.05, spec.modes[r].mass);
             const double wr = kTwoPi * std::clamp(spec.modes[r].freqHz, 30.0, 0.35 * fs_);
             const double kr = mr * wr * wr;
             const double cr = cfg_.enableDamping ? (2.0 * mr * std::clamp(spec.modes[r].zeta, 0.001, 0.25) * wr) : 0.0;
-            const double Ar = mr / k_ + 0.5 * cr + 0.5 * k_ * kr;
-            const double Br = mr / k_ - 0.5 * cr + 0.5 * k_ * kr;
             neck_.m[r] = mr;
-            neck_.c[r] = cr;
             neck_.k[r] = kr;
-            neck_.alpha[r] = 1.0 / Ar;
-            neck_.B[r] = Br;
-            for (int f = 1; f <= kNumFrets; ++f) {
-                neck_.psi[r][f - 1] = spec.modeShape(r, fretX_[f] / L_);
+            neck_.alpha[r] = 1.0 / (mr / k_ + 0.5 * cr + 0.5 * k_ * kr);
+            neck_.B[r] = mr / k_ - 0.5 * cr + 0.5 * k_ * kr;
+            for (int f = 0; f <= kNumFrets; ++f) {
+                neckPsi(f, 0)[r] = spec.shapeV[r][f];
+                neckPsi(f, 1)[r] = spec.shapeH[r][f];
             }
         }
+        for (int f = 0; f <= kNumFrets; ++f) {
+            double vv = 0.0, vh = 0.0, hh = 0.0;
+            for (int r = 0; r < neck_.nm; ++r) {
+                const double a = neckPsi(f, 0)[r], b = neckPsi(f, 1)[r];
+                vv += neck_.alpha[r] * a * a; vh += neck_.alpha[r] * a * b; hh += neck_.alpha[r] * b * b;
+            }
+            neck_.Y[f][0] = vv; neck_.Y[f][1] = vh; neck_.Y[f][2] = hh;
+        }
+        updateNutStiffness();
     }
     bool neckMobilityEnabled() const { return neck_.enabled; }
+    // Displacement of the string's nut end with the neck
+    double nutDisplacement(int pol) const {
+        return neck_.enabled ? msimd::dot(neckPsi(0, pol), neck_.q, neck_.np) : 0.0;
+    }
 
     // Initial displacement of one mode at rest; psi^{1/2} set from Bilbao Eq. 28 (zero velocity).
     void setInitialModeDisplacement(int pol, int modeIdx0, double amp) {
@@ -314,6 +335,13 @@ public:
 
         fRamp[0] -= art_.bridgePreload();
 
+        // The nut end moves with the neck: K_m g_m n on the modes (passB), T/L n on the ramp
+        double nut[2] = {0.0, 0.0};
+        if (neck_.enabled) {
+            msimd::dot2(neck_.q, neckPsi(0, 0), neckPsi(0, 1), neck_.np, nut[0], nut[1]);
+            for (int pol = 0; pol < 2; ++pol) fRamp[pol] += kuu_ * nut[pol];
+        }
+
         // 2. Pass A: nonlinear potential V'(z^n), Kirchhoff-Carrier tension, contact gradients
         const double Vp = evaluateNonlinearPotential();
         // A moving obstacle (choke-out lift, barrier candidate set change) changes V at fixed z:
@@ -325,15 +353,12 @@ public:
         // 3. Point operators (centered springs / dampers): stiff clamps, then the fret contacts,
         //    then the soft dampers, so the contacts are never the ones dropped at capacity.
         neck_.active = false;
-        neck_.fret = 0;
-        neck_.opIdx = -1;
-        if (neck_.enabled && (frame_.barrierBaseFret > 0 || neck_.ringing)) {
-            for (int r = 0; r < kNeckModes; ++r) {
-                const double vf = neck_.alpha[r] * (neck_.B[r] * neck_.v[r] - neck_.k[r] * neck_.q[r]);
-                neck_.vFree[r] = vf;
-                neck_.qFree[r] = neck_.q[r] + halfK * (vf - neck_.v[r]);
-                neck_.vBarFree[r] = 0.5 * (vf + neck_.v[r]);
-            }
+        neck_.cross = 0.0;
+        if (neck_.enabled) {
+            // Free neck update under the string's pull on the nut, F = sum_m K_m g_m q_m + T/L u - K_nut n
+            double pull[2];
+            for (int pol = 0; pol < 2; ++pol) pull[pol] = nutPull_[pol] + kuu_ * u_[pol] - nutKself_ * nut[pol];
+            neckFreeUpdate(pull[0], pull[1]);
         }
         nOps_[0] = nOps_[1] = 0;
         for (int i = 0; i < frame_.nOps; ++i)
@@ -360,7 +385,7 @@ public:
         double gDotVPrev = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
             PolSolve& s = sol_[pol];
-            passB(pol, fPhi[pol], fScale[pol]);
+            passB(pol, fPhi[pol], fScale[pol], nut[pol]);
             s.r0u = a * vu_[pol] + mu_ * s.gamV - k * kuu_ * u_[pol] + k * fRamp[pol];
             gDotVPrev += s.gv + gu_[pol] * vu_[pol];
             for (int i = 0; i < nOps_[pol]; ++i) {
@@ -375,6 +400,8 @@ public:
 
         // 5. Closed-form solve per polarization
         double sumGx = 0.0, sumGw = 0.0;
+        const bool cross = neck_.cross != 0.0;
+        if (neck_.active) refreshNeckResponse();
         for (int pol = 0; pol < 2; ++pol) {
             PolSolve& s = sol_[pol];
             const int K = nOps_[pol];
@@ -394,6 +421,14 @@ public:
                 const double vN = s.pv[i] + op.au * vu_[pol];
                 s.c[i] = -k * op.kS * (yN - op.yT) + (0.5 * k * k * op.kS - halfK * op.c) * vN + k * op.c * op.vT;
             }
+            if (cross) { // fret clamp on the neck: the other polarisation's share of the force
+                const int i = neck_.op[pol], io = neck_.op[1 - pol];
+                const Op& oo = ops_[1 - pol][io];
+                const double yO = sol_[1 - pol].pq[io] + oo.au * u_[1 - pol];
+                const double vO = sol_[1 - pol].pv[io] + oo.au * vu_[1 - pol];
+                const double kx = neck_.cross * neck_.kS, cx = neck_.cross * neck_.c;
+                s.c[i] += -k * kx * (yO - oo.yT) + (0.5 * k * k * kx - halfK * cx) * vO + k * cx * oo.vT;
+            }
             // Woodbury right-hand sides: A^T M_d^{-1} r
             for (int j = 0; j < K; ++j) {
                 double hj = s.tr[j] + cache_[ops_[pol][j].ci].tu * s.r0u - cg * aG[j];
@@ -402,7 +437,10 @@ public:
             }
             cholSolve(pol, h, lam);
             cholSolve(pol, aG, s.muW);
-            cholSolve(pol, tu, s.nu);
+            if (K > 0 && nuStamp_[pol] != sig_[pol].stamp) { // depends on the operators only
+                cholSolve(pol, tu, s.nu);
+                nuStamp_[pol] = sig_[pol].stamp;
+            }
             double gx = gR0 - cg * gG, gw = gG, gte = s.xuG;
             double xU = s.xuR0 - cg * s.xuG, wvU = s.xuG, teU = invSchur_;
             for (int i = 0; i < K; ++i) {
@@ -420,7 +458,12 @@ public:
             s.teU = teU;
             sumGx += gx;
             sumGw += gw;
+            if (neck_.active && pol < neck_.nPol) { // a^T B^{-1} (r, grad), a the fret operator, B the matrix so far
+                s.ax = lam[neck_.op[pol]] * nkr_.iW[pol];
+                s.aw = s.muW[neck_.op[pol]] * nkr_.iW[pol];
+            }
         }
+        if (cross) coupleThroughNeck(sumGx, sumGw);
         // 6. Sherman-Morrison for the SAV rank-1 term (Bilbao Eq. 29), across both polarizations
         const double bS2 = bS * bS;
         const double denom = 1.0 + std::max(0.0, bS2 * sumGw);
@@ -437,7 +480,7 @@ public:
         }
         for (int p = 0; p < 2; ++p)
             for (int pp = 0; pp < 2; ++pp)
-                prep.A[p][pp] = k * (((p == pp) ? sol_[p].teU : 0.0) - sol_[p].wvU * cTe_[pp]);
+                prep.A[p][pp] = k * ((p == pp ? sol_[p].teU : cross ? nkr_.teCross : 0.0) - sol_[p].wvU * cTe_[pp]);
         const double off = 0.5 * (prep.A[0][1] + prep.A[1][0]); // symmetric in exact arithmetic
         prep.A[0][1] = prep.A[1][0] = off;
         return prep;
@@ -449,7 +492,9 @@ public:
         const int N = Np_;
         const double k = k_;
         const double mix = k * (F[0] * cTe_[0] + F[1] * cTe_[1]);
-        const double vuPrev0 = vu_[0];
+        const bool cross = neck_.cross != 0.0;
+        const double vuPrev[2] = {vu_[0], vu_[1]};
+        double vFret[2] = {0.0, 0.0};
         double gDotSum = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
             const PolSolve& s = sol_[pol];
@@ -462,15 +507,21 @@ public:
             const double* t1 = zeros_.data();
             const double* ex = zeros_.data();
             double C0 = 0.0, C1 = 0.0;
+            const double xi = cross ? s.xiX - (sm_ - mix) * s.xiW - k * (F[0] * nkr_.xiE[0][pol] + F[1] * nkr_.xiE[1][pol]) : 0.0;
             for (int i = 0; i < K; ++i) {
-                const double Ci = s.cx[i] + (sm_ - mix) * s.muW[i] + kF * s.nu[i];
+                double Ci = s.cx[i] + (sm_ - mix) * s.muW[i] + kF * s.nu[i];
+                if (cross) Ci -= xi * nkr_.rho[pol][i];
                 const double* t = cache_[ops_[pol][i].ci].t.data();
                 if (i == 0) { t0 = t; C0 = Ci; }
                 else if (i == 1) { t1 = t; C1 = Ci; }
                 else if (i == 2) { msimd::scale(extra_.data(), Ci, t, N); ex = extra_.data(); }
                 else msimd::axpy(extra_.data(), Ci, t, N);
             }
-            const double vuNew = s.xU - kF * s.teU + mix * s.wvU;
+            double vuNew = s.xU - kF * s.teU + mix * s.wvU;
+            if (cross) vuNew -= k * F[1 - pol] * nkr_.teCross;
+            // New string velocity at the speaking fret (a^T v+), for the force on the neck
+            if (neck_.active && pol < neck_.nPol)
+                vFret[pol] = s.ax - (sm_ - mix) * s.aw - kF * nkr_.ae[pol] - xi * nkr_.aa[pol];
             gDotSum += gu_[pol] * (vuNew + vu_[pol]) + s.gv;
             vu_[pol] = vuNew;
             uPrev_[pol] = u_[pol];
@@ -504,29 +555,23 @@ public:
         }
         psi_ += bScale_ * gDotSum; // Bilbao Eq. 23c / 34c: psi+ = psi- + beta^T (v+ + v-)
 
-        // Exact passive update of stopping-fret neck flexural modes via solved fret force F_f
-        if (neck_.enabled && (neck_.active || neck_.ringing)) {
-            double fFret = 0.0;
-            if (neck_.active && neck_.opIdx >= 0 && neck_.opIdx < nOps_[0]) {
-                const Op& op = ops_[0][neck_.opIdx];
-                const PolSolve& s0 = sol_[0];
-                const double yN = s0.pq[neck_.opIdx] + op.au * uPrev_[0];
-                const double vPrevS = s0.pv[neck_.opIdx] + op.au * vuPrev0;
-                const double vNewS = op.au * vu_[0] + msimd::dot(op.phi, v_[0].data(), Np_);
-                const double yMid = yN + 0.5 * k * (vNewS - vPrevS);
-                const double vMid = 0.5 * (vNewS + vPrevS);
-                fFret = op.kS * (yMid - op.yT) + op.c * (vMid - op.vT);
+        // Neck modes under the solved force of the fret clamp
+        if (neck_.enabled) {
+            double fFret[2] = {0.0, 0.0};
+            if (neck_.active) {
+                double e[2] = {0.0, 0.0};
+                for (int pol = 0; pol < neck_.nPol; ++pol) {
+                    const Op& op = ops_[pol][neck_.op[pol]];
+                    const PolSolve& s = sol_[pol];
+                    const double yN = s.pq[neck_.op[pol]] + op.au * uPrev_[pol];
+                    const double vOld = s.pv[neck_.op[pol]] + op.au * vuPrev[pol];
+                    const double vNew = vFret[pol];
+                    e[pol] = neck_.kS * (yN + 0.5 * k * (vNew - vOld) - op.yT) + neck_.c * (0.5 * (vNew + vOld) - op.vT);
+                }
+                fFret[0] = neck_.dInv[0] * e[0] + neck_.cross * e[1];
+                fFret[1] = neck_.cross * e[0] + neck_.dInv[1] * e[1];
             }
-            double magSum = 0.0;
-            for (int r = 0; r < kNeckModes; ++r) {
-                const double psi = (neck_.active && neck_.fret > 0) ? neck_.psi[r][neck_.fret - 1] : 0.0;
-                const double vNew = neck_.vFree[r] + neck_.alpha[r] * psi * fFret;
-                neck_.v[r] = vNew;
-                neck_.qPrev[r] = neck_.q[r];
-                neck_.q[r] += k * vNew;
-                magSum += std::abs(neck_.q[r]) + std::abs(vNew);
-            }
-            neck_.ringing = neck_.active || (magSum > 1e-18);
+            neckFinish(fFret[0], fFret[1]);
         }
     }
 
@@ -663,34 +708,41 @@ public:
         return e;
     }
 
+    // Neck modes (centered stiffness: 1/4 k (q^{n+1}^2 + q^n^2)) and the nut's share of the string's
+    // elastic energy (explicit: products of neighbouring steps)
     double neckMechanicalEnergy() const {
         if (!neck_.enabled) return 0.0;
         double e = 0.0;
-        for (int r = 0; r < kNeckModes; ++r)
-            e += 0.5 * neck_.m[r] * neck_.v[r] * neck_.v[r] + 0.5 * neck_.k[r] * neck_.q[r] * neck_.qPrev[r];
+        for (int r = 0; r < neck_.nm; ++r)
+            e += 0.5 * neck_.m[r] * neck_.v[r] * neck_.v[r]
+               + 0.25 * neck_.k[r] * (neck_.q[r] * neck_.q[r] + neck_.qPrev[r] * neck_.qPrev[r]);
+        for (int pol = 0; pol < 2; ++pol) {
+            const double n1 = msimd::dot(neckPsi(0, pol), neck_.q, neck_.np);
+            const double n0 = msimd::dot(neckPsi(0, pol), neck_.qPrev, neck_.np);
+            const double s1 = msimd::dot(nutK_.data(), q_[pol].data(), Np_) + kuu_ * u_[pol];
+            const double s0 = msimd::dot(nutK_.data(), qPrev_[pol].data(), Np_) + kuu_ * uPrev_[pol];
+            e += 0.5 * (nutKself_ * n1 * n0 - n1 * s0 - n0 * s1);
+        }
         return e;
     }
 
-    // Centered discrete potential energy of all active point springs (incl. fret-to-neck coupling)
+    // Potential energy of all active point springs (centered, as above; incl. the fret on the neck)
     double pointSpringEnergy() const {
         double e = 0.0;
         for (int pol = 0; pol < 2; ++pol) {
             for (int i = 0; i < nOps_[pol]; ++i) {
                 const Op& op = ops_[pol][i];
                 if (op.kS <= 0.0) continue;
-                const double yCur = op.au * u_[pol] + msimd::dot(op.phi, q_[pol].data(), Np_);
-                const double yPrev = op.au * uPrev_[pol] + msimd::dot(op.phi, qPrev_[pol].data(), Np_);
-                if (pol == 0 && neck_.enabled && neck_.active && i == neck_.opIdx) {
-                    double yNCur = 0.0, yNPrev = 0.0;
-                    for (int r = 0; r < kNeckModes; ++r) {
-                        const double psi = neck_.psi[r][neck_.fret - 1];
-                        yNCur += psi * neck_.q[r];
-                        yNPrev += psi * neck_.qPrev[r];
-                    }
-                    e += 0.5 * neck_.kEff0 * (yCur - neck_.bf0 - yNCur) * (yPrev - neck_.bf0 - yNPrev);
-                } else {
-                    e += 0.5 * op.kS * (yCur - op.yT) * (yPrev - op.yT);
+                double yCur = op.au * u_[pol] + msimd::dot(op.phi, q_[pol].data(), Np_);
+                double yPrev = op.au * uPrev_[pol] + msimd::dot(op.phi, qPrev_[pol].data(), Np_);
+                double kS = op.kS, yT = op.yT;
+                if (neck_.enabled && neck_.active && pol < neck_.nPol && i == neck_.op[pol]) {
+                    kS = neck_.kS;
+                    yT = neck_.rest[pol];
+                    yCur -= msimd::dot(neckPsi(neck_.fret, pol), neck_.q, neck_.np);
+                    yPrev -= msimd::dot(neckPsi(neck_.fret, pol), neck_.qPrev, neck_.np);
                 }
+                e += 0.25 * kS * ((yCur - yT) * (yCur - yT) + (yPrev - yT) * (yPrev - yT));
             }
         }
         return e;
@@ -740,6 +792,7 @@ private:
         double xU = 0.0, wvU = 0.0, teU = 0.0, gte = 0.0;
         double pq[kMaxOps]{}, pv[kMaxOps]{}, tr[kMaxOps]{}, tg[kMaxOps]{};
         double c[kMaxOps]{}, cx[kMaxOps]{}, muW[kMaxOps]{}, nu[kMaxOps]{};
+        double ax = 0.0, aw = 0.0, xiX = 0.0, xiW = 0.0; // fret clamp on the neck (coupleThroughNeck)
     };
 
     void fillPhi(double x, std::vector<double>& phi) const {
@@ -838,29 +891,92 @@ private:
         if (kS > 0.0 && resid >= 0.0) kS = springWithStaticCorrection(kS, resid);
         const double c = cfg_.enableDamping ? op.c : 0.0;
         if (neck_.enabled && !neck_.active && op.pt.kind == PointKind::Fret && (op.polMask & 1u) &&
-            op.pt.idx == frame_.barrierBaseFret && op.pt.idx >= 1 && op.pt.idx <= kNumFrets && kS > 0.0) {
-            double alphaEff = 0.0, yNFree = 0.0, vNBarFree = 0.0;
-            for (int r = 0; r < kNeckModes; ++r) {
-                const double psi = neck_.psi[r][op.pt.idx - 1];
-                alphaEff += neck_.alpha[r] * psi * psi;
-                yNFree += psi * neck_.qFree[r];
-                vNBarFree += psi * neck_.vBarFree[r];
+            op.pt.idx == frame_.barrierBaseFret && op.pt.idx >= 1 && op.pt.idx <= kNumFrets && kS > 0.0 &&
+            std::max(nOps_[0], nOps_[1]) < kMaxOps) {
+            // The clamp stands on the neck. Eliminating the modes' centered update leaves the force
+            // D^{-1} (kS (y - yT - yNeck) + c (v - vT - vNeck)),  D = I + (k kS + c)/2 Y,  Y the 2x2 step
+            // mobility of the neck: a softer clamp per polarisation plus a cross term D^{-1}_VH.
+            const int f = op.pt.idx;
+            const int nPol = (op.polMask & 2u) ? 2 : 1;
+            if (f != neck_.fret || nPol != neck_.nPol || kS != neck_.kS || c != neck_.c) {
+                const double h = 0.5 * (k_ * kS + c);
+                const double a = 1.0 + h * neck_.Y[f][0];
+                if (nPol == 2) {
+                    const double b = h * neck_.Y[f][1], d = 1.0 + h * neck_.Y[f][2];
+                    const double iDet = 1.0 / (a * d - b * b);
+                    neck_.dInv[0] = d * iDet;
+                    neck_.dInv[1] = a * iDet;
+                    neck_.dCross = -b * iDet;
+                } else {
+                    neck_.dInv[0] = 1.0 / a;
+                    neck_.dInv[1] = neck_.dCross = 0.0;
+                }
             }
-            if (alphaEff > 0.0) {
-                // Exact Schur complement of the centered 3-mode neck oscillator at the speaking fret
-                const double DN = 1.0 + 0.5 * alphaEff * (k_ * kS + c);
-                addOp(0, au, phi, kS / DN, c / DN, op.yT[0] + yNFree, op.vT[0] + vNBarFree);
-                neck_.active = true;
-                neck_.fret = op.pt.idx;
-                neck_.opIdx = nOps_[0] - 1;
-                neck_.kEff0 = kS;
-                neck_.bf0 = op.yT[0];
-                if (op.polMask & 2u) addOp(1, au, phi, kS, c, op.yT[1], op.vT[1]);
-                return;
+            neck_.nPol = nPol;
+            neck_.cross = neck_.dCross;
+            neck_.active = true;
+            neck_.fret = f;
+            neck_.kS = kS;
+            neck_.c = c;
+            for (int pol = 0; pol < neck_.nPol; ++pol) {
+                double yN, vN;
+                msimd::dot2(neckPsi(f, pol), neck_.qFree, neck_.vBarFree, neck_.np, yN, vN);
+                neck_.rest[pol] = op.yT[pol];
+                neck_.op[pol] = nOps_[pol];
+                addOp(pol, au, phi, kS * neck_.dInv[pol], c * neck_.dInv[pol], op.yT[pol] + yN, op.vT[pol] + vN);
             }
+            return;
         }
         for (int pol = 0; pol < 2; ++pol)
             if (op.polMask & (1u << pol)) addOp(pol, au, phi, kS, c, op.yT[pol], op.vT[pol]);
+    }
+
+    // The cross term W (a_V a_H^T + a_H a_V^T) of the fret clamp on the neck, added to the solves of the
+    // two polarisations by a 2x2 low-rank update (between the Woodbury and Sherman-Morrison steps).
+    // For any right-hand side z:  B'^{-1} z = B^{-1} z - sum_p (B^{-1} a_p) xi_p,
+    //   xi = (M^{-1} + diag(a^T B^{-1} a))^{-1} (a_V^T B^{-1} z, a_H^T B^{-1} z),  M = [0 W; W 0].
+    void coupleThroughNeck(double& sumGx, double& sumGw) {
+        PolSolve& V = sol_[0];
+        PolSolve& H = sol_[1];
+        nkr_.xi(V.ax, H.ax, V.xiX, H.xiX);
+        nkr_.xi(V.aw, H.aw, V.xiW, H.xiW);
+        sumGx -= V.aw * V.xiX + H.aw * H.xiX;
+        sumGw -= V.aw * V.xiW + H.aw * H.xiW;
+        for (int p = 0; p < 2; ++p) {
+            PolSolve& s = sol_[p];
+            s.xU -= nkr_.ae[p] * s.xiX;
+            s.wvU -= nkr_.ae[p] * s.xiW;
+            s.gte -= V.aw * nkr_.xiE[p][0] + H.aw * nkr_.xiE[p][1];
+            s.teU -= nkr_.ae[p] * nkr_.xiE[p][p];
+        }
+    }
+    // The parts of that update that depend only on the operators: with a the fret operator,
+    // rho -> B^{-1} a, aa = a^T B^{-1} a, ae = a^T B^{-1} e_u, and xi for e_u of each polarisation.
+    // Refreshed when a factor or the clamp changes (fingering, tension), not every step.
+    void refreshNeckResponse() {
+        NeckResponse& n = nkr_;
+        const double W = neck_.cross * (0.5 * k_ * neck_.c + 0.5 * k_ * k_ * neck_.kS);
+        const unsigned s0 = sig_[0].stamp, s1 = neck_.nPol == 2 ? sig_[1].stamp : 0u;
+        if (n.W == W && n.stamp[0] == s0 && n.stamp[1] == s1 && n.op[0] == neck_.op[0] && n.op[1] == neck_.op[1]) return;
+        n.W = W;
+        n.stamp[0] = s0; n.stamp[1] = s1;
+        n.op[0] = neck_.op[0]; n.op[1] = neck_.op[1];
+        for (int pol = 0; pol < neck_.nPol; ++pol) {
+            const int i = neck_.op[pol];
+            n.iW[pol] = 1.0 / ops_[pol][i].W;
+            double e[kMaxOps]{}, tu[kMaxOps], nu[kMaxOps];
+            e[i] = n.iW[pol];
+            for (int j = 0; j < nOps_[pol]; ++j) tu[j] = cache_[ops_[pol][j].ci].tu;
+            cholSolve(pol, e, n.rho[pol]);
+            cholSolve(pol, tu, nu);
+            n.aa[pol] = (1.0 - n.rho[pol][i]) * n.iW[pol];
+            n.ae[pol] = nu[i] * n.iW[pol];
+        }
+        if (W == 0.0) return;
+        n.iDet = 1.0 / (1.0 - W * W * n.aa[0] * n.aa[1]);
+        n.xi(n.ae[0], 0.0, n.xiE[0][0], n.xiE[0][1]);
+        n.xi(0.0, n.ae[1], n.xiE[1][0], n.xiE[1][1]);
+        n.teCross = -n.ae[0] * n.xiE[1][0]; // = -W ae_V ae_H / det, symmetric
     }
 
     // Modal projection of a raised-cosine force window of half-width wp centred at x
@@ -950,22 +1066,28 @@ private:
 
     // Pass B: g = dT p^2 q (+ contact gradient), r0 = (M - k/2 C)_qq v + M_qu vu - k K q + k F phi_pluck,
     // and the dot products gamma.v, g.v, (invD g).r0, (invD g).g, w0.r0, w0.g
-    void passB(int pol, const double* fPhi, double kF) {
+    // n: displacement of the nut end (neck); its force K_m g_m n goes in as q_m - g_m n, g_m = |gamma_m|
+    void passB(int pol, const double* fPhi, double kF, double n) {
 #if defined(__AVX2__)
         const bool gc = (pol == 0 && hasContactGrad_);
         const bool pl = (kF != 0.0);
-        if (gc) { if (pl) passBImpl<true, true>(pol, fPhi, kF); else passBImpl<true, false>(pol, fPhi, kF); }
-        else    { if (pl) passBImpl<false, true>(pol, fPhi, kF); else passBImpl<false, false>(pol, fPhi, kF); }
+        if (n != 0.0) {
+            if (gc) { if (pl) passBImpl<true, true, true>(pol, fPhi, kF, n); else passBImpl<true, false, true>(pol, fPhi, kF, n); }
+            else    { if (pl) passBImpl<false, true, true>(pol, fPhi, kF, n); else passBImpl<false, false, true>(pol, fPhi, kF, n); }
+            return;
+        }
+        if (gc) { if (pl) passBImpl<true, true, false>(pol, fPhi, kF, n); else passBImpl<true, false, false>(pol, fPhi, kF, n); }
+        else    { if (pl) passBImpl<false, true, false>(pol, fPhi, kF, n); else passBImpl<false, false, false>(pol, fPhi, kF, n); }
 #else
-        passBScalar(pol, fPhi, kF);
+        passBScalar(pol, fPhi, kF, n);
 #endif
     }
 
 #if defined(__AVX2__)
     // Load-port bound: zero streams are compiled out, and mu*gamma and w0 = invD*mu*gamma are
     // recomputed from gamma (bitwise identical to the stored muGamma_ / w0_).
-    template <bool kGc, bool kPl>
-    void passBImpl(int pol, const double* fPhi, double kFpluck) {
+    template <bool kGc, bool kPl, bool kNut>
+    void passBImpl(int pol, const double* fPhi, double kFpluck, [[maybe_unused]] double n) {
         PolSolve& s = sol_[pol];
         const int N = Np_;
         const double* qP = q_[pol].data();
@@ -994,7 +1116,12 @@ private:
             const __m256d muG = _mm256_mul_pd(vMu, gmm);
             __m256d r = _mm256_mul_pd(muG, vVu);
             r = _mm256_fmadd_pd(_mm256_loadu_pd(mmk + m), vm, r);
-            r = _mm256_fnmadd_pd(_mm256_loadu_pd(kk + m), qm, r);
+            if constexpr (kNut) {
+                const __m256d g = _mm256_andnot_pd(_mm256_set1_pd(-0.0), gmm);
+                r = _mm256_fnmadd_pd(_mm256_loadu_pd(kk + m), _mm256_fnmadd_pd(_mm256_set1_pd(n), g, qm), r);
+            } else {
+                r = _mm256_fnmadd_pd(_mm256_loadu_pd(kk + m), qm, r);
+            }
             if constexpr (kPl) r = _mm256_fmadd_pd(vKF, _mm256_loadu_pd(pl + m), r);
             _mm256_storeu_pd(rP + m, r);
             const __m256d dgm = _mm256_mul_pd(id, gm);
@@ -1011,7 +1138,7 @@ private:
     }
 #endif
 
-    void passBScalar(int pol, const double* fPhi, double kFpluck) {
+    void passBScalar(int pol, const double* fPhi, double kFpluck, double n) {
         PolSolve& s = sol_[pol];
         const int N = Np_;
         const double vu = vu_[pol];
@@ -1026,7 +1153,7 @@ private:
         for (int m = 0; m < N; ++m) {
             const double gm = dT * pWaveSq_[m] * qP[m] + gc[m];
             gP[m] = gm;
-            const double r = muGamma_[m] * vu + mMinusHalfKC_[m] * vP[m] - kKMode_[m] * qP[m] + kFpluck * pl[m];
+            const double r = muGamma_[m] * vu + mMinusHalfKC_[m] * vP[m] - kKMode_[m] * (qP[m] - std::abs(gamma_[m]) * n) + kFpluck * pl[m];
             rP[m] = r;
             const double dgm = invD_[m] * gm;
             gamV += gamma_[m] * vP[m]; gv += gm * vP[m]; dr += dgm * r; dg += dgm * gm;
@@ -1091,12 +1218,21 @@ private:
     void storeFactorSignature(int pol) {
         FactorSig& f = sig_[pol];
         f.epoch = cacheEpoch_;
+        f.stamp = ++factorStamp_;
         f.n = nOps_[pol];
         for (int i = 0; i < f.n; ++i) { f.ci[i] = ops_[pol][i].ci; f.W[i] = ops_[pol][i].W; }
     }
 
     void cholSolve(int pol, const double* rhs, double* out) const {
         const int K = nOps_[pol];
+        if (K == 0) return;
+        if (K == 2) { // a fretted string at rest under the finger: crown + pad (same arithmetic as below)
+            const double L = chol_[pol][1][0], d0 = cholInvDiag_[pol][0], d1 = cholInvDiag_[pol][1];
+            const double y0 = rhs[0] * d0;
+            out[1] = (rhs[1] - L * y0) * d1 * d1;
+            out[0] = (y0 - L * out[1]) * d0;
+            return;
+        }
         double y[kMaxOps];
         for (int i = 0; i < K; ++i) {
             double s = rhs[i];
@@ -1131,6 +1267,18 @@ private:
         }
         kuu_ = T / L_;
         updateStaticCorrection();
+        if (neck_.enabled) updateNutStiffness();
+    }
+
+    // K_m g_m and sum_m K_m g_m^2 + T/L of the moving nut end (setNeckMobility)
+    void updateNutStiffness() {
+        const double norm = std::sqrt(2.0 / L_);
+        nutKself_ = kuu_;
+        for (int m = 0; m < Nm_; ++m) {
+            const double g = norm / pWave_[m];
+            nutK_[m] = g * kMode_[m];
+            nutKself_ += g * nutK_[m];
+        }
     }
 
     // Woodhouse (2004) / Debut & Antunes (2020) Eq. 49 loss at the current tension. A +2 semitone
@@ -1206,10 +1354,14 @@ private:
         const double eaMinusT = std::max(0.0, p_.axialStiffness - effectiveTension_);
         const bool kc = cfg_.enableNonlinearity && eaMinusT > 0.0;
         double S = 0.0, yq[kMaxCand]{};
-        if (kc || nf > 0) {
-            if (nf > 4) passA<kMaxCand>(ph, S, yq);
-            else if (nf > 3) passA<4>(ph, S, yq);
-            else passA<3>(ph, S, yq);
+        if (neck_.enabled) {
+            if (nf > 4) passA<kMaxCand, true>(ph, S, yq);
+            else if (nf > 3) passA<4, true>(ph, S, yq);
+            else passA<3, true>(ph, S, yq);
+        } else if (kc || nf > 0) {
+            if (nf > 4) passA<kMaxCand, false>(ph, S, yq);
+            else if (nf > 3) passA<4, false>(ph, S, yq);
+            else passA<3, false>(ph, S, yq);
         }
         if (kc) {
             S += 0.5 * (u_[0] * u_[0] + u_[1] * u_[1]) / L_;
@@ -1260,13 +1412,16 @@ private:
         return Vp;
     }
 
-    template <int NS>
-    void passA(const double* const* ph, double& S, double* yq) const {
+    // kNut: also the string's elastic pull on the moving nut end, sum_m K_m g_m q_m
+    template <int NS, bool kNut>
+    void passA(const double* const* ph, double& S, double* yq) {
         const int N = Np_;
         const double* q0 = q_[0].data();
         const double* q1 = q_[1].data();
+        [[maybe_unused]] const double* nk = nutK_.data();
 #if defined(__AVX2__)
         __m256d acc = _mm256_setzero_pd();
+        [[maybe_unused]] __m256d n0 = _mm256_setzero_pd(), n1 = _mm256_setzero_pd();
         __m256d d[NS];
         for (int c = 0; c < NS; ++c) d[c] = _mm256_setzero_pd();
         for (int m = 0; m < N; m += 4) {
@@ -1274,14 +1429,72 @@ private:
             acc = _mm256_fmadd_pd(_mm256_loadu_pd(pWaveSq_.data() + m),
                                   _mm256_fmadd_pd(a0, a0, _mm256_mul_pd(a1, a1)), acc);
             for (int c = 0; c < NS; ++c) d[c] = _mm256_fmadd_pd(_mm256_loadu_pd(ph[c] + m), a0, d[c]);
+            if constexpr (kNut) {
+                const __m256d kg = _mm256_loadu_pd(nk + m);
+                n0 = _mm256_fmadd_pd(kg, a0, n0);
+                n1 = _mm256_fmadd_pd(kg, a1, n1);
+            }
         }
         S = 0.5 * msimd::hsum(acc);
         for (int c = 0; c < NS; ++c) yq[c] = msimd::hsum(d[c]);
+        if constexpr (kNut) { nutPull_[0] = msimd::hsum(n0); nutPull_[1] = msimd::hsum(n1); }
 #else
         S = 0.0;
         for (int m = 0; m < N; ++m) {
             S += 0.5 * pWaveSq_[m] * (q0[m] * q0[m] + q1[m] * q1[m]);
             for (int c = 0; c < NS; ++c) yq[c] += ph[c][m] * q0[m];
+        }
+        if constexpr (kNut) msimd::dot2(nk, q0, q1, N, nutPull_[0], nutPull_[1]);
+#endif
+    }
+
+    // Neck modes: free velocities and centered free values under the pull at the nut
+    void neckFreeUpdate(double pullV, double pullH) {
+        const double* p0 = neckPsi(0, 0);
+        const double* p1 = neckPsi(0, 1);
+        const double halfK = 0.5 * k_;
+#if defined(__AVX2__)
+        const __m256d fV = _mm256_set1_pd(pullV), fH = _mm256_set1_pd(pullH);
+        const __m256d hk = _mm256_set1_pd(halfK), half = _mm256_set1_pd(0.5);
+        for (int r = 0; r < neck_.np; r += 4) {
+            const __m256d q = _mm256_loadu_pd(neck_.q + r), v = _mm256_loadu_pd(neck_.v + r);
+            __m256d a = _mm256_mul_pd(_mm256_loadu_pd(neck_.B + r), v);
+            a = _mm256_fnmadd_pd(_mm256_loadu_pd(neck_.k + r), q, a);
+            a = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + r), fV, a);
+            a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + r), fH, a);
+            const __m256d vf = _mm256_mul_pd(_mm256_loadu_pd(neck_.alpha + r), a);
+            _mm256_storeu_pd(neck_.vFree + r, vf);
+            _mm256_storeu_pd(neck_.qFree + r, _mm256_fmadd_pd(hk, _mm256_sub_pd(vf, v), q));
+            _mm256_storeu_pd(neck_.vBarFree + r, _mm256_mul_pd(half, _mm256_add_pd(vf, v)));
+        }
+#else
+        for (int r = 0; r < neck_.np; ++r) {
+            const double vf = neck_.alpha[r] * (neck_.B[r] * neck_.v[r] - neck_.k[r] * neck_.q[r] + p0[r] * pullV + p1[r] * pullH);
+            neck_.vFree[r] = vf;
+            neck_.qFree[r] = neck_.q[r] + halfK * (vf - neck_.v[r]);
+            neck_.vBarFree[r] = 0.5 * (vf + neck_.v[r]);
+        }
+#endif
+    }
+    // ... and their step under the force of the fret clamp
+    void neckFinish(double fV, double fH) {
+        const double* p0 = neckPsi(neck_.fret, 0);
+        const double* p1 = neckPsi(neck_.fret, 1);
+#if defined(__AVX2__)
+        const __m256d vV = _mm256_set1_pd(fV), vH = _mm256_set1_pd(fH), vK = _mm256_set1_pd(k_);
+        for (int r = 0; r < neck_.np; r += 4) {
+            const __m256d f = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + r), vV, _mm256_mul_pd(_mm256_loadu_pd(p1 + r), vH));
+            const __m256d v = _mm256_fmadd_pd(_mm256_loadu_pd(neck_.alpha + r), f, _mm256_loadu_pd(neck_.vFree + r));
+            const __m256d q = _mm256_loadu_pd(neck_.q + r);
+            _mm256_storeu_pd(neck_.v + r, v);
+            _mm256_storeu_pd(neck_.qPrev + r, q);
+            _mm256_storeu_pd(neck_.q + r, _mm256_fmadd_pd(vK, v, q));
+        }
+#else
+        for (int r = 0; r < neck_.np; ++r) {
+            neck_.v[r] = neck_.vFree[r] + neck_.alpha[r] * (p0[r] * fV + p1[r] * fH);
+            neck_.qPrev[r] = neck_.q[r];
+            neck_.q[r] += k_ * neck_.v[r];
         }
 #endif
     }
@@ -1313,9 +1526,10 @@ private:
     int nOps_[2]{};
     double chol_[2][kMaxOps][kMaxOps]{};
     double cholInvDiag_[2][kMaxOps]{};
-    struct FactorSig { unsigned epoch = ~0u; int n = -1; int ci[kMaxOps]{}; double W[kMaxOps]{}; };
+    struct FactorSig { unsigned epoch = ~0u, stamp = 0; int n = -1; int ci[kMaxOps]{}; double W[kMaxOps]{}; };
     FactorSig sig_[2]{};
-    unsigned cacheEpoch_ = 0;
+    unsigned nuStamp_[2] = {~0u, ~0u}; // factor that PolSolve::nu belongs to
+    unsigned cacheEpoch_ = 0, factorStamp_ = 0;
     std::array<CacheEntry, kCache> cache_{};
     unsigned stampCounter_ = 0;
     double gram_[kCache][kCache]{};
@@ -1339,20 +1553,23 @@ private:
     double dampTension_ = 75.0;
     double deltaTension_ = 0.0;
 
-    static constexpr int kNeckModes = NeckMobilitySpec::kNumModes;
+    static constexpr int kNeckModes = NeckMobilitySpec::kMaxModes; // a multiple of 4 (SIMD)
+    static_assert(kNeckModes % 4 == 0);
     struct NeckState {
         bool enabled = false;
-        bool ringing = false;
-        double m[kNeckModes]{}, c[kNeckModes]{}, k[kNeckModes]{};
+        int nm = 0, np = 0;               // modes, padded to 4
+        double m[kNeckModes]{}, k[kNeckModes]{};
         double alpha[kNeckModes]{}, B[kNeckModes]{};
-        double psi[kNeckModes][kNumFrets]{};
+        double Y[kNumFrets + 1][3]{};     // step mobility per support: VV, VH, HH
         double q[kNeckModes]{}, qPrev[kNeckModes]{}, v[kNeckModes]{};
         double vFree[kNeckModes]{}, qFree[kNeckModes]{}, vBarFree[kNeckModes]{};
+        // The clamp of the speaking fret this step
         bool active = false;
-        int fret = 0;
-        int opIdx = -1;
-        double kEff0 = 0.0;
-        double bf0 = 0.0;
+        int fret = 0, nPol = 0;
+        int op[2]{};                      // its operator index per polarisation
+        double kS = 0.0, c = 0.0, rest[2]{};
+        double dInv[2]{}, dCross = 0.0;   // D^{-1}: diagonal, off-diagonal
+        double cross = 0.0;               // dCross while the clamp couples V and H this step, else 0
     };
     void resetNeckState() {
         for (int r = 0; r < kNeckModes; ++r) {
@@ -1360,11 +1577,27 @@ private:
             neck_.vFree[r] = neck_.qFree[r] = neck_.vBarFree[r] = 0.0;
         }
         neck_.active = false;
-        neck_.ringing = false;
         neck_.fret = 0;
-        neck_.opIdx = -1;
+        neck_.cross = 0.0;
+        neck_.kS = 0.0; // forget D^{-1}: the mobilities may be new
     }
+    // Neck mode shapes at the nut (f = 0) or fret f, per polarisation
+    double* neckPsi(int f, int pol) { return neckPsi_.data() + (2 * f + pol) * kNeckModes; }
+    const double* neckPsi(int f, int pol) const { return neckPsi_.data() + (2 * f + pol) * kNeckModes; }
     NeckState neck_{};
+    std::vector<double> neckPsi_, nutK_;
+    double nutKself_ = 0.0, nutPull_[2]{};
+    struct NeckResponse {
+        double W = 0.0;
+        unsigned stamp[2] = {~0u, ~0u};
+        int op[2]{-1, -1};
+        double iW[2]{}, rho[2][kMaxOps]{}, aa[2]{}, ae[2]{}, iDet = 1.0, xiE[2][2]{}, teCross = 0.0;
+        void xi(double zV, double zH, double& xV, double& xH) const {
+            xV = W * (zH - W * aa[1] * zV) * iDet;
+            xH = W * (zV - W * aa[0] * zH) * iDet;
+        }
+    };
+    NeckResponse nkr_{};
 
     StringArticulation art_{};
     ArticulationFrame frame_{};

@@ -288,6 +288,12 @@ Comprehensive engineering textbook covering strings (Ch. 2), magnetic/optical/pi
 - Undergraduate *J. Phys. Special Topics* note modeling Malcolm Young's Gretsch Jet Firebird pickup-cavity holes via Helmholtz formula $\omega_{0,\text{air}} = c_s\sqrt{S/(V_{\text{air}} L)}$ with end correction $L = \Delta d + 1.6 r$ ($3.5\times 7.5\text{ cm}$ slot $\to r = 4.1\text{ cm}, f_{\text{air}} = 204\text{ Hz}$).
 - **Caveat:** Their uncoupled per-cycle energy-subtraction heuristic predicts an unphysically extreme **100–300× sustain collapse** (down to 1–3 cycles) near a 325 Hz body resonance. Ignore the numerical collapse factor; retain only the qualitative point that open pickup/f-hole cavities in chambered/semi-hollow electrics add a Helmholtz cavity resonance and body-pickup relative vibration.
 
+#### R. Yudasaka, Scavone, Rau & Ishizaka (2025) — *Measurement and Analysis of Electric Guitar Neck Admittance for Digital Waveguide Models* (`yudasaka_ismra2025.pdf`, 10 pp., added 2026-12-22)
+- **Data:** hammer/laser admittance of a Yamaha Pacifica Standard Plus (bolt-on, solid body) at the nut, 22 frets and the bridge: vertical, horizontal and coupled, 100–2000 Hz. Vertical peaks near 175, 405, 640 and 900 Hz; they vary by more than 40 dB from fret to fret with the mode shapes, at fixed frequencies. The neck moves as much as the bridge or more.
+- **Model:** waveguide with fret-dependent reflection filters; decay rates of the low E's partials agree in pattern with wire-break measurements (fast at 175 Hz on frets 1–2, 400 Hz on frets 7–9, 900 Hz on fret 7).
+- **Used here:** the curves as one passive modal bank (`measured_guitar.h`), for the Strat's neck and bridge and, scaled, the 7/8-string necks. It replaced a hand-set neck whose 293 Hz mode has no counterpart in the measurement.
+- **Not used:** absolute values above 2 kHz or below 100 Hz (not measured), the capo's extra loss above 700 Hz (a property of the capo), the coupled bridge curve near 735 Hz (not passive as published).
+
 ---
 
 ### 3.6 Neural Synthesis Benchmark Context
